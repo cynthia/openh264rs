@@ -934,7 +934,10 @@ pub fn WelsFillFrameNumGaps(
         if SlidingWindow(pCtx, false) != ERR_NONE {
             break;
         }
-        let Some(gap_slot) = pic_pool_mut(pCtx).and_then(|pool| pool.prefetch_free()) else {
+        let prev_pic_id = prev_dpb_id(&pCtx.pLastDecPicInfo);
+        let Some(gap_slot) =
+            pic_pool_mut(pCtx).and_then(|pool| pool.prefetch_free_excluding(prev_pic_id))
+        else {
             break;
         };
         // ITU-T H.264 8.2.5.2: when `pic_order_cnt_type != 0`, derive POC for each
@@ -956,7 +959,6 @@ pub fn WelsFillFrameNumGaps(
         } else {
             0
         };
-        let prev_pic_id = prev_dpb_id(&pCtx.pLastDecPicInfo);
         let (pGap, pRefs) = pic_and_refs_mut(&mut pCtx.pPicBuff, Some(gap_slot));
         if let Some(pGap) = pGap {
             let spans = [
@@ -2356,6 +2358,42 @@ mod tests {
             })
             .collect();
         assert_eq!(fnums, vec![12, 11]);
+    }
+
+    #[test]
+    fn test_fill_frame_num_gaps_lazy_pool_preserves_unreferenced_prev_pic() {
+        let mut pool = crate::decoder::pic_queue::CreatePicBuffLazy(false, 6, 16, 16).unwrap();
+        let prev_id = pool.prefetch_free().unwrap();
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        ctx.pPicBuff = Some(pool);
+        ctx.sSpsPpsCtx.sSpsBuffer[0].iSpsId = 0;
+        ctx.sSpsPpsCtx.sSpsBuffer[0].bGapsInFrameNumValueAllowedFlag = true;
+        ctx.sSpsPpsCtx.sSpsBuffer[0].uiLog2MaxFrameNum = 4;
+        ctx.sSpsPpsCtx.sSpsBuffer[0].iNumRefFrames = 4;
+        let sps_ref = Some(crate::decoder::decoder_context::SpsRef {
+            id: 0,
+            subset: false,
+        });
+        ctx.active_sps = sps_ref;
+
+        if let Some(prev) = pool_pic_mut(&mut ctx.pPicBuff, Some(prev_id)) {
+            prev.iFrameNum = 1;
+            prev.bUsedAsRef = false;
+            prev.iRefCount = 0;
+            prev.plane_mut(0).as_mut_slice().fill(0x5a);
+        }
+        ctx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = Some(prev_id);
+        ctx.pLastDecPicInfo.iPrevFrameNum = 1;
+
+        assert_eq!(WelsFillFrameNumGaps(&mut ctx, sps_ref, 5), ERR_NONE);
+        assert_eq!(ctx.sRefPic.uiShortRefCount[LIST_0], 3);
+        for i in 0..3 {
+            let slot = ctx.sRefPic.pShortRefList[LIST_0][i];
+            assert_ne!(slot, Some(prev_id));
+            let pic = pool_pic(&ctx.pPicBuff, slot).unwrap();
+            let base = pic.plane(0).origin();
+            assert_eq!(pic.plane(0).as_slice()[base], 0x5a);
+        }
     }
 
     fn pCtx_short(ctx: &SWelsDecoderContext, idx: usize) -> Option<PicId> {

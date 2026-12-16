@@ -307,12 +307,18 @@ impl PicPool {
     /// reusing already-materialized recyclable slots (skipping `cursor` first) before
     /// allocating a `None` slot on demand.
     pub fn prefetch_free(&mut self) -> Option<PicId> {
+        self.prefetch_free_excluding(None)
+    }
+
+    /// Like [`Self::prefetch_free`], preferring not to recycle `exclude` on lazy pools
+    /// unless every other slot is materialized and currently in use.
+    pub(crate) fn prefetch_free_excluding(&mut self, exclude: Option<PicId>) -> Option<PicId> {
         let capacity = self.capacity();
         if capacity == 0 {
             return None;
         }
         if let Some(spec) = self.lazy {
-            return self.prefetch_free_lazy(spec);
+            return self.prefetch_free_lazy(spec, exclude);
         }
 
         // Pass 1: forward from cursor + 1.
@@ -354,19 +360,26 @@ impl PicPool {
     /// Lazy variant of [`Self::prefetch_free`]: avoids faulting and 128-filling unused
     /// DPB slots on startup and keeps the active working set bounded to peak occupancy
     /// (plus one spare so `cursor` is skipped first).
-    fn prefetch_free_lazy(&mut self, spec: LazyPicSpec) -> Option<PicId> {
+    fn prefetch_free_lazy(&mut self, spec: LazyPicSpec, exclude: Option<PicId>) -> Option<PicId> {
         let capacity = self.capacity();
         let cursor = self.cursor.clamp(0, capacity);
+        let mut excluded_idx: Option<i32> = None;
 
-        // Pass 1: reuse an already-materialized recyclable slot other than `cursor`,
+        // Pass 1: reuse an already-materialized recyclable slot other than `cursor`
+        // (and `exclude`, e.g. `prev_pic_id` during multi-frame `WelsFillFrameNumGaps`),
         // preserving circular order from `cursor + 1`. Keeping `cursor` behind Pass 2
         // prevents an in-frame EC or gap-fill prefetch from overwriting a freshly
         // prefetched non-reference `pDec` whose ref flags are still clear.
         for index in (cursor + 1..capacity).chain(0..cursor) {
             if self.is_recyclable(index as usize) {
+                let id = self.id(index as usize);
+                if exclude == Some(id) {
+                    excluded_idx = Some(index);
+                    continue;
+                }
                 self.cursor = index;
                 self.stamp_buff_idx(index);
-                return Some(self.id(index as usize));
+                return Some(id);
             }
         }
 
@@ -389,11 +402,21 @@ impl PicPool {
         }
 
         // Pass 3: every slot is materialized and all other slots are busy; check
-        // `cursor` itself before reporting exhaustion.
+        // `cursor` itself, then `exclude` as a last resort before reporting exhaustion.
         if cursor < capacity && self.is_recyclable(cursor as usize) {
-            self.cursor = cursor;
-            self.stamp_buff_idx(cursor);
-            return Some(self.id(cursor as usize));
+            let id = self.id(cursor as usize);
+            if exclude == Some(id) {
+                excluded_idx = Some(cursor);
+            } else {
+                self.cursor = cursor;
+                self.stamp_buff_idx(cursor);
+                return Some(id);
+            }
+        }
+        if let Some(index) = excluded_idx {
+            self.cursor = index;
+            self.stamp_buff_idx(index);
+            return Some(self.id(index as usize));
         }
 
         self.cursor = (cursor + 1).min(capacity);
