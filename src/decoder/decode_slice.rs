@@ -4538,6 +4538,7 @@ fn WelsDecodeMbCabacResidualHelper(
     pDec: &mut SPicture,
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
+    need_nzc_fill: bool,
     iScanIdxStart: usize,
     iScanIdxEnd: usize,
 ) -> i32 {
@@ -4666,6 +4667,9 @@ fn WelsDecodeMbCabacResidualHelper(
             if iQpDelta > 25 || iQpDelta < -26 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
             }
+            if need_nzc_fill {
+                WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(&*dq));
+            }
             let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(dq.tcoeff_index(iMbXy));
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
             let new_qp = if iQpDelta == 0 {
@@ -4714,7 +4718,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         0,
                         4,
                         0x0f,
-                        false,
+                        0x00,
                         len,
                         &g_kuiZigzagScan[max_idx..],
                         I16_LUMA_AC,
@@ -4786,7 +4790,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         0,
                         4,
                         uiCbpLuma as u8,
-                        true,
+                        0x0f,
                         len,
                         &g_kuiZigzagScan[iScanIdxStart..],
                         res_prop,
@@ -4836,10 +4840,7 @@ fn WelsDecodeMbCabacResidualHelper(
                 let max_idx = std::cmp::max(iScanIdxStart, 1);
                 let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
                 let is_intra = IS_INTRA(mb_type);
-                if !pCtx.bUseScalingList
-                    && chroma_qp_pair[0] == chroma_qp_pair[1]
-                    && ((chroma_dc_mask ^ (chroma_dc_mask >> 1)) & 1) == 0
-                {
+                if !pCtx.bUseScalingList && chroma_qp_pair[0] == chroma_qp_pair[1] {
                     let res_prop = if is_intra {
                         CHROMA_AC_U
                     } else {
@@ -4851,7 +4852,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         16,
                         2,
                         0x03,
-                        (chroma_dc_mask & 1) == 0,
+                        (!chroma_dc_mask) & 0x03,
                         len,
                         &g_kuiZigzagScan[max_idx..],
                         res_prop,
@@ -4881,7 +4882,7 @@ fn WelsDecodeMbCabacResidualHelper(
                             16 + i * 4,
                             1,
                             0x01,
-                            (chroma_dc_mask & (1 << i)) == 0,
+                            ((chroma_dc_mask & (1 << i)) == 0) as u8,
                             len,
                             &g_kuiZigzagScan[max_idx..],
                             res_prop,
@@ -4999,6 +5000,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
             &mut *pDec,
             &mut sNeighAvail,
             &mut pNonZeroCount,
+            false,
             iScanIdxStart,
             iScanIdxEnd,
         );
@@ -5036,6 +5038,44 @@ pub fn WelsDecodeMbCabacISlice(
         ERR_NONE
     }
 }
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_p_inter_sub16(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    iMbXy: usize,
+    uiMbType: u32,
+) -> i32 {
+    let mut pMotionVector = [[[0i16; 2]; 30]; LIST_A];
+    let mut pMvdCache = [[[0i16; 2]; 30]; LIST_A];
+    let mut pRefIndex = [[0i8; 30]; LIST_A];
+    *pDec.pMbType.get_mut(iMbXy) = g_ksInterPMbTypeInfo[uiMbType as usize].iType;
+    WelsFillCacheInterCabac(
+        pNeighAvail,
+        pNonZeroCount,
+        &mut pMotionVector,
+        &mut pMvdCache,
+        &mut pRefIndex,
+        &*dq,
+        &*pDec,
+    );
+    ParseInterPMotionInfoCabac(
+        pCtx,
+        &mut *dq,
+        &mut *pDec,
+        pRefs,
+        pNeighAvail,
+        pNonZeroCount,
+        &mut pMotionVector,
+        &mut pMvdCache,
+        &mut pRefIndex,
+    )
+}
+
 pub fn WelsDecodeMbCabacPSliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
     pNalCur: &mut SNalUnit,
@@ -5057,30 +5097,24 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
             return ret;
         }
 
-        if uiMbType < 4 {
-            let mut pMotionVector = [[[0i16; 2]; 30]; LIST_A];
-            let mut pMvdCache = [[[0i16; 2]; 30]; LIST_A];
-            let mut pRefIndex = [[0i8; 30]; LIST_A];
-            *pDec.pMbType.get_mut(iMbXy) = g_ksInterPMbTypeInfo[uiMbType as usize].iType;
-            WelsFillCacheInterCabac(
-                pNeighAvail,
-                &mut pNonZeroCount,
-                &mut pMotionVector,
-                &mut pMvdCache,
-                &mut pRefIndex,
-                &*dq,
-                &*pDec,
-            );
-            ret = ParseInterPMotionInfoCabac(
+        let mut need_nzc_fill = false;
+        if uiMbType == 0 {
+            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_16x16;
+            ret = parse_inter_p_16x16_cabac(pCtx, dq, pDec, pRefs, pNeighAvail);
+            if ret != ERR_NONE {
+                return ret;
+            }
+            need_nzc_fill = true;
+        } else if uiMbType < 4 {
+            ret = decode_cabac_p_inter_sub16(
                 pCtx,
-                &mut *dq,
-                &mut *pDec,
+                dq,
+                pDec,
                 pRefs,
                 pNeighAvail,
                 &mut pNonZeroCount,
-                &mut pMotionVector,
-                &mut pMvdCache,
-                &mut pRefIndex,
+                iMbXy,
+                uiMbType,
             );
             if ret != ERR_NONE {
                 return ret;
@@ -5143,6 +5177,7 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
             &mut *pDec,
             pNeighAvail,
             &mut pNonZeroCount,
+            need_nzc_fill,
             iScanIdxStart,
             iScanIdxEnd,
         );
@@ -5308,6 +5343,47 @@ pub fn WelsDecodeMbCabacPSlice(
         )
     }
 }
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_b_inter_sub16(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    iMbXy: usize,
+    uiMbType: u32,
+) -> i32 {
+    let mut pMotionVector = [[[0i16; 2]; 30]; LIST_A];
+    let mut pMvdCache = [[[0i16; 2]; 30]; LIST_A];
+    let mut pRefIndex = [[0i8; 30]; LIST_A];
+    let mut pDirect = [0i8; 30];
+    *pDec.pMbType.get_mut(iMbXy) = g_ksInterBMbTypeInfo[uiMbType as usize].iType;
+    WelsFillCacheInterCabac(
+        pNeighAvail,
+        pNonZeroCount,
+        &mut pMotionVector,
+        &mut pMvdCache,
+        &mut pRefIndex,
+        &*dq,
+        &*pDec,
+    );
+    WelsFillDirectCacheCabac(pNeighAvail, &mut pDirect, &*dq);
+    ParseInterBMotionInfoCabac(
+        pCtx,
+        &mut *dq,
+        &mut *pDec,
+        pRefs,
+        pNeighAvail,
+        pNonZeroCount,
+        &mut pMotionVector,
+        &mut pMvdCache,
+        &mut pRefIndex,
+        &mut pDirect,
+    )
+}
+
 pub fn WelsDecodeMbCabacBSliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
     pNalCur: &mut SNalUnit,
@@ -5329,9 +5405,10 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             return ret;
         }
 
+        let mut need_nzc_fill = false;
         if uiMbType == 0 {
             *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_DIRECT;
-            WelsFillCacheNonZeroCount(pNeighAvail, &mut pNonZeroCount, Some(&*dq));
+            need_nzc_fill = true;
             let mut pMvDirect = [[0i16; 2]; LIST_A];
             let mut iRef = [0i8; LIST_A];
             let mut subMbType: SubMbType = 0;
@@ -5366,33 +5443,24 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             if ret != ERR_NONE {
                 return ret;
             }
+        } else if uiMbType <= 3 {
+            let mb_type = g_ksInterBMbTypeInfo[uiMbType as usize].iType;
+            *pDec.pMbType.get_mut(iMbXy) = mb_type;
+            ret = parse_inter_b_16x16_cabac(pCtx, dq, pDec, pRefs, pNeighAvail, mb_type);
+            if ret != ERR_NONE {
+                return ret;
+            }
+            need_nzc_fill = true;
         } else if uiMbType < 23 {
-            let mut pMotionVector = [[[0i16; 2]; 30]; LIST_A];
-            let mut pMvdCache = [[[0i16; 2]; 30]; LIST_A];
-            let mut pRefIndex = [[0i8; 30]; LIST_A];
-            let mut pDirect = [0i8; 30];
-            *pDec.pMbType.get_mut(iMbXy) = g_ksInterBMbTypeInfo[uiMbType as usize].iType;
-            WelsFillCacheInterCabac(
-                pNeighAvail,
-                &mut pNonZeroCount,
-                &mut pMotionVector,
-                &mut pMvdCache,
-                &mut pRefIndex,
-                &*dq,
-                &*pDec,
-            );
-            WelsFillDirectCacheCabac(pNeighAvail, &mut pDirect, &*dq);
-            ret = ParseInterBMotionInfoCabac(
+            ret = decode_cabac_b_inter_sub16(
                 pCtx,
-                &mut *dq,
-                &mut *pDec,
+                dq,
+                pDec,
                 pRefs,
                 pNeighAvail,
                 &mut pNonZeroCount,
-                &mut pMotionVector,
-                &mut pMvdCache,
-                &mut pRefIndex,
-                &mut pDirect,
+                iMbXy,
+                uiMbType,
             );
             if ret != ERR_NONE {
                 return ret;
@@ -5455,6 +5523,7 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             &mut *pDec,
             pNeighAvail,
             &mut pNonZeroCount,
+            need_nzc_fill,
             iScanIdxStart,
             iScanIdxEnd,
         );
@@ -6193,8 +6262,8 @@ use crate::decoder::parse_mb_syn_cabac::{
     ParseMBTypePSliceCabac, ParseResidualBlockCabac, ParseResidualBlocksCabac8x8,
     ParseResidualBlocksCabacAc, ParseResidualBlocksCabacChromaDc, ParseSkipFlagCabac,
     ParseTransformSize8x8FlagCabac, parse_cbp_info_cabac_with_st, parse_delta_qp_with_st,
-    parse_intra_chroma_mode_with_st, parse_intra_luma_mode_step,
-    parse_transform_size_8x8_flag_with_st,
+    parse_intra_chroma_mode_with_st, parse_intra_luma_mode_step, parse_inter_b_16x16_cabac,
+    parse_inter_p_16x16_cabac, parse_transform_size_8x8_flag_with_st,
 };
 use crate::decoder::parse_mb_syn_cavlc::{
     CheckIntra16x16PredMode, CheckIntraChromaPredMode, CheckIntraNxNPredMode,
