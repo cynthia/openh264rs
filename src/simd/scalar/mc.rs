@@ -34,6 +34,21 @@ pub fn mc_chroma<S: RefSamples + Copy>(
 }
 
 #[inline(always)]
+pub fn mc_chroma_uv<S: RefSamples + Copy>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+    width: usize,
+    height: usize,
+) {
+    mc_chroma_c(src_u, dst_u, mv_x, mv_y, width, height);
+    mc_chroma_c(src_v, dst_v, mv_x, mv_y, width, height);
+}
+
+#[inline(always)]
 pub fn mc_hor_ver20<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,

@@ -1688,6 +1688,21 @@ pub fn mc_chroma<S: RefSamples + Copy>(
     kernels::mc::mc_chroma(src, dst, mv_x, mv_y, width, height)
 }
 
+/// Fused dual-plane (Cb/Cr) chroma motion compensation sharing `(mv_x, mv_y)`.
+#[inline(always)]
+pub fn mc_chroma_uv<S: RefSamples + Copy>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+    width: usize,
+    height: usize,
+) {
+    kernels::mc::mc_chroma_uv(src_u, src_v, dst_u, dst_v, mv_x, mv_y, width, height)
+}
+
 // ============================================================================
 // The same-picture arm — motion compensation in one borrow
 // ============================================================================

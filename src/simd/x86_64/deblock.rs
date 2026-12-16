@@ -11,36 +11,86 @@
 
 use core::arch::x86_64::*;
 
-use super::lanes::{ld8_i16, ld16, st16, to8};
+use super::lanes::{ld8_i16, ld16, st16};
 use super::{sse2_token, ssse3_token};
 use crate::common::deblocking_common::{
     deblock_chroma_eq4_scalar, deblock_chroma_eq42_scalar, deblock_chroma_lt4_scalar,
     deblock_chroma_lt42_scalar, deblock_luma_eq4_scalar, deblock_luma_lt4_scalar,
 };
 use crate::encoder::encoder_context::SMVUnitXY;
-use crate::safe::plane::{BlockRows, PlaneCursorMut};
+use crate::safe::plane::{BlockRows, PlaneCursorMut, PlaneSpanMut};
 use crate::simd::{
     simd_entry,
     tokens::{Sse2Token, Ssse3Token},
 };
 
 // ============================================================================
-// Core SSE2 Vectorized Edge Filters
+// Core SSE2 Vectorized Edge Filters (Pure 8-bit, 16 lanes per pass)
 // ============================================================================
 
 /// Returns `true` if every `tc[k] < 0` (all four sign bits set).
 #[inline(always)]
-fn all_tc_neg(tc: &[i8; 4]) -> bool {
-    let w = u32::from_ne_bytes(tc.map(|x| x as u8));
+fn all_tc_neg_u32(w: u32) -> bool {
     (w & 0x8080_8080) == 0x8080_8080
 }
 
 /// Returns `true` if every `tc[k] <= 0` (no lane in `1..=127`).
 #[inline(always)]
-fn all_tc_non_pos(tc: &[i8; 4]) -> bool {
-    let w = u32::from_ne_bytes(tc.map(|x| x as u8));
+fn all_tc_non_pos_u32(w: u32) -> bool {
     let pos_bits = ((w & 0x7F7F_7F7F) + 0x7F7F_7F7F) & !w & 0x8080_8080;
     pos_bits == 0
+}
+
+#[inline(always)]
+fn pack_tc(tc: &[i8; 4]) -> u32 {
+    u32::from_ne_bytes(tc.map(|x| x as u8))
+}
+
+/// Returns `true` if every `tc[k] < 0` (all four sign bits set).
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn all_tc_neg(tc: &[i8; 4]) -> bool {
+    all_tc_neg_u32(pack_tc(tc))
+}
+
+/// Returns `true` if every `tc[k] <= 0` (no lane in `1..=127`).
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn all_tc_non_pos(tc: &[i8; 4]) -> bool {
+    all_tc_non_pos_u32(pack_tc(tc))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn abs_diff_u8(a: __m128i, b: __m128i) -> __m128i {
+    _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a))
+}
+
+/// Floor average `(a + b) >> 1` for unsigned bytes: `avg(a, b) - ((a ^ b) & 1)`.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn avg_down_u8(a: __m128i, b: __m128i, one: __m128i) -> __m128i {
+    _mm_sub_epi8(_mm_avg_epu8(a, b), _mm_and_si128(_mm_xor_si128(a, b), one))
+}
+
+/// Rounded 4-input average `(a + b + c + d + 2) >> 2` given precomputed `ab = avg(a, b)`,
+/// `cd = avg(c, d)`, `rab = (a ^ b) & 1`, `rcd = (c ^ d) & 1`.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn avg4_from_pairs(ab: __m128i, cd: __m128i, rab: __m128i, rcd: __m128i) -> __m128i {
+    _mm_sub_epi8(
+        _mm_avg_epu8(ab, cd),
+        _mm_and_si128(_mm_xor_si128(ab, cd), _mm_or_si128(rab, rcd)),
+    )
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn select_u8(mask: __m128i, when_true: __m128i, when_false: __m128i) -> __m128i {
+    _mm_or_si128(
+        _mm_and_si128(mask, when_true),
+        _mm_andnot_si128(mask, when_false),
+    )
 }
 
 #[target_feature(enable = "sse2")]
@@ -50,426 +100,194 @@ fn edge_filter_mask_u8(
     p0: __m128i,
     q0: __m128i,
     q1: __m128i,
-    alpha: i32,
-    beta: i32,
+    a_thr: __m128i,
+    b_thr: __m128i,
+    zero: __m128i,
 ) -> __m128i {
-    let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
-    let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
-    let abs_p0q0 = _mm_or_si128(_mm_subs_epu8(p0, q0), _mm_subs_epu8(q0, p0));
-    let abs_p1p0 = _mm_or_si128(_mm_subs_epu8(p1, p0), _mm_subs_epu8(p0, p1));
-    let abs_q1q0 = _mm_or_si128(_mm_subs_epu8(q1, q0), _mm_subs_epu8(q0, q1));
+    let abs_p0q0 = abs_diff_u8(p0, q0);
+    let abs_p1p0 = abs_diff_u8(p1, p0);
+    let abs_q1q0 = abs_diff_u8(q1, q0);
     let fail_a = _mm_subs_epu8(abs_p0q0, a_thr);
     let fail_b = _mm_subs_epu8(_mm_max_epu8(abs_p1p0, abs_q1q0), b_thr);
-    _mm_cmpeq_epi8(_mm_or_si128(fail_a, fail_b), _mm_setzero_si128())
+    _mm_cmpeq_epi8(_mm_or_si128(fail_a, fail_b), zero)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Applies the exact H.264 bS < 4 `(p0, q0)` update across all 16 lanes in pure 8-bit SSE2.
+///
+/// Exact identity for all `p1, p0, q0, q1 in [0, 255]` and `tc_i in [0, 255]`:
+///   `c = avg(p1, ~q1) = 128 + ((p1 - q1) >> 1)`
+///   `d = avg(q0, ~p0) = 128 + ((q0 - p0) >> 1)`
+///   `k = (p0 ^ q0) & 1`
+///   `f = avg(c >> 1, k) = (c + 2 + 2*k) >> 2`  (in `[0, 64]`)
+///   `g = 160 - f`                              (in `[96, 160]`)
+///   `t = (4*(q0 - p0) + (p1 - q1) + 4) >> 3 = d - g`
+///   `pos = min(sat_sub(d, g), tc_i)`, `neg = min(sat_sub(g, d), tc_i)`
+/// Since at least one of `pos`, `neg` is zero, saturated add/sub computes `clip1(p0 + deta)`
+/// and `clip1(q0 - deta)` directly, and inactive lanes have `tc_i == 0` so no blend is needed.
 #[target_feature(enable = "sse2")]
 #[inline]
-fn deblock_luma_lt4_half8(
-    p2_16: __m128i,
-    p1_16: &mut __m128i,
-    p0_16: &mut __m128i,
-    q0_16: &mut __m128i,
-    q1_16: &mut __m128i,
-    q2_16: __m128i,
-    beta_vec: __m128i,
-    tc0_vec: __m128i,
-    mask_filter: __m128i,
+fn apply_p0q0_lt4_u8(
+    p1: __m128i,
+    p0: &mut __m128i,
+    q0: &mut __m128i,
+    q1: __m128i,
+    tc_i: __m128i,
+    one: __m128i,
+    all_ones: __m128i,
 ) {
-    let zero = _mm_setzero_si128();
-    let one = _mm_set1_epi16(1);
-    let four = _mm_set1_epi16(4);
-    let max_u8 = _mm_set1_epi16(255);
-
-    let diff_p2p0 = _mm_max_epi16(_mm_sub_epi16(p2_16, *p0_16), _mm_sub_epi16(*p0_16, p2_16));
-    let cond_p2p0 = _mm_and_si128(mask_filter, _mm_cmplt_epi16(diff_p2p0, beta_vec));
-
-    let diff_q2q0 = _mm_max_epi16(_mm_sub_epi16(q2_16, *q0_16), _mm_sub_epi16(*q0_16, q2_16));
-    let cond_q2q0 = _mm_and_si128(mask_filter, _mm_cmplt_epi16(diff_q2q0, beta_vec));
-
-    let avg_p0q0 = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(*p0_16, *q0_16), one), 1);
-
-    let t_p1 = _mm_srai_epi16(
-        _mm_sub_epi16(_mm_add_epi16(p2_16, avg_p0q0), _mm_slli_epi16(*p1_16, 1)),
-        1,
-    );
-    let neg_tc0 = _mm_sub_epi16(zero, tc0_vec);
-    let clip_p1 = _mm_min_epi16(_mm_max_epi16(t_p1, neg_tc0), tc0_vec);
-    let new_p1_val = _mm_and_si128(_mm_add_epi16(*p1_16, clip_p1), _mm_set1_epi16(0x00FF));
-    let p1_out = _mm_or_si128(
-        _mm_and_si128(cond_p2p0, new_p1_val),
-        _mm_andnot_si128(cond_p2p0, *p1_16),
-    );
-
-    let t_q1 = _mm_srai_epi16(
-        _mm_sub_epi16(_mm_add_epi16(q2_16, avg_p0q0), _mm_slli_epi16(*q1_16, 1)),
-        1,
-    );
-    let clip_q1 = _mm_min_epi16(_mm_max_epi16(t_q1, neg_tc0), tc0_vec);
-    let new_q1_val = _mm_and_si128(_mm_add_epi16(*q1_16, clip_q1), _mm_set1_epi16(0x00FF));
-    let q1_out = _mm_or_si128(
-        _mm_and_si128(cond_q2q0, new_q1_val),
-        _mm_andnot_si128(cond_q2q0, *q1_16),
-    );
-
-    let tc_i = _mm_sub_epi16(_mm_sub_epi16(tc0_vec, cond_p2p0), cond_q2q0);
-    let neg_tc_i = _mm_sub_epi16(zero, tc_i);
-
-    let diff_q0p0_x4 = _mm_slli_epi16(_mm_sub_epi16(*q0_16, *p0_16), 2);
-    let diff_p1q1 = _mm_sub_epi16(*p1_16, *q1_16);
-    let t_deta = _mm_srai_epi16(
-        _mm_add_epi16(_mm_add_epi16(diff_q0p0_x4, diff_p1q1), four),
-        3,
-    );
-    let deta = _mm_min_epi16(_mm_max_epi16(t_deta, neg_tc_i), tc_i);
-
-    let p0_cand = _mm_max_epi16(_mm_min_epi16(_mm_add_epi16(*p0_16, deta), max_u8), zero);
-    *p0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, p0_cand),
-        _mm_andnot_si128(mask_filter, *p0_16),
-    );
-
-    let q0_cand = _mm_max_epi16(_mm_min_epi16(_mm_sub_epi16(*q0_16, deta), max_u8), zero);
-    *q0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, q0_cand),
-        _mm_andnot_si128(mask_filter, *q0_16),
-    );
-    *p1_16 = p1_out;
-    *q1_16 = q1_out;
+    let p0v = *p0;
+    let q0v = *q0;
+    let c = _mm_avg_epu8(p1, _mm_xor_si128(q1, all_ones));
+    let d = _mm_avg_epu8(q0v, _mm_xor_si128(p0v, all_ones));
+    let k = _mm_and_si128(_mm_xor_si128(p0v, q0v), one);
+    let c_half = _mm_and_si128(_mm_srli_epi16(c, 1), _mm_set1_epi8(0x7F));
+    let f = _mm_avg_epu8(c_half, k);
+    let g = _mm_sub_epi8(_mm_set1_epi8(160u8 as i8), f);
+    let pos = _mm_min_epu8(_mm_subs_epu8(d, g), tc_i);
+    let neg = _mm_min_epu8(_mm_subs_epu8(g, d), tc_i);
+    *p0 = _mm_subs_epu8(_mm_adds_epu8(p0v, pos), neg);
+    *q0 = _mm_adds_epu8(_mm_subs_epu8(q0v, pos), neg);
 }
 
-/// Expanded inline into `_h` and `_v` because Rust rejects `#[inline(always)]` on
-/// `#[target_feature]` functions, and LLVM otherwise outlines the 16-lane wrapper with
-/// stack spills for all vector taps.
+/// Applies the exact H.264 bS < 4 luma filter across 16 lanes in pure 8-bit SSE2.
+/// Expanded inline so `p2`/`q2` loads stay deferred until `active_bits != 0`.
 macro_rules! deblock_luma_lt4_vec {
-    ($p2:expr, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:expr, $alpha:expr, $beta:expr, $tc:expr) => {{
-        let (alpha, beta, tc) = ($alpha, $beta, $tc);
+    ($p2:expr, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:expr, $alpha:expr, $beta:expr, $tc_w:expr) => {{
+        let (alpha, beta, tc_w) = ($alpha, $beta, $tc_w);
         let zero = _mm_setzero_si128();
-        let tc_bytes = _mm_cvtsi32_si128(i32::from_ne_bytes(tc.map(|x| x as u8)));
+        let tc_bytes = _mm_cvtsi32_si128(tc_w as i32);
         let tc_x2 = _mm_unpacklo_epi8(tc_bytes, tc_bytes);
         let tc_x4 = _mm_unpacklo_epi16(tc_x2, tc_x2);
         let tc_sign = _mm_cmpgt_epi8(zero, tc_x4);
-        let pass = edge_filter_mask_u8($p1, $p0, $q0, $q1, alpha, beta);
+        let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
+        let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
+        let pass = edge_filter_mask_u8($p1, $p0, $q0, $q1, a_thr, b_thr, zero);
         let active = _mm_andnot_si128(tc_sign, pass);
-        let active_bits = _mm_movemask_epi8(active);
-        if active_bits == 0 {
+        if _mm_movemask_epi8(active) == 0 {
             false
         } else {
             let (p2, q2) = ($p2, $q2);
-            let beta_vec = _mm_set1_epi16(beta as i16);
+            let one = _mm_set1_epi8(1);
+            let all_ones = _mm_cmpeq_epi32(zero, zero);
+            let cond_p2 = _mm_and_si128(
+                active,
+                _mm_cmpeq_epi8(_mm_subs_epu8(abs_diff_u8(p2, $p0), b_thr), zero),
+            );
+            let cond_q2 = _mm_and_si128(
+                active,
+                _mm_cmpeq_epi8(_mm_subs_epu8(abs_diff_u8(q2, $q0), b_thr), zero),
+            );
+            let tc0_act = _mm_and_si128(tc_x4, active);
+            let tc_i = _mm_sub_epi8(_mm_sub_epi8(tc0_act, cond_p2), cond_q2);
 
-            let mut p1_lo = _mm_unpacklo_epi8($p1, zero);
-            let mut p0_lo = _mm_unpacklo_epi8($p0, zero);
-            let mut q0_lo = _mm_unpacklo_epi8($q0, zero);
-            let mut q1_lo = _mm_unpacklo_epi8($q1, zero);
-            if (active_bits & 0x00FF) != 0 {
-                let tc_lo = _mm_unpacklo_epi8(tc_x4, tc_sign);
-                deblock_luma_lt4_half8(
-                    _mm_unpacklo_epi8(p2, zero),
-                    &mut p1_lo,
-                    &mut p0_lo,
-                    &mut q0_lo,
-                    &mut q1_lo,
-                    _mm_unpacklo_epi8(q2, zero),
-                    beta_vec,
-                    tc_lo,
-                    _mm_unpacklo_epi8(active, active),
-                );
-            }
+            let p1_orig = $p1;
+            let q1_orig = $q1;
+            let avg_p0q0 = _mm_avg_epu8($p0, $q0);
 
-            let mut p1_hi = _mm_unpackhi_epi8($p1, zero);
-            let mut p0_hi = _mm_unpackhi_epi8($p0, zero);
-            let mut q0_hi = _mm_unpackhi_epi8($q0, zero);
-            let mut q1_hi = _mm_unpackhi_epi8($q1, zero);
-            if (active_bits & 0xFF00) != 0 {
-                let tc_hi = _mm_unpackhi_epi8(tc_x4, tc_sign);
-                deblock_luma_lt4_half8(
-                    _mm_unpackhi_epi8(p2, zero),
-                    &mut p1_hi,
-                    &mut p0_hi,
-                    &mut q0_hi,
-                    &mut q1_hi,
-                    _mm_unpackhi_epi8(q2, zero),
-                    beta_vec,
-                    tc_hi,
-                    _mm_unpackhi_epi8(active, active),
-                );
-            }
+            // p1' = clip3(floor((p2 + avg_p0q0) / 2), p1 - tc_p1, p1 + tc_p1)
+            let tc_p1 = _mm_and_si128(tc0_act, cond_p2);
+            let p1_tgt = avg_down_u8(p2, avg_p0q0, one);
+            let p1_new = _mm_min_epu8(
+                _mm_max_epu8(p1_tgt, _mm_subs_epu8(p1_orig, tc_p1)),
+                _mm_adds_epu8(p1_orig, tc_p1),
+            );
 
-            $p1 = _mm_packus_epi16(p1_lo, p1_hi);
-            $p0 = _mm_packus_epi16(p0_lo, p0_hi);
-            $q0 = _mm_packus_epi16(q0_lo, q0_hi);
-            $q1 = _mm_packus_epi16(q1_lo, q1_hi);
+            let tc_q1 = _mm_and_si128(tc0_act, cond_q2);
+            let q1_tgt = avg_down_u8(q2, avg_p0q0, one);
+            let q1_new = _mm_min_epu8(
+                _mm_max_epu8(q1_tgt, _mm_subs_epu8(q1_orig, tc_q1)),
+                _mm_adds_epu8(q1_orig, tc_q1),
+            );
+
+            apply_p0q0_lt4_u8(p1_orig, &mut $p0, &mut $q0, q1_orig, tc_i, one, all_ones);
+            $p1 = p1_new;
+            $q1 = q1_new;
             true
         }
     }};
 }
 
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "sse2")]
-#[inline]
-fn deblock_luma_eq4_half8(
-    p3_16: __m128i,
-    p2_16: &mut __m128i,
-    p1_16: &mut __m128i,
-    p0_16: &mut __m128i,
-    q0_16: &mut __m128i,
-    q1_16: &mut __m128i,
-    q2_16: &mut __m128i,
-    q3_16: __m128i,
-    beta_vec: __m128i,
-    cond_small: __m128i,
-    mask_filter: __m128i,
-) {
-    let two = _mm_set1_epi16(2);
-    let four = _mm_set1_epi16(4);
-
-    let diff_p2p0 = _mm_max_epi16(_mm_sub_epi16(*p2_16, *p0_16), _mm_sub_epi16(*p0_16, *p2_16));
-    let cond_p2p0 = _mm_and_si128(cond_small, _mm_cmplt_epi16(diff_p2p0, beta_vec));
-
-    let diff_q2q0 = _mm_max_epi16(_mm_sub_epi16(*q2_16, *q0_16), _mm_sub_epi16(*q0_16, *q2_16));
-    let cond_q2q0 = _mm_and_si128(cond_small, _mm_cmplt_epi16(diff_q2q0, beta_vec));
-
-    let p0_default = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_slli_epi16(*p1_16, 1), _mm_add_epi16(*p0_16, *q1_16)),
-            two,
-        ),
-        2,
-    );
-    let q0_default = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_slli_epi16(*q1_16, 1), _mm_add_epi16(*q0_16, *p1_16)),
-            two,
-        ),
-        2,
-    );
-
-    let p0_p2p0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(
-                _mm_add_epi16(
-                    *p2_16,
-                    _mm_slli_epi16(_mm_add_epi16(*p1_16, _mm_add_epi16(*p0_16, *q0_16)), 1),
-                ),
-                *q1_16,
-            ),
-            four,
-        ),
-        3,
-    );
-    let p1_p2p0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_add_epi16(*p2_16, *p1_16), _mm_add_epi16(*p0_16, *q0_16)),
-            two,
-        ),
-        2,
-    );
-    let p2_p2p0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(
-                _mm_add_epi16(
-                    _mm_slli_epi16(p3_16, 1),
-                    _mm_add_epi16(_mm_slli_epi16(*p2_16, 1), *p2_16),
-                ),
-                _mm_add_epi16(_mm_add_epi16(*p1_16, *p0_16), *q0_16),
-            ),
-            four,
-        ),
-        3,
-    );
-
-    let q0_q2q0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(
-                _mm_add_epi16(
-                    *p1_16,
-                    _mm_slli_epi16(_mm_add_epi16(*p0_16, _mm_add_epi16(*q0_16, *q1_16)), 1),
-                ),
-                *q2_16,
-            ),
-            four,
-        ),
-        3,
-    );
-    let q1_q2q0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_add_epi16(*p0_16, *q0_16), _mm_add_epi16(*q1_16, *q2_16)),
-            two,
-        ),
-        2,
-    );
-    let q2_q2q0 = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(
-                _mm_add_epi16(
-                    _mm_slli_epi16(q3_16, 1),
-                    _mm_add_epi16(_mm_slli_epi16(*q2_16, 1), *q2_16),
-                ),
-                _mm_add_epi16(_mm_add_epi16(*q1_16, *q0_16), *p0_16),
-            ),
-            four,
-        ),
-        3,
-    );
-
-    let p0_cand = _mm_or_si128(
-        _mm_and_si128(cond_p2p0, p0_p2p0),
-        _mm_andnot_si128(cond_p2p0, p0_default),
-    );
-    let p0_out = _mm_or_si128(
-        _mm_and_si128(mask_filter, p0_cand),
-        _mm_andnot_si128(mask_filter, *p0_16),
-    );
-    let p1_out = _mm_or_si128(
-        _mm_and_si128(cond_p2p0, p1_p2p0),
-        _mm_andnot_si128(cond_p2p0, *p1_16),
-    );
-    let p2_out = _mm_or_si128(
-        _mm_and_si128(cond_p2p0, p2_p2p0),
-        _mm_andnot_si128(cond_p2p0, *p2_16),
-    );
-
-    let q0_cand = _mm_or_si128(
-        _mm_and_si128(cond_q2q0, q0_q2q0),
-        _mm_andnot_si128(cond_q2q0, q0_default),
-    );
-    let q0_out = _mm_or_si128(
-        _mm_and_si128(mask_filter, q0_cand),
-        _mm_andnot_si128(mask_filter, *q0_16),
-    );
-    let q1_out = _mm_or_si128(
-        _mm_and_si128(cond_q2q0, q1_q2q0),
-        _mm_andnot_si128(cond_q2q0, *q1_16),
-    );
-    let q2_out = _mm_or_si128(
-        _mm_and_si128(cond_q2q0, q2_q2q0),
-        _mm_andnot_si128(cond_q2q0, *q2_16),
-    );
-
-    *p2_16 = p2_out;
-    *p1_16 = p1_out;
-    *p0_16 = p0_out;
-    *q0_16 = q0_out;
-    *q1_16 = q1_out;
-    *q2_16 = q2_out;
-}
-
-/// Expanded inline into `_h` and `_v` for the same reason as [`deblock_luma_lt4_vec`].
+/// Applies the exact H.264 bS == 4 luma filter across 16 lanes in pure 8-bit SSE2.
+/// Expanded inline so `p3`/`q3` loads stay deferred until `pass != 0`.
 macro_rules! deblock_luma_eq4_vec {
     ($p3:expr, $p2:ident, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:ident, $q3:expr, $alpha:expr, $beta:expr) => {{
         let (alpha, beta) = ($alpha, $beta);
         let zero = _mm_setzero_si128();
         let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
         let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
-        let abs_p0q0 = _mm_or_si128(_mm_subs_epu8($p0, $q0), _mm_subs_epu8($q0, $p0));
-        let abs_p1p0 = _mm_or_si128(_mm_subs_epu8($p1, $p0), _mm_subs_epu8($p0, $p1));
-        let abs_q1q0 = _mm_or_si128(_mm_subs_epu8($q1, $q0), _mm_subs_epu8($q0, $q1));
+        let abs_p0q0 = abs_diff_u8($p0, $q0);
         let fail_a = _mm_subs_epu8(abs_p0q0, a_thr);
-        let fail_b = _mm_subs_epu8(_mm_max_epu8(abs_p1p0, abs_q1q0), b_thr);
+        let fail_b = _mm_subs_epu8(
+            _mm_max_epu8(abs_diff_u8($p1, $p0), abs_diff_u8($q1, $q0)),
+            b_thr,
+        );
         let pass = _mm_cmpeq_epi8(_mm_or_si128(fail_a, fail_b), zero);
-        let pass_bits = _mm_movemask_epi8(pass);
-        if pass_bits == 0 {
+        if _mm_movemask_epi8(pass) == 0 {
             false
         } else {
             let (p3, q3) = ($p3, $q3);
-            let beta_vec = _mm_set1_epi16(beta as i16);
+            let one = _mm_set1_epi8(1);
             let small_thr = _mm_set1_epi8((((alpha >> 2) + 2).min(256) - 1) as i8);
-            let cond_small_u8 = _mm_and_si128(
+            let cond_small = _mm_and_si128(
                 pass,
                 _mm_cmpeq_epi8(_mm_subs_epu8(abs_p0q0, small_thr), zero),
             );
+            let cond_p2 = _mm_and_si128(
+                cond_small,
+                _mm_cmpeq_epi8(_mm_subs_epu8(abs_diff_u8($p2, $p0), b_thr), zero),
+            );
+            let cond_q2 = _mm_and_si128(
+                cond_small,
+                _mm_cmpeq_epi8(_mm_subs_epu8(abs_diff_u8($q2, $q0), b_thr), zero),
+            );
 
-            let mut p2_lo = _mm_unpacklo_epi8($p2, zero);
-            let mut p1_lo = _mm_unpacklo_epi8($p1, zero);
-            let mut p0_lo = _mm_unpacklo_epi8($p0, zero);
-            let mut q0_lo = _mm_unpacklo_epi8($q0, zero);
-            let mut q1_lo = _mm_unpacklo_epi8($q1, zero);
-            let mut q2_lo = _mm_unpacklo_epi8($q2, zero);
-            if (pass_bits & 0x00FF) != 0 {
-                deblock_luma_eq4_half8(
-                    _mm_unpacklo_epi8(p3, zero),
-                    &mut p2_lo,
-                    &mut p1_lo,
-                    &mut p0_lo,
-                    &mut q0_lo,
-                    &mut q1_lo,
-                    &mut q2_lo,
-                    _mm_unpacklo_epi8(q3, zero),
-                    beta_vec,
-                    _mm_unpacklo_epi8(cond_small_u8, cond_small_u8),
-                    _mm_unpacklo_epi8(pass, pass),
-                );
-            }
+            let (p2v, p1v, p0v, q0v, q1v, q2v) = ($p2, $p1, $p0, $q0, $q1, $q2);
+            let apq = _mm_avg_epu8(p0v, q0v);
+            let rpq = _mm_and_si128(_mm_xor_si128(p0v, q0v), one);
+            let v_pq = _mm_sub_epi8(apq, rpq);
 
-            let mut p2_hi = _mm_unpackhi_epi8($p2, zero);
-            let mut p1_hi = _mm_unpackhi_epi8($p1, zero);
-            let mut p0_hi = _mm_unpackhi_epi8($p0, zero);
-            let mut q0_hi = _mm_unpackhi_epi8($q0, zero);
-            let mut q1_hi = _mm_unpackhi_epi8($q1, zero);
-            let mut q2_hi = _mm_unpackhi_epi8($q2, zero);
-            if (pass_bits & 0xFF00) != 0 {
-                deblock_luma_eq4_half8(
-                    _mm_unpackhi_epi8(p3, zero),
-                    &mut p2_hi,
-                    &mut p1_hi,
-                    &mut p0_hi,
-                    &mut q0_hi,
-                    &mut q1_hi,
-                    &mut q2_hi,
-                    _mm_unpackhi_epi8(q3, zero),
-                    beta_vec,
-                    _mm_unpackhi_epi8(cond_small_u8, cond_small_u8),
-                    _mm_unpackhi_epi8(pass, pass),
-                );
-            }
+            // P side
+            let ap21 = _mm_avg_epu8(p2v, p1v);
+            let rp21 = _mm_and_si128(_mm_xor_si128(p2v, p1v), one);
+            let p1_strong = avg4_from_pairs(ap21, apq, rp21, rpq);
+            let mp = avg_down_u8(p2v, q1v, one);
+            let amp = _mm_avg_epu8(mp, p1v);
+            let rmp = _mm_and_si128(_mm_xor_si128(mp, p1v), one);
+            let p0_strong = avg4_from_pairs(amp, apq, rmp, rpq);
+            let p0_def = _mm_avg_epu8(p1v, avg_down_u8(p0v, q1v, one));
+            let up = _mm_add_epi8(_mm_sub_epi8(ap21, rp21), _mm_and_si128(rp21, rpq));
+            let p2_strong = avg4_from_pairs(
+                _mm_avg_epu8(p3, p2v),
+                _mm_avg_epu8(up, v_pq),
+                _mm_and_si128(_mm_xor_si128(p3, p2v), one),
+                _mm_and_si128(_mm_xor_si128(up, v_pq), one),
+            );
+            $p0 = select_u8(pass, select_u8(cond_p2, p0_strong, p0_def), p0v);
+            $p1 = select_u8(cond_p2, p1_strong, p1v);
+            $p2 = select_u8(cond_p2, p2_strong, p2v);
 
-            $p2 = _mm_packus_epi16(p2_lo, p2_hi);
-            $p1 = _mm_packus_epi16(p1_lo, p1_hi);
-            $p0 = _mm_packus_epi16(p0_lo, p0_hi);
-            $q0 = _mm_packus_epi16(q0_lo, q0_hi);
-            $q1 = _mm_packus_epi16(q1_lo, q1_hi);
-            $q2 = _mm_packus_epi16(q2_lo, q2_hi);
+            // Q side
+            let aq12 = _mm_avg_epu8(q1v, q2v);
+            let rq12 = _mm_and_si128(_mm_xor_si128(q1v, q2v), one);
+            let q1_strong = avg4_from_pairs(aq12, apq, rq12, rpq);
+            let mq = avg_down_u8(q2v, p1v, one);
+            let amq = _mm_avg_epu8(mq, q1v);
+            let rmq = _mm_and_si128(_mm_xor_si128(mq, q1v), one);
+            let q0_strong = avg4_from_pairs(amq, apq, rmq, rpq);
+            let q0_def = _mm_avg_epu8(q1v, avg_down_u8(q0v, p1v, one));
+            let uq = _mm_add_epi8(_mm_sub_epi8(aq12, rq12), _mm_and_si128(rq12, rpq));
+            let q2_strong = avg4_from_pairs(
+                _mm_avg_epu8(q3, q2v),
+                _mm_avg_epu8(uq, v_pq),
+                _mm_and_si128(_mm_xor_si128(q3, q2v), one),
+                _mm_and_si128(_mm_xor_si128(uq, v_pq), one),
+            );
+            $q0 = select_u8(pass, select_u8(cond_q2, q0_strong, q0_def), q0v);
+            $q1 = select_u8(cond_q2, q1_strong, q1v);
+            $q2 = select_u8(cond_q2, q2_strong, q2v);
             true
         }
     }};
-}
-
-#[target_feature(enable = "sse2")]
-#[inline]
-fn deblock_chroma_lt4_half8(
-    p1_16: __m128i,
-    p0_16: &mut __m128i,
-    q0_16: &mut __m128i,
-    q1_16: __m128i,
-    tc0_vec: __m128i,
-    mask_filter: __m128i,
-) {
-    let zero = _mm_setzero_si128();
-    let four = _mm_set1_epi16(4);
-    let max_u8 = _mm_set1_epi16(255);
-
-    let diff_q0p0_x4 = _mm_slli_epi16(_mm_sub_epi16(*q0_16, *p0_16), 2);
-    let diff_p1q1 = _mm_sub_epi16(p1_16, q1_16);
-    let t_deta = _mm_srai_epi16(
-        _mm_add_epi16(_mm_add_epi16(diff_q0p0_x4, diff_p1q1), four),
-        3,
-    );
-    let neg_tc0 = _mm_sub_epi16(zero, tc0_vec);
-    let deta = _mm_min_epi16(_mm_max_epi16(t_deta, neg_tc0), tc0_vec);
-
-    let p0_cand = _mm_max_epi16(_mm_min_epi16(_mm_add_epi16(*p0_16, deta), max_u8), zero);
-    let q0_cand = _mm_max_epi16(_mm_min_epi16(_mm_sub_epi16(*q0_16, deta), max_u8), zero);
-
-    *p0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, p0_cand),
-        _mm_andnot_si128(mask_filter, *p0_16),
-    );
-    *q0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, q0_cand),
-        _mm_andnot_si128(mask_filter, *q0_16),
-    );
 }
 
 #[target_feature(enable = "sse2")]
@@ -481,10 +299,10 @@ fn deblock_chroma_lt4_vec<const TWO_PLANES: bool>(
     q1: __m128i,
     alpha: i32,
     beta: i32,
-    tc: &[i8; 4],
-) -> (bool, bool) {
+    tc_w: u32,
+) -> u32 {
     let zero = _mm_setzero_si128();
-    let tc_bytes = _mm_cvtsi32_si128(i32::from_ne_bytes(tc.map(|x| x as u8)));
+    let tc_bytes = _mm_cvtsi32_si128(tc_w as i32);
     let tc_x2 = _mm_unpacklo_epi8(tc_bytes, tc_bytes);
     let tc_x2_full = if TWO_PLANES {
         _mm_unpacklo_epi64(tc_x2, tc_x2)
@@ -492,87 +310,19 @@ fn deblock_chroma_lt4_vec<const TWO_PLANES: bool>(
         tc_x2
     };
     let tc_gt_0 = _mm_cmpgt_epi8(tc_x2_full, zero);
-    let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, alpha, beta);
+    let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
+    let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
+    let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, a_thr, b_thr, zero);
     let active = _mm_and_si128(pass, tc_gt_0);
-    let active_bits = _mm_movemask_epi8(active);
-    let mod_lo = (active_bits & 0x00FF) != 0;
-    let mod_hi = TWO_PLANES && (active_bits & 0xFF00) != 0;
-    if !(mod_lo || mod_hi) {
-        return (false, false);
+    let active_bits = (_mm_movemask_epi8(active) as u32) & if TWO_PLANES { 0xFFFF } else { 0x00FF };
+    if active_bits == 0 {
+        return 0;
     }
-    // Lanes with `tc <= 0` have `active == 0` and are masked out inside `half8`, so zero-
-    // extending `tc_x2` is exact on every active lane (where `tc > 0`).
-    let tc0_vec = _mm_unpacklo_epi8(tc_x2, zero);
-
-    let mut p0_lo = _mm_unpacklo_epi8(*p0, zero);
-    let mut q0_lo = _mm_unpacklo_epi8(*q0, zero);
-    if mod_lo {
-        deblock_chroma_lt4_half8(
-            _mm_unpacklo_epi8(p1, zero),
-            &mut p0_lo,
-            &mut q0_lo,
-            _mm_unpacklo_epi8(q1, zero),
-            tc0_vec,
-            _mm_unpacklo_epi8(active, active),
-        );
-    }
-
-    if TWO_PLANES {
-        let mut p0_hi = _mm_unpackhi_epi8(*p0, zero);
-        let mut q0_hi = _mm_unpackhi_epi8(*q0, zero);
-        if mod_hi {
-            deblock_chroma_lt4_half8(
-                _mm_unpackhi_epi8(p1, zero),
-                &mut p0_hi,
-                &mut q0_hi,
-                _mm_unpackhi_epi8(q1, zero),
-                tc0_vec,
-                _mm_unpackhi_epi8(active, active),
-            );
-        }
-        *p0 = _mm_packus_epi16(p0_lo, p0_hi);
-        *q0 = _mm_packus_epi16(q0_lo, q0_hi);
-    } else {
-        *p0 = _mm_packus_epi16(p0_lo, zero);
-        *q0 = _mm_packus_epi16(q0_lo, zero);
-    }
-    (mod_lo, mod_hi)
-}
-
-#[target_feature(enable = "sse2")]
-#[inline]
-fn deblock_chroma_eq4_half8(
-    p1_16: __m128i,
-    p0_16: &mut __m128i,
-    q0_16: &mut __m128i,
-    q1_16: __m128i,
-    mask_filter: __m128i,
-) {
-    let two = _mm_set1_epi16(2);
-
-    let p0_cand = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_slli_epi16(p1_16, 1), _mm_add_epi16(*p0_16, q1_16)),
-            two,
-        ),
-        2,
-    );
-    let q0_cand = _mm_srai_epi16(
-        _mm_add_epi16(
-            _mm_add_epi16(_mm_slli_epi16(q1_16, 1), _mm_add_epi16(*q0_16, p1_16)),
-            two,
-        ),
-        2,
-    );
-
-    *p0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, p0_cand),
-        _mm_andnot_si128(mask_filter, *p0_16),
-    );
-    *q0_16 = _mm_or_si128(
-        _mm_and_si128(mask_filter, q0_cand),
-        _mm_andnot_si128(mask_filter, *q0_16),
-    );
+    let tc_i = _mm_and_si128(tc_x2_full, active);
+    let one = _mm_set1_epi8(1);
+    let all_ones = _mm_cmpeq_epi32(zero, zero);
+    apply_p0q0_lt4_u8(p1, p0, q0, q1, tc_i, one, all_ones);
+    active_bits
 }
 
 #[target_feature(enable = "sse2")]
@@ -584,47 +334,21 @@ fn deblock_chroma_eq4_vec<const TWO_PLANES: bool>(
     q1: __m128i,
     alpha: i32,
     beta: i32,
-) -> (bool, bool) {
-    let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, alpha, beta);
-    let pass_bits = _mm_movemask_epi8(pass);
-    let mod_lo = (pass_bits & 0x00FF) != 0;
-    let mod_hi = TWO_PLANES && (pass_bits & 0xFF00) != 0;
-    if !(mod_lo || mod_hi) {
-        return (false, false);
-    }
+) -> u32 {
     let zero = _mm_setzero_si128();
-
-    let mut p0_lo = _mm_unpacklo_epi8(*p0, zero);
-    let mut q0_lo = _mm_unpacklo_epi8(*q0, zero);
-    if mod_lo {
-        deblock_chroma_eq4_half8(
-            _mm_unpacklo_epi8(p1, zero),
-            &mut p0_lo,
-            &mut q0_lo,
-            _mm_unpacklo_epi8(q1, zero),
-            _mm_unpacklo_epi8(pass, pass),
-        );
+    let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
+    let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
+    let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, a_thr, b_thr, zero);
+    let pass_bits = (_mm_movemask_epi8(pass) as u32) & if TWO_PLANES { 0xFFFF } else { 0x00FF };
+    if pass_bits == 0 {
+        return 0;
     }
-
-    if TWO_PLANES {
-        let mut p0_hi = _mm_unpackhi_epi8(*p0, zero);
-        let mut q0_hi = _mm_unpackhi_epi8(*q0, zero);
-        if mod_hi {
-            deblock_chroma_eq4_half8(
-                _mm_unpackhi_epi8(p1, zero),
-                &mut p0_hi,
-                &mut q0_hi,
-                _mm_unpackhi_epi8(q1, zero),
-                _mm_unpackhi_epi8(pass, pass),
-            );
-        }
-        *p0 = _mm_packus_epi16(p0_lo, p0_hi);
-        *q0 = _mm_packus_epi16(q0_lo, q0_hi);
-    } else {
-        *p0 = _mm_packus_epi16(p0_lo, zero);
-        *q0 = _mm_packus_epi16(q0_lo, zero);
-    }
-    (mod_lo, mod_hi)
+    let one = _mm_set1_epi8(1);
+    let p0_cand = _mm_avg_epu8(p1, avg_down_u8(*p0, q1, one));
+    let q0_cand = _mm_avg_epu8(q1, avg_down_u8(*q0, p1, one));
+    *p0 = select_u8(pass, p0_cand, *p0);
+    *q0 = select_u8(pass, q0_cand, *q0);
+    pass_bits
 }
 
 // ============================================================================
@@ -740,28 +464,44 @@ fn load_16x8_rows<R: BlockRows>(
     __m128i,
     __m128i,
 ) {
-    let (mut h, t) = s.split_rows::<8, 16>().expect("stride >= 8");
-    let mut next64 = || i64::from_ne_bytes(h.next().expect("15 head rows"));
-    let (lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7) = (
-        next64(),
-        next64(),
-        next64(),
-        next64(),
-        next64(),
-        next64(),
-        next64(),
-        next64(),
-    );
+    let ([q0, q1, q2, q3], st) = s.all_4_quads::<8>();
+    let (a0, a1, a2, a3) = R::read_quad::<8>(q0, st);
+    let (a4, a5, a6, a7) = R::read_quad::<8>(q1, st);
+    let (b0, b1, b2, b3) = R::read_quad::<8>(q2, st);
+    let (b4, b5, b6, b7) = R::read_quad::<8>(q3, st);
     (
-        _mm_set_epi64x(next64(), lo0),
-        _mm_set_epi64x(next64(), lo1),
-        _mm_set_epi64x(next64(), lo2),
-        _mm_set_epi64x(next64(), lo3),
-        _mm_set_epi64x(next64(), lo4),
-        _mm_set_epi64x(next64(), lo5),
-        _mm_set_epi64x(next64(), lo6),
-        _mm_set_epi64x(i64::from_ne_bytes(t()), lo7),
+        _mm_set_epi64x(i64::from_ne_bytes(b0), i64::from_ne_bytes(a0)),
+        _mm_set_epi64x(i64::from_ne_bytes(b1), i64::from_ne_bytes(a1)),
+        _mm_set_epi64x(i64::from_ne_bytes(b2), i64::from_ne_bytes(a2)),
+        _mm_set_epi64x(i64::from_ne_bytes(b3), i64::from_ne_bytes(a3)),
+        _mm_set_epi64x(i64::from_ne_bytes(b4), i64::from_ne_bytes(a4)),
+        _mm_set_epi64x(i64::from_ne_bytes(b5), i64::from_ne_bytes(a5)),
+        _mm_set_epi64x(i64::from_ne_bytes(b6), i64::from_ne_bytes(a6)),
+        _mm_set_epi64x(i64::from_ne_bytes(b7), i64::from_ne_bytes(a7)),
     )
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn store_luma_4x4(s: &mut PlaneSpanMut<'_>, y0: usize, v: __m128i) {
+    let lo = _mm_cvtsi128_si64(v) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64;
+    *s.row_mut::<4>(y0, 2) = (lo as u32).to_ne_bytes();
+    *s.row_mut::<4>(y0 + 1, 2) = ((lo >> 32) as u32).to_ne_bytes();
+    *s.row_mut::<4>(y0 + 2, 2) = (hi as u32).to_ne_bytes();
+    *s.row_mut::<4>(y0 + 3, 2) = ((hi >> 32) as u32).to_ne_bytes();
+}
+
+#[inline(always)]
+fn store_chroma_2x8(s: &mut PlaneSpanMut<'_>, lo: u64, hi: u64) {
+    *s.row_mut::<2>(0, 1) = (lo as u16).to_ne_bytes();
+    *s.row_mut::<2>(1, 1) = ((lo >> 16) as u16).to_ne_bytes();
+    *s.row_mut::<2>(2, 1) = ((lo >> 32) as u16).to_ne_bytes();
+    *s.row_mut::<2>(3, 1) = ((lo >> 48) as u16).to_ne_bytes();
+    *s.row_mut::<2>(4, 1) = (hi as u16).to_ne_bytes();
+    *s.row_mut::<2>(5, 1) = ((hi >> 16) as u16).to_ne_bytes();
+    *s.row_mut::<2>(6, 1) = ((hi >> 32) as u16).to_ne_bytes();
+    *s.row_mut::<2>(7, 1) = ((hi >> 48) as u16).to_ne_bytes();
 }
 
 #[target_feature(enable = "sse2")]
@@ -770,44 +510,44 @@ fn load_chroma_4x8_transposed<R1: BlockRows, R2: BlockRows>(
     sb: &R1,
     sr: &R2,
 ) -> (__m128i, __m128i, __m128i, __m128i) {
-    let (mut hb, tb) = sb.split_rows::<4, 8>().expect("stride >= 4");
-    let (mut hr, tr) = sr.split_rows::<4, 8>().expect("stride >= 4");
-    let mut row = || {
-        _mm_setr_epi32(
-            i32::from_ne_bytes(hb.next().expect("cb row")),
-            i32::from_ne_bytes(hr.next().expect("cr row")),
-            0,
-            0,
-        )
+    let ([qb0, qb1], stb) = sb.all_2_quads::<4>();
+    let ([qr0, qr1], str_) = sr.all_2_quads::<4>();
+    let (b0, b1, b2, b3) = R1::read_quad::<4>(qb0, stb);
+    let (b4, b5, b6, b7) = R1::read_quad::<4>(qb1, stb);
+    let (r0, r1, r2, r3) = R2::read_quad::<4>(qr0, str_);
+    let (r4, r5, r6, r7) = R2::read_quad::<4>(qr1, str_);
+    let pair = |cb: [u8; 4], cr: [u8; 4]| {
+        let w = (u32::from_ne_bytes(cb) as u64) | ((u32::from_ne_bytes(cr) as u64) << 32);
+        _mm_cvtsi64_si128(w as i64)
     };
-    let (r0, r1, r2, r3, r4, r5, r6) = (row(), row(), row(), row(), row(), row(), row());
     transpose_chroma_4x8_u8(
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        r5,
-        r6,
-        _mm_setr_epi32(i32::from_ne_bytes(tb()), i32::from_ne_bytes(tr()), 0, 0),
+        pair(b0, r0),
+        pair(b1, r1),
+        pair(b2, r2),
+        pair(b3, r3),
+        pair(b4, r4),
+        pair(b5, r5),
+        pair(b6, r6),
+        pair(b7, r7),
     )
 }
 
 #[target_feature(enable = "sse2")]
 #[inline]
 fn load_chroma42_4x8_transposed<R: BlockRows>(s: &R) -> (__m128i, __m128i, __m128i, __m128i) {
-    let (mut h, t) = s.split_rows::<4, 8>().expect("stride >= 4");
-    let mut row = || _mm_cvtsi32_si128(i32::from_ne_bytes(h.next().expect("cbcr row")));
-    let (r0, r1, r2, r3, r4, r5, r6) = (row(), row(), row(), row(), row(), row(), row());
+    let ([q0, q1], st) = s.all_2_quads::<4>();
+    let (r0, r1, r2, r3) = R::read_quad::<4>(q0, st);
+    let (r4, r5, r6, r7) = R::read_quad::<4>(q1, st);
+    let one = |b: [u8; 4]| _mm_cvtsi32_si128(i32::from_ne_bytes(b));
     transpose_chroma_4x8_u8(
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        r5,
-        r6,
-        _mm_cvtsi32_si128(i32::from_ne_bytes(t())),
+        one(r0),
+        one(r1),
+        one(r2),
+        one(r3),
+        one(r4),
+        one(r5),
+        one(r6),
+        one(r7),
     )
 }
 
@@ -817,25 +557,30 @@ simd_entry! {
         pix: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let mut s = pix.span_mut::<16, 6>(-3, 0);
-        let (mut h, r5) = s.split_rows_mut::<16, 6>().expect("stride >= 16");
-        let r0 = h.next().expect("row 0");
-        let r1 = h.next().expect("row 1");
-        let r2 = h.next().expect("row 2");
-        let r3 = h.next().expect("row 3");
-        let r4 = h.next().expect("row 4");
-        let mut p1 = ld16(r1);
-        let mut p0 = ld16(r2);
-        let mut q0 = ld16(r3);
-        let mut q1 = ld16(r4);
-        if deblock_luma_lt4_vec!(ld16(r0), p1, p0, q0, q1, ld16(r5), alpha, beta, tc) {
-            st16(r1, p1);
-            st16(r2, p0);
-            st16(r3, q0);
-            st16(r4, q1);
+        let sr = s.as_ref();
+        let mut p1 = ld16(&sr.row::<16>(1, 0));
+        let mut p0 = ld16(&sr.row::<16>(2, 0));
+        let mut q0 = ld16(&sr.row::<16>(3, 0));
+        let mut q1 = ld16(&sr.row::<16>(4, 0));
+        if deblock_luma_lt4_vec!(
+            ld16(&sr.row::<16>(0, 0)),
+            p1,
+            p0,
+            q0,
+            q1,
+            ld16(&sr.row::<16>(5, 0)),
+            alpha,
+            beta,
+            tc_w
+        ) {
+            st16(s.row_mut::<16>(1, 0), p1);
+            st16(s.row_mut::<16>(2, 0), p0);
+            st16(s.row_mut::<16>(3, 0), q0);
+            st16(s.row_mut::<16>(4, 0), q1);
         }
     }
 
@@ -844,7 +589,7 @@ simd_entry! {
         pix: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let mut s = pix.span_mut::<8, 16>(0, -4);
@@ -852,26 +597,16 @@ simd_entry! {
         let (_c0, c1, mut c2, mut c3, mut c4, mut c5, c6, _c7) =
             transpose_16x8_u8!(r0, r1, r2, r3, r4, r5, r6, r7);
 
-        if deblock_luma_lt4_vec!(c1, c2, c3, c4, c5, c6, alpha, beta, tc) {
+        if deblock_luma_lt4_vec!(c1, c2, c3, c4, c5, c6, alpha, beta, tc_w) {
             let a0 = _mm_unpacklo_epi8(c2, c3);
             let a1 = _mm_unpackhi_epi8(c2, c3);
             let b0 = _mm_unpacklo_epi8(c4, c5);
             let b1 = _mm_unpackhi_epi8(c4, c5);
 
-            let mut out = [[0u8; 4]; 16];
-            {
-                let flat = out.as_flattened_mut();
-                st16(&mut flat[0..16], _mm_unpacklo_epi16(a0, b0));
-                st16(&mut flat[16..32], _mm_unpackhi_epi16(a0, b0));
-                st16(&mut flat[32..48], _mm_unpacklo_epi16(a1, b1));
-                st16(&mut flat[48..64], _mm_unpackhi_epi16(a1, b1));
-            }
-
-            let (h, t) = s.split_rows_mut::<8, 16>().expect("stride >= 8");
-            for (dst_row, src4) in h.zip(&out[..15]) {
-                dst_row[2..6].copy_from_slice(src4);
-            }
-            t[2..6].copy_from_slice(&out[15]);
+            store_luma_4x4(&mut s, 0, _mm_unpacklo_epi16(a0, b0));
+            store_luma_4x4(&mut s, 4, _mm_unpackhi_epi16(a0, b0));
+            store_luma_4x4(&mut s, 8, _mm_unpacklo_epi16(a1, b1));
+            store_luma_4x4(&mut s, 12, _mm_unpackhi_epi16(a1, b1));
         }
     }
 
@@ -883,38 +618,31 @@ simd_entry! {
         _token: Sse2Token,
     ) {
         let mut s = pix.span_mut::<16, 8>(-4, 0);
-        let (mut h, r7) = s.split_rows_mut::<16, 8>().expect("stride >= 16");
-        let r0 = h.next().expect("row 0");
-        let r1 = h.next().expect("row 1");
-        let r2 = h.next().expect("row 2");
-        let r3 = h.next().expect("row 3");
-        let r4 = h.next().expect("row 4");
-        let r5 = h.next().expect("row 5");
-        let r6 = h.next().expect("row 6");
-        let mut p2 = ld16(r1);
-        let mut p1 = ld16(r2);
-        let mut p0 = ld16(r3);
-        let mut q0 = ld16(r4);
-        let mut q1 = ld16(r5);
-        let mut q2 = ld16(r6);
+        let sr = s.as_ref();
+        let mut p2 = ld16(&sr.row::<16>(1, 0));
+        let mut p1 = ld16(&sr.row::<16>(2, 0));
+        let mut p0 = ld16(&sr.row::<16>(3, 0));
+        let mut q0 = ld16(&sr.row::<16>(4, 0));
+        let mut q1 = ld16(&sr.row::<16>(5, 0));
+        let mut q2 = ld16(&sr.row::<16>(6, 0));
         if deblock_luma_eq4_vec!(
-            ld16(r0),
+            ld16(&sr.row::<16>(0, 0)),
             p2,
             p1,
             p0,
             q0,
             q1,
             q2,
-            ld16(r7),
+            ld16(&sr.row::<16>(7, 0)),
             alpha,
             beta
         ) {
-            st16(r1, p2);
-            st16(r2, p1);
-            st16(r3, p0);
-            st16(r4, q0);
-            st16(r5, q1);
-            st16(r6, q2);
+            st16(s.row_mut::<16>(1, 0), p2);
+            st16(s.row_mut::<16>(2, 0), p1);
+            st16(s.row_mut::<16>(3, 0), p0);
+            st16(s.row_mut::<16>(4, 0), q0);
+            st16(s.row_mut::<16>(5, 0), q1);
+            st16(s.row_mut::<16>(6, 0), q2);
         }
     }
 
@@ -937,16 +665,10 @@ simd_entry! {
             let r_outs = [
                 r0_out, r1_out, r2_out, r3_out, r4_out, r5_out, r6_out, r7_out,
             ];
-            let mut rows8 = [[0u8; 8]; 16];
-            for i in 0..8 {
-                rows8[i] = to8(r_outs[i]);
-                rows8[i + 8] = to8(_mm_srli_si128(r_outs[i], 8));
+            for (i, &rv) in r_outs.iter().enumerate() {
+                *s.row_mut::<8>(i, 0) = _mm_cvtsi128_si64(rv).to_ne_bytes();
+                *s.row_mut::<8>(i + 8, 0) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(rv)).to_ne_bytes();
             }
-            let (h, t) = s.split_rows_mut::<8, 16>().expect("stride >= 8");
-            for (dst_row, src8) in h.zip(&rows8[..15]) {
-                *dst_row = *src8;
-            }
-            *t = rows8[15];
         }
     }
 
@@ -956,36 +678,33 @@ simd_entry! {
         cr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let (mut sb, mut sr) = (cb.span_mut::<8, 4>(-2, 0), cr.span_mut::<8, 4>(-2, 0));
-        let (mut hb, b3) = sb.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let (mut hr, r3) = sr.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let (b0, b1, b2) = (
-            hb.next().expect("cb 0"),
-            hb.next().expect("cb 1"),
-            hb.next().expect("cb 2"),
-        );
-        let (r0, r1, r2) = (
-            hr.next().expect("cr 0"),
-            hr.next().expect("cr 1"),
-            hr.next().expect("cr 2"),
-        );
-        let p1 = _mm_set_epi64x(i64::from_ne_bytes(*r0), i64::from_ne_bytes(*b0));
-        let mut p0 = _mm_set_epi64x(i64::from_ne_bytes(*r1), i64::from_ne_bytes(*b1));
-        let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(*r2), i64::from_ne_bytes(*b2));
-        let q1 = _mm_set_epi64x(i64::from_ne_bytes(*r3), i64::from_ne_bytes(*b3));
+        let (b0, b1, b2, b3) = {
+            let r = sb.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let (r0, r1, r2, r3) = {
+            let r = sr.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let p1 = _mm_set_epi64x(i64::from_ne_bytes(r0), i64::from_ne_bytes(b0));
+        let mut p0 = _mm_set_epi64x(i64::from_ne_bytes(r1), i64::from_ne_bytes(b1));
+        let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(r2), i64::from_ne_bytes(b2));
+        let q1 = _mm_set_epi64x(i64::from_ne_bytes(r3), i64::from_ne_bytes(b3));
 
-        let (mod_cb, mod_cr) =
-            deblock_chroma_lt4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta, tc);
-        if mod_cb {
-            *b1 = to8(p0);
-            *b2 = to8(q0);
+        let bits = deblock_chroma_lt4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w);
+        if (bits & 0x00FF) != 0 {
+            *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+            *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
         }
-        if mod_cr {
-            *r1 = to8(_mm_srli_si128(p0, 8));
-            *r2 = to8(_mm_srli_si128(q0, 8));
+        if (bits & 0xFF00) != 0 {
+            *sr.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
+            *sr.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
         }
     }
 
@@ -995,31 +714,28 @@ simd_entry! {
         cr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let (mut sb, mut sr) = (cb.span_mut::<4, 8>(0, -2), cr.span_mut::<4, 8>(0, -2));
         let (t0, mut t1, mut t2, t3) = load_chroma_4x8_transposed(&sb.as_ref(), &sr.as_ref());
 
-        let (mod_cb, mod_cr) =
-            deblock_chroma_lt4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta, tc);
-        if mod_cb {
-            let mut out_cb = [[0u8; 2]; 8];
-            st16(out_cb.as_flattened_mut(), _mm_unpacklo_epi8(t1, t2));
-            let (hb, tb) = sb.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in hb.zip(&out_cb[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            tb[1..3].copy_from_slice(&out_cb[7]);
+        let bits = deblock_chroma_lt4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
+        if (bits & 0x00FF) != 0 {
+            let v = _mm_unpacklo_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut sb,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
-        if mod_cr {
-            let mut out_cr = [[0u8; 2]; 8];
-            st16(out_cr.as_flattened_mut(), _mm_unpackhi_epi8(t1, t2));
-            let (hr, tr) = sr.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in hr.zip(&out_cr[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            tr[1..3].copy_from_slice(&out_cr[7]);
+        if (bits & 0xFF00) != 0 {
+            let v = _mm_unpackhi_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut sr,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
     }
 
@@ -1032,31 +748,29 @@ simd_entry! {
         _token: Sse2Token,
     ) {
         let (mut sb, mut sr) = (cb.span_mut::<8, 4>(-2, 0), cr.span_mut::<8, 4>(-2, 0));
-        let (mut hb, b3) = sb.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let (mut hr, r3) = sr.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let (b0, b1, b2) = (
-            hb.next().expect("cb 0"),
-            hb.next().expect("cb 1"),
-            hb.next().expect("cb 2"),
-        );
-        let (r0, r1, r2) = (
-            hr.next().expect("cr 0"),
-            hr.next().expect("cr 1"),
-            hr.next().expect("cr 2"),
-        );
-        let p1 = _mm_set_epi64x(i64::from_ne_bytes(*r0), i64::from_ne_bytes(*b0));
-        let mut p0 = _mm_set_epi64x(i64::from_ne_bytes(*r1), i64::from_ne_bytes(*b1));
-        let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(*r2), i64::from_ne_bytes(*b2));
-        let q1 = _mm_set_epi64x(i64::from_ne_bytes(*r3), i64::from_ne_bytes(*b3));
+        let (b0, b1, b2, b3) = {
+            let r = sb.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let (r0, r1, r2, r3) = {
+            let r = sr.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let p1 = _mm_set_epi64x(i64::from_ne_bytes(r0), i64::from_ne_bytes(b0));
+        let mut p0 = _mm_set_epi64x(i64::from_ne_bytes(r1), i64::from_ne_bytes(b1));
+        let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(r2), i64::from_ne_bytes(b2));
+        let q1 = _mm_set_epi64x(i64::from_ne_bytes(r3), i64::from_ne_bytes(b3));
 
-        let (mod_cb, mod_cr) = deblock_chroma_eq4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta);
-        if mod_cb {
-            *b1 = to8(p0);
-            *b2 = to8(q0);
+        let bits = deblock_chroma_eq4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta);
+        if (bits & 0x00FF) != 0 {
+            *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+            *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
         }
-        if mod_cr {
-            *r1 = to8(_mm_srli_si128(p0, 8));
-            *r2 = to8(_mm_srli_si128(q0, 8));
+        if (bits & 0xFF00) != 0 {
+            *sr.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
+            *sr.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
         }
     }
 
@@ -1071,24 +785,22 @@ simd_entry! {
         let (mut sb, mut sr) = (cb.span_mut::<4, 8>(0, -2), cr.span_mut::<4, 8>(0, -2));
         let (t0, mut t1, mut t2, t3) = load_chroma_4x8_transposed(&sb.as_ref(), &sr.as_ref());
 
-        let (mod_cb, mod_cr) = deblock_chroma_eq4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta);
-        if mod_cb {
-            let mut out_cb = [[0u8; 2]; 8];
-            st16(out_cb.as_flattened_mut(), _mm_unpacklo_epi8(t1, t2));
-            let (hb, tb) = sb.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in hb.zip(&out_cb[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            tb[1..3].copy_from_slice(&out_cb[7]);
+        let bits = deblock_chroma_eq4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta);
+        if (bits & 0x00FF) != 0 {
+            let v = _mm_unpacklo_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut sb,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
-        if mod_cr {
-            let mut out_cr = [[0u8; 2]; 8];
-            st16(out_cr.as_flattened_mut(), _mm_unpackhi_epi8(t1, t2));
-            let (hr, tr) = sr.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in hr.zip(&out_cr[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            tr[1..3].copy_from_slice(&out_cr[7]);
+        if (bits & 0xFF00) != 0 {
+            let v = _mm_unpackhi_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut sr,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
     }
 
@@ -1097,21 +809,22 @@ simd_entry! {
         cbcr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let mut s = cbcr.span_mut::<8, 4>(-2, 0);
-        let (mut h, r3) = s.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let r0 = h.next().expect("row 0");
-        let r1 = h.next().expect("row 1");
-        let r2 = h.next().expect("row 2");
-        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r0));
-        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r1));
-        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r2));
-        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r3));
-        if deblock_chroma_lt4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta, tc).0 {
-            *r1 = to8(p0);
-            *r2 = to8(q0);
+        let (r0, r1, r2, r3) = {
+            let r = s.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r0));
+        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r1));
+        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r2));
+        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r3));
+        if deblock_chroma_lt4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w) != 0 {
+            *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+            *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
         }
     }
 
@@ -1120,19 +833,18 @@ simd_entry! {
         cbcr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: Sse2Token,
     ) {
         let mut s = cbcr.span_mut::<4, 8>(0, -2);
         let (t0, mut t1, mut t2, t3) = load_chroma42_4x8_transposed(&s.as_ref());
-        if deblock_chroma_lt4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta, tc).0 {
-            let mut out = [[0u8; 2]; 8];
-            st16(out.as_flattened_mut(), _mm_unpacklo_epi8(t1, t2));
-            let (h, t) = s.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in h.zip(&out[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            t[1..3].copy_from_slice(&out[7]);
+        if deblock_chroma_lt4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w) != 0 {
+            let v = _mm_unpacklo_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut s,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
     }
 
@@ -1144,17 +856,18 @@ simd_entry! {
         _token: Sse2Token,
     ) {
         let mut s = cbcr.span_mut::<8, 4>(-2, 0);
-        let (mut h, r3) = s.split_rows_mut::<8, 4>().expect("stride >= 8");
-        let r0 = h.next().expect("row 0");
-        let r1 = h.next().expect("row 1");
-        let r2 = h.next().expect("row 2");
-        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r0));
-        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r1));
-        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r2));
-        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r3));
-        if deblock_chroma_eq4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta).0 {
-            *r1 = to8(p0);
-            *r2 = to8(q0);
+        let (r0, r1, r2, r3) = {
+            let r = s.as_ref();
+            let (q, st) = r.all_1_quad::<8>();
+            crate::safe::plane::PlaneSpan::read_quad::<8>(q, st)
+        };
+        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r0));
+        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r1));
+        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r2));
+        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r3));
+        if deblock_chroma_eq4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta) != 0 {
+            *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+            *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
         }
     }
 
@@ -1167,16 +880,133 @@ simd_entry! {
     ) {
         let mut s = cbcr.span_mut::<4, 8>(0, -2);
         let (t0, mut t1, mut t2, t3) = load_chroma42_4x8_transposed(&s.as_ref());
-        if deblock_chroma_eq4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta).0 {
-            let mut out = [[0u8; 2]; 8];
-            st16(out.as_flattened_mut(), _mm_unpacklo_epi8(t1, t2));
-            let (h, t) = s.split_rows_mut::<4, 8>().expect("stride >= 4");
-            for (dst_row, src2) in h.zip(&out[..7]) {
-                dst_row[1..3].copy_from_slice(src2);
-            }
-            t[1..3].copy_from_slice(&out[7]);
+        if deblock_chroma_eq4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta) != 0 {
+            let v = _mm_unpacklo_epi8(t1, t2);
+            store_chroma_2x8(
+                &mut s,
+                _mm_cvtsi128_si64(v) as u64,
+                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+            );
         }
     }
+}
+
+/// Out-of-line directional entry points taking `tc_w` packed as a `u32` (4 little-endian `i8`
+/// lanes on x86_64) in a register, avoiding `[i8; 4]` stack store-to-load forwarding stalls,
+/// direction branches, and scalar-fallback register spills on the fast path.
+/// Caller must ensure `alpha > 0 && beta > 0` and at least one active lane in `tc_w`.
+#[inline(never)]
+pub fn deblock_luma_lt4_h_u32(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_luma_lt4_h(pix, alpha, beta, tc_w, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_luma_lt4_v_u32(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_luma_lt4_v(pix, alpha, beta, tc_w, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_luma_eq4_h_fast(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_luma_eq4_h(pix, alpha, beta, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_luma_eq4_v_fast(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_luma_eq4_v(pix, alpha, beta, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_chroma_lt4_h_u32(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    deblock_chroma_lt4_h(cb, cr, alpha, beta, tc_w, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_chroma_lt4_v_u32(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    deblock_chroma_lt4_v(cb, cr, alpha, beta, tc_w, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_chroma_eq4_h_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_h(cb, cr, alpha, beta, sse2_token());
+}
+
+#[inline(never)]
+pub fn deblock_chroma_eq4_v_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_v(cb, cr, alpha, beta, sse2_token());
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_luma_lt4_scalar_cold(
+    pix: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+    tc: &[i8; 4],
+) {
+    deblock_luma_lt4_scalar(pix, step_x, step_y, alpha, beta, tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_luma_eq4_scalar_cold(
+    pix: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_luma_eq4_scalar(pix, step_x, step_y, alpha, beta);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_lt4_scalar_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+    tc: &[i8; 4],
+) {
+    deblock_chroma_lt4_scalar(cb, cr, step_x, step_y, alpha, beta, tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_eq4_scalar_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_scalar(cb, cr, step_x, step_y, alpha, beta);
 }
 
 /// Accelerated Luma Lt4 filter (bS < 4).
@@ -1194,17 +1024,18 @@ pub fn deblock_luma_lt4(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || all_tc_neg(tc) {
+    let tc_w = pack_tc(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_neg_u32(tc_w) {
         return;
     }
     if step_y == 1 && pix.stride() >= 16 {
         debug_assert_eq!(step_x, pix.stride() as isize);
-        deblock_luma_lt4_h(pix, alpha, beta, tc, sse2_token());
+        deblock_luma_lt4_h_u32(pix, alpha, beta, tc_w);
     } else if step_x == 1 && pix.stride() >= 8 {
         debug_assert_eq!(step_y, pix.stride() as isize);
-        deblock_luma_lt4_v(pix, alpha, beta, tc, sse2_token());
+        deblock_luma_lt4_v_u32(pix, alpha, beta, tc_w);
     } else {
-        deblock_luma_lt4_scalar(pix, step_x, step_y, alpha, beta, tc);
+        deblock_luma_lt4_scalar_cold(pix, step_x, step_y, alpha, beta, tc);
     }
 }
 
@@ -1221,12 +1052,12 @@ pub fn deblock_luma_eq4(
     }
     if step_y == 1 && pix.stride() >= 16 {
         debug_assert_eq!(step_x, pix.stride() as isize);
-        deblock_luma_eq4_h(pix, alpha, beta, sse2_token());
+        deblock_luma_eq4_h_fast(pix, alpha, beta);
     } else if step_x == 1 && pix.stride() >= 8 {
         debug_assert_eq!(step_y, pix.stride() as isize);
-        deblock_luma_eq4_v(pix, alpha, beta, sse2_token());
+        deblock_luma_eq4_v_fast(pix, alpha, beta);
     } else {
-        deblock_luma_eq4_scalar(pix, step_x, step_y, alpha, beta);
+        deblock_luma_eq4_scalar_cold(pix, step_x, step_y, alpha, beta);
     }
 }
 
@@ -1240,19 +1071,20 @@ pub fn deblock_chroma_lt4(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || all_tc_non_pos(tc) {
+    let tc_w = pack_tc(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_non_pos_u32(tc_w) {
         return;
     }
     if step_y == 1 && cb.stride() >= 8 && cr.stride() >= 8 {
         debug_assert_eq!(step_x, cb.stride() as isize);
         debug_assert_eq!(step_x, cr.stride() as isize);
-        deblock_chroma_lt4_h(cb, cr, alpha, beta, tc, sse2_token());
+        deblock_chroma_lt4_h_u32(cb, cr, alpha, beta, tc_w);
     } else if step_x == 1 && cb.stride() >= 4 && cr.stride() >= 4 {
         debug_assert_eq!(step_y, cb.stride() as isize);
         debug_assert_eq!(step_y, cr.stride() as isize);
-        deblock_chroma_lt4_v(cb, cr, alpha, beta, tc, sse2_token());
+        deblock_chroma_lt4_v_u32(cb, cr, alpha, beta, tc_w);
     } else {
-        deblock_chroma_lt4_scalar(cb, cr, step_x, step_y, alpha, beta, tc);
+        deblock_chroma_lt4_scalar_cold(cb, cr, step_x, step_y, alpha, beta, tc);
     }
 }
 
@@ -1271,25 +1103,15 @@ pub fn deblock_chroma_eq4(
     if step_y == 1 && cb.stride() >= 8 && cr.stride() >= 8 {
         debug_assert_eq!(step_x, cb.stride() as isize);
         debug_assert_eq!(step_x, cr.stride() as isize);
-        deblock_chroma_eq4_h(cb, cr, alpha, beta, sse2_token());
+        deblock_chroma_eq4_h_fast(cb, cr, alpha, beta);
     } else if step_x == 1 && cb.stride() >= 4 && cr.stride() >= 4 {
         debug_assert_eq!(step_y, cb.stride() as isize);
         debug_assert_eq!(step_y, cr.stride() as isize);
-        deblock_chroma_eq4_v(cb, cr, alpha, beta, sse2_token());
+        deblock_chroma_eq4_v_fast(cb, cr, alpha, beta);
     } else {
-        deblock_chroma_eq4_scalar(cb, cr, step_x, step_y, alpha, beta);
+        deblock_chroma_eq4_scalar_cold(cb, cr, step_x, step_y, alpha, beta);
     }
 }
-
-// ============================================================================
-// Single-plane Chroma (the `*2` variants)
-// ============================================================================
-//
-// The decoder takes this pair, not the one above, when Cb and Cr carry different QPs:
-// each plane then has its own `alpha`, `beta` and `tc`, and is filtered on its own.
-// Upstream has no assembly for it — `DeblockChromaLt4V2_c` and friends are the only
-// implementations in `codec/common/src/deblocking_common.cpp` — so single-plane calls
-// run only the low 8-lane half (`TWO_PLANES = false`) of the SSE2 chroma cores.
 
 /// Accelerated single-plane Chroma Lt4 filter (bS < 4) — `DeblockChromaLt4V2_c` /
 /// `DeblockChromaLt4H2_c`.
@@ -1306,16 +1128,17 @@ pub fn deblock_chroma_lt42(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || all_tc_non_pos(tc) {
+    let tc_w = pack_tc(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_non_pos_u32(tc_w) {
         return;
     }
     let token = sse2_token();
     if step_y == 1 && cbcr.stride() >= 8 {
         debug_assert_eq!(step_x, cbcr.stride() as isize);
-        deblock_chroma_lt42_h(cbcr, alpha, beta, tc, token);
+        deblock_chroma_lt42_h(cbcr, alpha, beta, tc_w, token);
     } else if step_x == 1 && cbcr.stride() >= 4 {
         debug_assert_eq!(step_y, cbcr.stride() as isize);
-        deblock_chroma_lt42_v(cbcr, alpha, beta, tc, token);
+        deblock_chroma_lt42_v(cbcr, alpha, beta, tc_w, token);
     } else {
         deblock_chroma_lt42_scalar(cbcr, step_x, step_y, alpha, beta, tc);
     }
@@ -1553,7 +1376,7 @@ pub fn bs_calc(
 
 #[cfg(test)]
 mod tests {
-    use super::super::lanes::to16;
+    use super::super::lanes::{to8, to16};
     use super::*;
     use crate::safe::plane::PaddedPlane;
 

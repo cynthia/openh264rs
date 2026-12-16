@@ -174,7 +174,7 @@ impl<T> Pool<T> {
     ///
     /// # Panics
     /// If `id` is out of range, or — in a debug build only — stale.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, id: Id) -> &T {
         self.check(id);
         &self.slots[id.index()]
@@ -216,7 +216,6 @@ impl<T> Pool<T> {
             PoolRest {
                 lo,
                 hi,
-                cur: index,
                 #[cfg(debug_assertions)]
                 generations: &self.generations,
             },
@@ -318,7 +317,6 @@ impl<T> Pool<T> {
 pub struct PoolRest<'a, T> {
     lo: &'a [T],
     hi: &'a [T],
-    cur: usize,
     #[cfg(debug_assertions)]
     generations: &'a [u32],
 }
@@ -344,11 +342,14 @@ impl<'a, T> PoolRest<'a, T> {
     /// # Panics
     /// If `id` names the slot that is held mutably, or is out of range, or — debug
     /// builds only — is stale.
-    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
     pub fn get(&self, id: Id) -> &'a T {
         let index = id.index();
+        let cur = self.lo.len();
+        #[cfg(debug_assertions)]
         assert_ne!(
-            index, self.cur,
+            index, cur,
             "slot {index} is the one held mutably by this split"
         );
         #[cfg(debug_assertions)]
@@ -356,10 +357,38 @@ impl<'a, T> PoolRest<'a, T> {
             self.generations[index], id.generation,
             "stale handle to slot {index}"
         );
-        if index < self.cur {
+        if index < cur {
             &self.lo[index]
         } else {
-            &self.hi[index - self.cur - 1]
+            assert_ne!(
+                index, cur,
+                "slot {index} is the one held mutably by this split"
+            );
+            &self.hi[index - cur - 1]
+        }
+    }
+
+    /// The slot `id` names, or `None` if `id` is the slot held mutably by this split.
+    ///
+    /// `self.lo.len()` equals the split slot's index, so `index < cur` indexes `self.lo`,
+    /// `index > cur` indexes `self.hi[index - cur - 1]`, and `index == cur` returns `None`.
+    #[inline(always)]
+    pub fn get_other(&self, id: Id) -> Option<&'a T> {
+        let index = id.index();
+        let cur = self.lo.len();
+        #[cfg(debug_assertions)]
+        if index != cur {
+            assert_eq!(
+                self.generations[index], id.generation,
+                "stale handle to slot {index}"
+            );
+        }
+        if index < cur {
+            Some(&self.lo[index])
+        } else if index > cur {
+            Some(&self.hi[index - cur - 1])
+        } else {
+            None
         }
     }
 

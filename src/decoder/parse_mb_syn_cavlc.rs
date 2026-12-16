@@ -184,39 +184,60 @@ pub const C_PRED_DC_L: i8 = 4;
 pub const C_PRED_DC_T: i8 = 5;
 pub const C_PRED_DC_128: i8 = 6;
 
-// Residual block properties
+// Residual block properties (retained for legacy `GetMbResProperty` unit tests)
+#[cfg(test)]
 pub const I16_LUMA_DC: i32 = 1;
+#[cfg(test)]
 pub const I16_LUMA_AC: i32 = 2;
+#[cfg(test)]
 pub const LUMA_DC_AC: i32 = 3;
+#[cfg(test)]
 pub const CHROMA_DC: i32 = 4;
+#[cfg(test)]
 pub const CHROMA_AC: i32 = 5;
+#[cfg(test)]
 pub const LUMA_DC_AC_8: i32 = 6;
+#[cfg(test)]
 pub const CHROMA_DC_U: i32 = 7;
+#[cfg(test)]
 pub const CHROMA_DC_V: i32 = 8;
+#[cfg(test)]
 pub const CHROMA_AC_U: i32 = 9;
+#[cfg(test)]
 pub const CHROMA_AC_V: i32 = 10;
+#[cfg(test)]
 pub const LUMA_DC_AC_INTRA: i32 = 11;
+#[cfg(test)]
 pub const LUMA_DC_AC_INTER: i32 = 12;
+#[cfg(test)]
 pub const CHROMA_DC_U_INTER: i32 = 13;
+#[cfg(test)]
 pub const CHROMA_DC_V_INTER: i32 = 14;
+#[cfg(test)]
 pub const CHROMA_AC_U_INTER: i32 = 15;
+#[cfg(test)]
 pub const CHROMA_AC_V_INTER: i32 = 16;
+#[cfg(test)]
 pub const LUMA_DC_AC_INTRA_8: i32 = 17;
+#[cfg(test)]
 pub const LUMA_DC_AC_INTER_8: i32 = 18;
 
 // ============================================================================
 // Core Data Structures
 // ============================================================================
 
-/// 32-bit big-endian bit window cache for CAVLC parsing
+/// 32-bit big-endian bit window cache for CAVLC parsing (retained for unit tests).
+#[cfg(test)]
 #[derive(Debug, Copy, Clone)]
 pub struct TagReadBitsCache<'a> {
     pub uiCache32Bit: u32,
     pub uiRemainBits: u8,
     pub pBuf: &'a [u8],
 }
+#[cfg(test)]
 pub type SReadBitsCache<'a> = TagReadBitsCache<'a>;
 
+#[cfg(test)]
 impl Default for TagReadBitsCache<'_> {
     fn default() -> Self {
         Self {
@@ -346,7 +367,8 @@ pub use crate::decoder::picture::SPicture;
 use crate::decoder::dec_golomb::{BsGetOneBit, BsGetSe, BsGetTe0, BsGetUe};
 pub use crate::decoder::decode_slice::{g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo};
 pub use crate::decoder::decode_slice::{
-    g_kuiCache30ScanIdx, g_kuiCache48CountScan4Idx, g_kuiDequantCoeff, g_kuiScan4, g_kuiScan8,
+    g_kuiCache30ScanIdx, g_kuiCache48CountScan4Idx, g_kuiChromaDcScan, g_kuiDequantCoeff,
+    g_kuiLumaDcZigzagScan, g_kuiScan4, g_kuiScan8, g_kuiZigzagScan, g_kuiZigzagScan8x8, IS_INTRA,
 };
 pub use crate::decoder::decoder_core::DqLayerState;
 use crate::decoder::mv_pred::{
@@ -357,6 +379,7 @@ use crate::decoder::mv_pred::{
 use crate::decoder::parse_mb_syn_cabac::g_kuiDequantCoeff8x8;
 use crate::decoder::slice::EWelsSliceType;
 
+#[cfg(test)]
 #[inline(always)]
 pub fn POP_BUFFER(pBitsCache: &mut SReadBitsCache<'_>, iCount: u32) {
     {
@@ -365,6 +388,7 @@ pub fn POP_BUFFER(pBitsCache: &mut SReadBitsCache<'_>, iCount: u32) {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn SHIFT_BUFFER(pBitsCache: &mut SReadBitsCache<'_>) {
     {
@@ -398,15 +422,19 @@ pub fn wels_non_zero_count_average(nA: i8, nB: i8) -> i8 {
 // Static Lookup Tables
 // ============================================================================
 
+#[cfg(test)]
 pub static g_kuiNcMapTable: [u8; 17] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3];
 
-pub static g_kuiVlcTableNeedMoreBitsThread: [u8; 3] = [4, 4, 8];
+pub const g_kuiVlcTableNeedMoreBitsThread: [u8; 3] = [4, 4, 8];
 pub static g_kuiVlcTableMoreBitsCount0: [u8; 4] = [8, 2, 1, 1];
 pub static g_kuiVlcTableMoreBitsCount1: [u8; 4] = [6, 3, 1, 1];
 pub static g_kuiVlcTableMoreBitsCount2: [u8; 8] = [2, 2, 2, 2, 1, 1, 1, 1];
 
+#[cfg(test)]
 pub static g_kuiTotalZerosBitNumMap: [u8; 15] = [9, 6, 6, 5, 5, 6, 6, 6, 6, 5, 4, 4, 3, 2, 1];
+#[cfg(test)]
 pub static g_kuiTotalZerosBitNumChromaMap: [u8; 3] = [3, 2, 1];
+#[cfg(test)]
 pub static g_kuiZeroLeftBitNumMap: [u8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
 
 pub static g_ksI16PredInfo: [SI16PredInfo; 4] = [
@@ -520,7 +548,7 @@ pub static g_ksI4PredInfo: [SI4PredInfo; 9] = [
     },
 ];
 
-pub static g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
+pub const g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
     [0, 0],
     [0, 1],
     [1, 1],
@@ -2407,6 +2435,7 @@ pub fn WelsChromaDcIdct(dc: &[i32; 4]) -> [i64; 4] {
     [iA_sum + iC_sum, iE + iB_sub, iA_sum - iC_sum, iE - iB_sub]
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn GetMbResProperty(pMBproperty: &mut i32, pResidualProperty: &mut i32, bCavlc: bool) {
     match *pResidualProperty {
@@ -2547,6 +2576,7 @@ static kpVlcTableMoreBitsCountList: [&[u8]; 3] = [
     &g_kuiVlcTableMoreBitsCount2,
 ];
 
+#[cfg(test)]
 #[inline(always)]
 pub fn CavlcGetTrailingOnesAndTotalCoeff(
     uiTotalCoeff: &mut u8,
@@ -2605,6 +2635,7 @@ pub fn CavlcGetTrailingOnesAndTotalCoeff(
     iUsedBits
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn CavlcGetLevelVal(
     iLevel: &mut [i32; 16],
@@ -2702,6 +2733,7 @@ pub fn CavlcGetLevelVal(
     iUsedBits
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn CavlcGetTotalZeros(
     iZerosLeft: &mut i32,
@@ -2732,6 +2764,7 @@ pub fn CavlcGetTotalZeros(
     iUsedBits
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn CavlcGetRunBefore(
     iRun: &mut [i32; 16],
@@ -2787,6 +2820,7 @@ pub fn CavlcGetRunBefore(
     iUsedBits
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub fn WelsResidualBlockCavlc(
     pVlcTable: &SVlcTable,
@@ -2965,159 +2999,1178 @@ pub fn WelsResidualBlockCavlc(
     ERR_NONE
 }
 
-/// C++: `WelsResidualBlockCavlc8x8`, `parse_mb_syn_cavlc.cpp`.
-#[inline(always)]
-pub fn WelsResidualBlockCavlc8x8(
+/// Compact compile-time flattened CAVLC VLC lookup tables (~4.7 KiB in `.rodata`).
+///
+/// Replaces the double-indirected slice arrays in [`SVlcTable`] and the secondary
+/// `g_kuiVlcTrailingOneTotalCoeffTable` lookup on the hot path with fixed-shift,
+/// power-of-two-sized arrays so every lookup is a single bounds-check-free load.
+struct FlatVlc {
+    /// Packed primary `coeff_token` entries for `nC_idx` in `0..=3`, indexed by the
+    /// top 8 bits of the MSB-aligned bitstream cache.
+    /// Layout: `bits | (trailing_ones << 4) | (total_coeff << 8)`.
+    /// `bits == 0` marks entries below `g_kuiVlcTableNeedMoreBitsThread` that fall
+    /// back to the cold sub-table path. Row 3 (`nC >= 8`) always encodes `bits = 6`.
+    coeff_token: [[u16; 256]; 4],
+    /// Packed `coeff_token` entries for chroma DC (2x2), indexed by the top 8 bits.
+    /// Same layout as `coeff_token`; every entry has `bits` in `1..=8`.
+    chroma_dc_ct: [u16; 256],
+    /// `total_zeros` for `total_coeff == 1` (9-bit table, indexed by top 9 bits).
+    tz_tc1: [[u8; 2]; 512],
+    /// `total_zeros` for `total_coeff` in `2..=15`, padded to 64 entries (top 6 bits).
+    /// Layout: `total_zeros | (bits << 4)`.
+    tz_2_15: [[u8; 64]; 16],
+    /// `total_zeros` for chroma DC (`total_coeff` in `1..=3`), padded to 8 entries (top 3 bits).
+    /// Layout: `total_zeros | (bits << 4)`.
+    tz_chroma: [[u8; 8]; 4],
+    /// `run_before` for `zeros_left` in `1..=15` (rows `7..=15` replicate row 6),
+    /// padded to 8 entries (top 3 bits). Layout: `run | (bits << 4)`; `run == 7`
+    /// signals the unary escape path (only possible when `zeros_left >= 7`).
+    run_before: [[u8; 8]; 16],
+}
+
+impl FlatVlc {
+    const fn pack_ct(vlc_idx: u8, bits: u8) -> u16 {
+        let pair = g_kuiVlcTrailingOneTotalCoeffTable[vlc_idx as usize];
+        (bits as u16) | ((pair[0] as u16) << 4) | ((pair[1] as u16) << 8)
+    }
+
+    const fn fill_6bit(dst: &mut [u8; 64], src: &[[u8; 2]]) {
+        let shift = 6 - src.len().trailing_zeros() as usize;
+        let mut i = 0;
+        while i < 64 {
+            let e = src[i >> shift];
+            dst[i] = e[0] | (e[1] << 4);
+            i += 1;
+        }
+    }
+
+    const fn fill_3bit(dst: &mut [u8; 8], src: &[[u8; 2]]) {
+        let shift = 3 - src.len().trailing_zeros() as usize;
+        let mut i = 0;
+        while i < 8 {
+            let e = src[i >> shift];
+            dst[i] = e[0] | (e[1] << 4);
+            i += 1;
+        }
+    }
+
+    const fn build() -> Self {
+        use crate::decoder::vlc_tables::*;
+        let mut coeff_token = [[0u16; 256]; 4];
+        let primary: [&[[u8; 2]; 256]; 3] = [&g_kuiVlcTable_0, &g_kuiVlcTable_1, &g_kuiVlcTable_2];
+        let mut row = 0;
+        while row < 3 {
+            let thresh = g_kuiVlcTableNeedMoreBitsThread[row] as usize;
+            let tbl = primary[row];
+            let mut i = thresh;
+            while i < 256 {
+                coeff_token[row][i] = Self::pack_ct(tbl[i][0], tbl[i][1]);
+                i += 1;
+            }
+            row += 1;
+        }
+        let mut i = 0;
+        while i < 256 {
+            coeff_token[3][i] = Self::pack_ct(g_kuiVlcTable_3[i >> 2][0], 6);
+            i += 1;
+        }
+
+        let mut chroma_dc_ct = [0u16; 256];
+        i = 0;
+        while i < 256 {
+            let e = g_kuiVlcChromaTable[i];
+            chroma_dc_ct[i] = Self::pack_ct(e[0], e[1]);
+            i += 1;
+        }
+
+        let mut tz_2_15 = [[0u8; 64]; 16];
+        Self::fill_6bit(&mut tz_2_15[2], &g_kuiTotalZerosTable1);
+        Self::fill_6bit(&mut tz_2_15[3], &g_kuiTotalZerosTable2);
+        Self::fill_6bit(&mut tz_2_15[4], &g_kuiTotalZerosTable3);
+        Self::fill_6bit(&mut tz_2_15[5], &g_kuiTotalZerosTable4);
+        Self::fill_6bit(&mut tz_2_15[6], &g_kuiTotalZerosTable5);
+        Self::fill_6bit(&mut tz_2_15[7], &g_kuiTotalZerosTable6);
+        Self::fill_6bit(&mut tz_2_15[8], &g_kuiTotalZerosTable7);
+        Self::fill_6bit(&mut tz_2_15[9], &g_kuiTotalZerosTable8);
+        Self::fill_6bit(&mut tz_2_15[10], &g_kuiTotalZerosTable9);
+        Self::fill_6bit(&mut tz_2_15[11], &g_kuiTotalZerosTable10);
+        Self::fill_6bit(&mut tz_2_15[12], &g_kuiTotalZerosTable11);
+        Self::fill_6bit(&mut tz_2_15[13], &g_kuiTotalZerosTable12);
+        Self::fill_6bit(&mut tz_2_15[14], &g_kuiTotalZerosTable13);
+        Self::fill_6bit(&mut tz_2_15[15], &g_kuiTotalZerosTable14);
+
+        let mut tz_chroma = [[0u8; 8]; 4];
+        Self::fill_3bit(&mut tz_chroma[1], &g_kuiTotalZerosChromaTable0);
+        Self::fill_3bit(&mut tz_chroma[2], &g_kuiTotalZerosChromaTable1);
+        Self::fill_3bit(&mut tz_chroma[3], &g_kuiTotalZerosChromaTable2);
+
+        let mut run_before = [[0u8; 8]; 16];
+        Self::fill_3bit(&mut run_before[1], &g_kuiZeroLeftTable0);
+        Self::fill_3bit(&mut run_before[2], &g_kuiZeroLeftTable1);
+        Self::fill_3bit(&mut run_before[3], &g_kuiZeroLeftTable2);
+        Self::fill_3bit(&mut run_before[4], &g_kuiZeroLeftTable3);
+        Self::fill_3bit(&mut run_before[5], &g_kuiZeroLeftTable4);
+        Self::fill_3bit(&mut run_before[6], &g_kuiZeroLeftTable5);
+        let mut r7 = [0u8; 8];
+        Self::fill_3bit(&mut r7, &g_kuiZeroLeftTable6);
+        let mut z = 7;
+        while z < 16 {
+            run_before[z] = r7;
+            z += 1;
+        }
+
+        Self {
+            coeff_token,
+            chroma_dc_ct,
+            tz_tc1: g_kuiTotalZerosTable0,
+            tz_2_15,
+            tz_chroma,
+            run_before,
+        }
+    }
+}
+
+static FLAT_VLC: FlatVlc = FlatVlc::build();
+
+/// 64-bit MSB-aligned bitstream reader state handed between quad-block CAVLC loops.
+///
+/// Hot loops unpack `(cache, remain, rest)` into local value variables (never passing
+/// `&mut` across cold helpers) so LLVM keeps all three in registers across an entire
+/// 4-block (8x8) group.
+///
+/// Invariant: exact bit cursor is `((buf_len - rest.len()) as isize) * 8 - (remain as isize)`.
+/// Calling `cavlc_ensure32!` guarantees `remain >= 32` whenever `rest.len() >= 4`; past
+/// EOF unread bits read as zero (matching `SHIFT_BUFFER`) and `remain` may go negative
+/// while `bit_pos()` stays exact. Whenever `rest.len() >= safe_rem_len`, we know
+/// `bit_pos() <= limit_bit` without recomputing `bit_pos()`.
+struct CavlcBitReader<'a> {
+    cache: u64,
+    remain: i32,
+    rest: &'a [u8],
+    buf_len: usize,
+    limit_bit: isize,
+    safe_rem_len: usize,
+}
+
+impl<'a> CavlcBitReader<'a> {
+    #[inline(always)]
+    fn new(buf: &'a [u8], cur_bit: usize, limit_bit: isize) -> Self {
+        let byte_idx = cur_bit >> 3;
+        let bit_off = (cur_bit & 7) as u32;
+        let buf_len = buf.len();
+        let safe_rem_len = if limit_bit < 0 || buf_len == 0 {
+            usize::MAX
+        } else {
+            let safe_byte = ((limit_bit as usize) >> 3).min(buf_len - 1);
+            buf_len - safe_byte
+        };
+        if let Some((&chunk, tail)) = buf.get(byte_idx..).and_then(|s| s.split_first_chunk::<8>()) {
+            Self {
+                cache: u64::from_be_bytes(chunk) << bit_off,
+                remain: 64 - bit_off as i32,
+                rest: tail,
+                buf_len,
+                limit_bit,
+                safe_rem_len,
+            }
+        } else {
+            Self::new_cold(buf, cur_bit, byte_idx, bit_off, limit_bit, safe_rem_len)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_cold(
+        buf: &'a [u8],
+        cur_bit: usize,
+        byte_idx: usize,
+        bit_off: u32,
+        limit_bit: isize,
+        safe_rem_len: usize,
+    ) -> Self {
+        let mut bytes = [0u8; 8];
+        let loaded = buf.len().saturating_sub(byte_idx).min(8);
+        if loaded > 0 {
+            bytes[..loaded].copy_from_slice(&buf[byte_idx..byte_idx + loaded]);
+        }
+        let end = (byte_idx + loaded).min(buf.len());
+        let remain = (((end as isize) << 3) - cur_bit as isize).max(i32::MIN as isize) as i32;
+        Self {
+            cache: u64::from_be_bytes(bytes) << bit_off,
+            remain,
+            rest: &buf[end..],
+            buf_len: buf.len(),
+            limit_bit,
+            safe_rem_len,
+        }
+    }
+
+    #[inline(always)]
+    fn bit_pos(&self) -> isize {
+        (((self.buf_len - self.rest.len()) as isize) << 3) - (self.remain as isize)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cavlc_refill_cold(cache: u64, remain: i32, rest: &[u8]) -> (u64, i32, &[u8]) {
+    if rest.is_empty() {
+        return (cache, remain, rest);
+    }
+    let n = rest.len().min(4);
+    let mut bytes = [0u8; 4];
+    bytes[..n].copy_from_slice(&rest[..n]);
+    let w = u32::from_be_bytes(bytes) as u64;
+    let new_remain = remain + (n as i32) * 8;
+    let new_cache = if (0..=32).contains(&remain) {
+        cache | (w << (32 - remain) as u32)
+    } else {
+        cache
+    };
+    (new_cache, new_remain, &rest[n..])
+}
+
+macro_rules! cavlc_ensure32 {
+    ($cache:ident, $remain:ident, $rest:ident) => {
+        if $remain < 32 {
+            if let Some((&chunk, tail)) = $rest.split_first_chunk::<4>() {
+                $cache |= (u32::from_be_bytes(chunk) as u64).wrapping_shl((32 - $remain) as u32);
+                $remain += 32;
+                $rest = tail;
+            } else {
+                let (c, r, s) = cavlc_refill_cold($cache, $remain, $rest);
+                $cache = c;
+                $remain = r;
+                $rest = s;
+            }
+        }
+    };
+}
+
+macro_rules! cavlc_check_eof {
+    ($remain:ident, $rest:ident, $safe_rem:ident, $buf_len:ident, $limit_bit:ident, $lbl:lifetime) => {
+        if $rest.len() < $safe_rem {
+            let bp = ((($buf_len - $rest.len()) as isize) << 3) - ($remain as isize);
+            if bp > $limit_bit {
+                break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
+            }
+        }
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn cavlc_read_ct_sub_cold(
+    mut cache: u64,
+    mut remain: i32,
     pVlcTable: &SVlcTable,
-    pNonZeroCountCache: &mut [u8; 48],
-    buf: &[u8],
-    pBs: &mut BsCursor,
-    iIndex: i32,
-    iMaxNumCoeff: i32,
-    kpZigzagTable: &[u8],
-    mut iResidualProperty: i32,
-    pTCoeff: &mut [i16],
-    iIdx4x4: i32,
-    uiQp: u8,
+    nc_idx: usize,
+    val: usize,
+) -> (u64, i32, usize, usize) {
+    cache = cache.wrapping_shl(8);
+    remain -= 8;
+    let more = kpVlcTableMoreBitsCountList[nc_idx][val] as u32;
+    let sub_idx = (cache >> (64 - more)) as usize;
+    let entry = pVlcTable.kpCoeffTokenVlcTable[nc_idx + 1][val][sub_idx];
+    let count = entry[1] as u32;
+    cache = cache.wrapping_shl(count);
+    remain -= count as i32;
+    let pair = g_kuiVlcTrailingOneTotalCoeffTable[entry[0] as usize];
+    (cache, remain, pair[0] as usize, pair[1] as usize)
+}
+
+macro_rules! cavlc_read_ct {
+    ($cache:ident, $remain:ident, $rest:ident, $vlc:expr, $na:expr, $nb:expr) => {{
+        let nc = wels_non_zero_count_average($na, $nb);
+        let nc_idx = ((nc >= 2) as usize) + ((nc >= 4) as usize) + ((nc >= 8) as usize);
+        cavlc_ensure32!($cache, $remain, $rest);
+        let val = ($cache >> 56) as usize;
+        let e = FLAT_VLC.coeff_token[nc_idx][val];
+        let bits = (e & 0x0f) as u32;
+        if bits != 0 {
+            $cache = $cache.wrapping_shl(bits);
+            $remain -= bits as i32;
+            (((e >> 4) & 3) as usize, (e >> 8) as usize)
+        } else {
+            let (c, r, t1, tc) = cavlc_read_ct_sub_cold($cache, $remain, $vlc, nc_idx, val);
+            $cache = c;
+            $remain = r;
+            (t1, tc)
+        }
+    }};
+}
+
+#[cold]
+#[inline(never)]
+fn cavlc_decode_level_escape_cold<'a>(
+    mut cache: u64,
+    mut remain: i32,
+    mut rest: &'a [u8],
+    lz: u32,
+    suffix_len: u32,
+    max_level_prefix: i32,
+) -> Option<(u64, i32, &'a [u8], i32)> {
+    let prefix = lz as i32;
+    if prefix > max_level_prefix {
+        return None;
+    }
+    cache = cache.wrapping_shl(lz + 1);
+    remain -= (lz + 1) as i32;
+    let suffix_bits = if prefix == 14 && suffix_len == 0 {
+        4u32
+    } else if prefix >= 15 {
+        (prefix - 3) as u32
+    } else {
+        suffix_len
+    };
+    let mut suffix = 0i32;
+    if suffix_bits > 0 {
+        cavlc_ensure32!(cache, remain, rest);
+        suffix = (cache >> (64 - suffix_bits)) as i32;
+        cache = cache.wrapping_shl(suffix_bits);
+        remain -= suffix_bits as i32;
+    }
+    let mut lc = (prefix.min(15) << suffix_len) + suffix;
+    if prefix >= 15 && suffix_len == 0 {
+        lc += 15;
+    }
+    if prefix >= 16 {
+        lc += (1 << (prefix - 3)) - 4096;
+    }
+    Some((cache, remain, rest, lc))
+}
+
+macro_rules! cavlc_decode_levels_reg {
+    ($cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $t1:expr, $max_lp:expr, $lbl:lifetime) => {{
+        // Branchless 3-element write avoids LLVM's masked SSE2 auto-vectorization of `0..t1`.
+        // Caller just read `coeff_token` (<= 16 bits after `ensure32`), so `remain >= 16 >= 3`.
+        $levels[0] = (1 - (($cache >> 62) & 0x02) as i32) as _;
+        $levels[1] = (1 - (($cache >> 61) & 0x02) as i32) as _;
+        $levels[2] = (1 - (($cache >> 60) & 0x02) as i32) as _;
+        $cache = $cache.wrapping_shl($t1 as u32);
+        $remain -= $t1 as i32;
+
+        if $t1 < $tc {
+            let mut suffix_len: u32 = if $tc > 10 && $t1 < 3 { 1 } else { 0 };
+            let mut first_inc: i32 = if $t1 < 3 { 2 } else { 0 };
+            for i in $t1..$tc {
+                cavlc_ensure32!($cache, $remain, $rest);
+                let lz = $cache.leading_zeros();
+                let mut lc = if lz < 14 {
+                    // Since bit `63 - lz` is 1 and higher bits are 0, shifting right by
+                    // `64 - (lz + 1 + suffix_len)` yields `(1 << suffix_len) + suffix`
+                    // for every `suffix_len` in `0..=6` (including 0) with a single shift.
+                    let total = lz + 1 + suffix_len;
+                    let top = ($cache >> (64 - total)) as i32;
+                    $cache = $cache.wrapping_shl(total);
+                    $remain -= total as i32;
+                    ((lz as i32) - 1).wrapping_shl(suffix_len) + top
+                } else {
+                    match cavlc_decode_level_escape_cold(
+                        $cache, $remain, $rest, lz, suffix_len, $max_lp,
+                    ) {
+                        Some((c, r, s, v)) => {
+                            $cache = c;
+                            $remain = r;
+                            $rest = s;
+                            v
+                        }
+                        None => break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_LEVEL),
+                    }
+                };
+                lc += first_inc;
+                first_inc = 0;
+                let sign = -(lc & 1);
+                let lev = (((lc + 2) >> 1) ^ sign) - sign;
+                $levels[i] = lev as _;
+
+                suffix_len += (suffix_len == 0) as u32;
+                let thresh = 3u32 << (suffix_len - 1);
+                suffix_len += (lev.unsigned_abs() > thresh && suffix_len < 6) as u32;
+            }
+        }
+    }};
+}
+
+macro_rules! cavlc_read_tz_luma {
+    ($cache:ident, $remain:ident, $rest:ident, $tc:expr) => {{
+        cavlc_ensure32!($cache, $remain, $rest);
+        if $tc == 1 {
+            let e = FLAT_VLC.tz_tc1[($cache >> 55) as usize];
+            $cache = $cache.wrapping_shl(e[1] as u32);
+            $remain -= e[1] as i32;
+            e[0] as usize
+        } else {
+            let e = FLAT_VLC.tz_2_15[$tc & 15][($cache >> 58) as usize];
+            $cache = $cache.wrapping_shl((e >> 4) as u32);
+            $remain -= (e >> 4) as i32;
+            (e & 0x0f) as usize
+        }
+    }};
+}
+
+#[cold]
+#[inline(never)]
+fn cavlc_run_before_escape_cold<'a>(
+    mut cache: u64,
+    mut remain: i32,
+    mut rest: &'a [u8],
+    zeros_left: usize,
+) -> Option<(u64, i32, &'a [u8], usize)> {
+    cavlc_ensure32!(cache, remain, rest);
+    let prefix_bits = cache.leading_zeros() as usize + 1;
+    let run = prefix_bits + 6;
+    if run > zeros_left {
+        return None;
+    }
+    cache = cache.wrapping_shl(prefix_bits as u32);
+    remain -= prefix_bits as i32;
+    Some((cache, remain, rest, run))
+}
+
+macro_rules! cavlc_scatter_down_reg {
+    ($cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $zeros_left:expr, $lbl:lifetime, $emit:expr) => {{
+        let mut zeros_left: usize = $zeros_left;
+        let mut pos = $tc - 1 + zeros_left;
+        let mut done = false;
+        let mut emit = $emit;
+        for i in 0..($tc - 1) {
+            emit(pos, $levels[i]);
+            if zeros_left == 0 {
+                for k in (i + 1)..$tc {
+                    pos -= 1;
+                    emit(pos, $levels[k]);
+                }
+                done = true;
+                break;
+            }
+            cavlc_ensure32!($cache, $remain, $rest);
+            let e = FLAT_VLC.run_before[zeros_left & 15][($cache >> 61) as usize];
+            $cache = $cache.wrapping_shl((e >> 4) as u32);
+            $remain -= (e >> 4) as i32;
+            let mut run = (e & 0x0f) as usize;
+            if run >= 7 {
+                match cavlc_run_before_escape_cold($cache, $remain, $rest, zeros_left) {
+                    Some((c, r, s, rv)) => {
+                        $cache = c;
+                        $remain = r;
+                        $rest = s;
+                        run = rv;
+                    }
+                    None => {
+                        break $lbl GENERATE_ERROR_NO(
+                            ERR_LEVEL_MB_DATA,
+                            ERR_INFO_CAVLC_INVALID_RUN_BEFORE,
+                        );
+                    }
+                }
+            }
+            zeros_left -= run;
+            pos -= run + 1;
+        }
+        if !done {
+            emit(pos, $levels[$tc - 1]);
+        }
+    }};
+}
+
+const QUAD_NZC_OFF: [usize; 4] = [0, 1, 8, 9];
+
+#[inline(always)]
+const fn pack_quad_4x4(
+    nzc_base: usize,
+    zz_off: usize,
+    max_num: usize,
+    max_level_prefix: i32,
+) -> u32 {
+    (nzc_base as u32)
+        | ((zz_off as u32) << 8)
+        | ((max_num as u32) << 16)
+        | ((max_level_prefix as u32) << 24)
+}
+
+#[inline(never)]
+fn decode_cavlc_4x4_quad_default(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    dequant: &[u16; 8],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
+    let zz_off = ((meta >> 8) & 0xff) as usize;
+    let max_num = ((meta >> 16) & 0xff) as usize;
+    let max_lp = ((meta >> 24) & 0xff) as i32;
+
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let buf_len = br.buf_len;
+    let limit_bit = br.limit_bit;
+    let safe_rem = br.safe_rem_len;
+    let mut levels = [0i16; 16];
+
+    let ret = 'quad: {
+        for q in 0..4usize {
+            let nzc_idx = nzc_base + QUAD_NZC_OFF[q];
+            let (t1, tc) = cavlc_read_ct!(
+                cache,
+                remain,
+                rest,
+                pVlcTable,
+                nzc[nzc_idx - 1] as i8,
+                nzc[nzc_idx - 8] as i8
+            );
+            nzc[nzc_idx] = tc as u8;
+            if tc == 0 {
+                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                continue;
+            }
+            let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
+            if tc == 1 && t1 == 1 {
+                // `coeff_token` consumed <= 16 bits after `ensure32`, so `remain >= 16 >= 1 + 9`.
+                let neg = (cache as i64) < 0;
+                cache = cache.wrapping_shl(1);
+                remain -= 1;
+                let tz = if 1 < max_num {
+                    let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
+                    cache = cache.wrapping_shl(e[1] as u32);
+                    remain -= e[1] as i32;
+                    e[0] as usize
+                } else {
+                    0
+                };
+                if tz + 1 > max_num {
+                    break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                }
+                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                let j = (g_kuiZigzagScan[(zz_off + tz) & 15] & 15) as usize;
+                let dq = dequant[j & 7] as i16;
+                blk[j] = if neg { dq.wrapping_neg() } else { dq };
+                continue;
+            }
+            if t1 > 3 || tc > 16 {
+                break 'quad GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                );
+            }
+            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
+            let zeros_left = if tc < max_num {
+                cavlc_read_tz_luma!(cache, remain, rest, tc)
+            } else {
+                0
+            };
+            if zeros_left + tc > max_num {
+                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+            }
+            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i16| {
+                let j = (g_kuiZigzagScan[(zz_off + pos) & 15] & 15) as usize;
+                blk[j] = lev.wrapping_mul(dequant[j & 7] as i16);
+            });
+            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+        }
+        ERR_NONE
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    ret
+}
+
+#[inline(never)]
+fn decode_cavlc_4x4_quad_custom(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    dequant: &[u32; 16],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
+    let zz_off = ((meta >> 8) & 0xff) as usize;
+    let max_num = ((meta >> 16) & 0xff) as usize;
+    let max_lp = ((meta >> 24) & 0xff) as i32;
+
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let buf_len = br.buf_len;
+    let limit_bit = br.limit_bit;
+    let safe_rem = br.safe_rem_len;
+    let mut levels = [0i32; 16];
+
+    let ret = 'quad: {
+        for q in 0..4usize {
+            let nzc_idx = nzc_base + QUAD_NZC_OFF[q];
+            let (t1, tc) = cavlc_read_ct!(
+                cache,
+                remain,
+                rest,
+                pVlcTable,
+                nzc[nzc_idx - 1] as i8,
+                nzc[nzc_idx - 8] as i8
+            );
+            nzc[nzc_idx] = tc as u8;
+            if tc == 0 {
+                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                continue;
+            }
+            if t1 > 3 || tc > 16 {
+                break 'quad GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                );
+            }
+            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
+            let zeros_left = if tc < max_num {
+                cavlc_read_tz_luma!(cache, remain, rest, tc)
+            } else {
+                0
+            };
+            if zeros_left + tc > max_num {
+                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+            }
+            let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
+            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
+                let j = (g_kuiZigzagScan[(zz_off + pos) & 15] & 15) as usize;
+                blk[j] = ((lev as i64 * dequant[j] as i64 + 8) >> 4) as i16;
+            });
+            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+        }
+        ERR_NONE
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    ret
+}
+
+#[inline(never)]
+fn decode_cavlc_8x8_quad(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    dequant: &[u16; 64],
+    blk64: &mut [i16; 64],
+    meta: u64,
+) -> i32 {
+    let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
+    let scan_start = ((meta >> 8) & 0xff) as usize;
+    let max_num = ((meta >> 16) & 0xff) as usize;
+    let qp = ((meta >> 24) & 0xff) as i32;
+    let max_lp = ((meta >> 32) & 0xff) as i32;
+    let qp_div6 = qp / 6;
+
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let buf_len = br.buf_len;
+    let limit_bit = br.limit_bit;
+    let safe_rem = br.safe_rem_len;
+    let mut levels = [0i32; 16];
+
+    let ret = 'quad: {
+        for idx4x4 in 0..4usize {
+            let nzc_idx = nzc_base + QUAD_NZC_OFF[idx4x4];
+            let (t1, tc) = cavlc_read_ct!(
+                cache,
+                remain,
+                rest,
+                pVlcTable,
+                nzc[nzc_idx - 1] as i8,
+                nzc[nzc_idx - 8] as i8
+            );
+            nzc[nzc_idx] = tc as u8;
+            if tc == 0 {
+                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                continue;
+            }
+            if t1 > 3 || tc > 16 {
+                break 'quad GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                );
+            }
+            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
+            let zeros_left = if tc < max_num {
+                cavlc_read_tz_luma!(cache, remain, rest, tc)
+            } else {
+                0
+            };
+            if zeros_left + tc > max_num {
+                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+            }
+            if qp >= 36 {
+                let shift = qp_div6 - 6;
+                cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
+                    let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
+                    blk64[j] = ((lev as i64 * dequant[j] as i64) << shift) as i16;
+                });
+            } else {
+                let round = 1i64 << (5 - qp_div6);
+                let shift = 6 - qp_div6;
+                cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
+                    let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
+                    blk64[j] = ((lev as i64 * dequant[j] as i64 + round) >> shift) as i16;
+                });
+            }
+            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+        }
+        ERR_NONE
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    ret
+}
+
+#[inline(never)]
+fn cavlc_block_i16_dc(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &[u8; 48],
+    max_lp: i32,
+    luma_qp: u8,
+    scaled_tcoeff_mb: &mut [i16; 384],
     pCtx: &mut SliceCtx<'_>,
 ) -> i32 {
-    let mut iMbResProperty: i32 = 0;
-    GetMbResProperty(&mut iMbResProperty, &mut iResidualProperty, true);
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let buf_len = br.buf_len;
+    let limit_bit = br.limit_bit;
+    let safe_rem = br.safe_rem_len;
+    let mut dc = [0i32; 16];
 
-    let mut uiTotalCoeff: u8 = 0;
-    let mut uiTrailingOnes: u8 = 0;
-    let mut iUsedBits: i32 = 0;
-    let iCurIdx = pBs.cavlc_bit_pos();
-    if iCurIdx < 0 || iCurIdx > (pBs.bits() as isize - 1) {
+    let (ret, has_dc) = 'blk: {
+        let nzc_idx = g_kuiCache48CountScan4Idx[0] as usize;
+        let (t1, tc) = cavlc_read_ct!(
+            cache,
+            remain,
+            rest,
+            pVlcTable,
+            nzc[nzc_idx - 1] as i8,
+            nzc[nzc_idx - 8] as i8
+        );
+        if tc == 0 {
+            if rest.len() < safe_rem
+                && (((buf_len - rest.len()) as isize) << 3) - (remain as isize) > limit_bit
+            {
+                break 'blk (GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE), false);
+            }
+            break 'blk (ERR_NONE, false);
+        }
+        if t1 > 3 || tc > 16 {
+            break 'blk (
+                GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                ),
+                false,
+            );
+        }
+        let mut levels = [0i32; 16];
+        let r = 'inner: {
+            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'inner);
+            let zeros_left = if tc < 16 {
+                cavlc_read_tz_luma!(cache, remain, rest, tc)
+            } else {
+                0
+            };
+            if zeros_left + tc > 16 {
+                break 'inner GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+            }
+            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'inner, |pos: usize, lev: i32| {
+                let slot = ((g_kuiLumaDcZigzagScan[pos & 15] >> 4) & 15) as usize;
+                dc[slot] = lev;
+            });
+            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'inner);
+            ERR_NONE
+        };
+        (r, r == ERR_NONE)
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    if has_dc {
+        WelsLumaDcDequantIdct(&dc, scaled_tcoeff_mb, luma_qp, pCtx);
+    }
+    ret
+}
+
+#[inline(never)]
+fn cavlc_block_chroma_dc(
+    br: &mut CavlcBitReader<'_>,
+    max_lp: i32,
+    mul0: i64,
+    shift: u32,
+    blk64: &mut [i16; 64],
+) -> i32 {
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let buf_len = br.buf_len;
+    let limit_bit = br.limit_bit;
+    let safe_rem = br.safe_rem_len;
+    let mut dc = [0i32; 4];
+
+    let ret = 'blk: {
+        cavlc_ensure32!(cache, remain, rest);
+        let e = FLAT_VLC.chroma_dc_ct[(cache >> 56) as usize];
+        let bits = (e & 0x0f) as u32;
+        cache = cache.wrapping_shl(bits);
+        remain -= bits as i32;
+        let t1 = ((e >> 4) & 3) as usize;
+        let tc = (e >> 8) as usize;
+        if tc == 0 {
+            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'blk);
+            br.cache = cache;
+            br.remain = remain;
+            br.rest = rest;
+            return ERR_NONE;
+        }
+        if t1 > 3 || tc > 16 {
+            break 'blk GENERATE_ERROR_NO(
+                ERR_LEVEL_MB_DATA,
+                ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+            );
+        }
+        let mut levels = [0i32; 16];
+        cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'blk);
+        let zeros_left = if tc < 4 {
+            cavlc_ensure32!(cache, remain, rest);
+            let ze = FLAT_VLC.tz_chroma[tc & 3][(cache >> 61) as usize];
+            cache = cache.wrapping_shl((ze >> 4) as u32);
+            remain -= (ze >> 4) as i32;
+            (ze & 0x0f) as usize
+        } else {
+            0
+        };
+        if zeros_left + tc > 4 {
+            break 'blk GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+        }
+        cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'blk, |pos: usize, lev: i32| {
+            dc[pos & 3] = lev;
+        });
+        cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'blk);
+        ERR_NONE
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    if ret != ERR_NONE {
+        return ret;
+    }
+    let h = WelsChromaDcIdct(&dc);
+    for k in 0..4 {
+        let idx = g_kuiChromaDcScan[k] as usize;
+        blk64[idx] = (h[idx >> 4].wrapping_mul(mul0) >> shift) as i16;
+    }
+    ERR_NONE
+}
+
+#[cfg(test)]
+fn cavlc_decode_levels(
+    br: &mut CavlcBitReader<'_>,
+    levels: &mut [i32; 16],
+    tc: usize,
+    t1: usize,
+    max_level_prefix: i32,
+) -> bool {
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let r = 't: {
+        cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_level_prefix, 't);
+        ERR_NONE
+    };
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    r == ERR_NONE
+}
+
+#[inline(always)]
+fn copy_nzc_4(dst: &mut [i8; 24], at: usize, src: &[u8; 48], from: usize) {
+    for k in 0..4 {
+        dst[at + k] = src[from + k] as i8;
+    }
+}
+
+#[inline(always)]
+fn copy_nzc_2(dst: &mut [i8; 24], at: usize, src: &[u8; 48], from: usize) {
+    for k in 0..2 {
+        dst[at + k] = src[from + k] as i8;
+    }
+}
+
+const LUMA_QUAD_NZC_BASE: [usize; 4] = [9, 11, 25, 27];
+const CHROMA_QUAD_NZC_BASE: [usize; 2] = [14, 38];
+
+/// Shared CAVLC residual decode for all luma and chroma blocks of one macroblock.
+///
+/// Uses a 64-bit MB-scoped bit cache unpacked into registers inside quad-block
+/// helpers (4x4 default/custom and 8x8), compile-time flattened VLC tables,
+/// hoisted SPS/dequant metadata, branchless trailing-ones and level decoding,
+/// and fused downward `run_before` scatter.
+pub fn decode_mb_cavlc_residual(
+    pCtx: &mut SliceCtx<'_>,
+    buf: &[u8],
+    pBs: &mut BsCursor,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pVlcTable: &SVlcTable,
+    pNonZeroCount: &mut [u8; 48],
+    iScanIdxStart: usize,
+    iScanIdxEnd: usize,
+    uiCbpL: u32,
+    uiCbpC: u32,
+) -> i32 {
+    let iMbXy = dq.iMbXyIndex as usize;
+    let mb_type = *pDec.pMbType.get(iMbXy);
+    let has_chroma = uiCbpC == 1 || uiCbpC == 2;
+    let start_bit = pBs.cavlc_bit_pos();
+    let limit_bit = pBs.bits() as isize - 1;
+    let will_read = mb_type == MB_TYPE_INTRA16x16 || (uiCbpL & 0x0f) != 0 || has_chroma;
+    if will_read && (start_bit < 0 || start_bit > limit_bit) {
         return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
     }
-    let iCurIdx = iCurIdx as usize;
-    let pBuf = buf.get(iCurIdx >> 3..).unwrap_or(&[]);
-    let bChromaDc = CHROMA_DC == iResidualProperty;
 
-    let uiCache32Bit = if let Some(&bytes) = pBuf.first_chunk::<4>() {
-        u32::from_be_bytes(bytes)
-    } else {
-        let b0 = pBuf.first().copied().unwrap_or(0) as u32;
-        let b1 = pBuf.get(1).copied().unwrap_or(0) as u32;
-        let b2 = pBuf.get(2).copied().unwrap_or(0) as u32;
-        let b3 = pBuf.get(3).copied().unwrap_or(0) as u32;
-        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-    };
+    let is_intra = IS_INTRA(mb_type);
+    let luma_qp = (*dq.grid.luma_qp.get(iMbXy) as u8).min(51);
+    let chroma_qp = *dq.grid.chroma_qp.get(iMbXy);
+    let is_8x8 = mb_type != MB_TYPE_INTRA16x16 && *dq.grid.transform_size8x8_flag.get(iMbXy);
+    let pNzc = dq.grid.nzc.get_mut(iMbXy);
+    let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(iMbXy);
 
-    let mut sReadBitsCache = SReadBitsCache {
-        uiCache32Bit: uiCache32Bit << (iCurIdx & 0x07),
-        uiRemainBits: 32 - (iCurIdx & 0x07) as u8,
-        pBuf,
-    };
-
-    let iCurNonZeroCacheIdx = g_kuiCache48CountScan4Idx[iIndex as usize] as usize;
-    let nA = pNonZeroCountCache[iCurNonZeroCacheIdx - 1] as i8;
-    let nB = pNonZeroCountCache[iCurNonZeroCacheIdx - 8] as i8;
-    let nC = wels_non_zero_count_average(nA, nB);
-
-    iUsedBits += CavlcGetTrailingOnesAndTotalCoeff(
-        &mut uiTotalCoeff,
-        &mut uiTrailingOnes,
-        &mut sReadBitsCache,
-        pVlcTable,
-        bChromaDc,
-        nC,
-    );
-
-    if iResidualProperty != CHROMA_DC && iResidualProperty != I16_LUMA_DC {
-        pNonZeroCountCache[iCurNonZeroCacheIdx] = uiTotalCoeff;
-    }
-    if 0 == uiTotalCoeff {
-        pBs.advance_cavlc_bits(iUsedBits as isize);
-        if pBs.cavlc_bit_pos() > (pBs.bits() as isize - 1) {
-            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
-        }
-        return ERR_NONE;
-    }
-    if uiTrailingOnes > 3 || uiTotalCoeff > 16 {
-        return GENERATE_ERROR_NO(
-            ERR_LEVEL_MB_DATA,
-            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-        );
-    }
-
-    let mut iLevel = [0i32; 16];
-    let mut iRun = [0i32; 16];
-
-    let kpDequantCoeff: &[u16] = if pCtx.bUseScalingList && pCtx.bDequantCoeff4x4Init {
-        &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][uiQp as usize][..]
-    } else {
-        &g_kuiDequantCoeff8x8[uiQp as usize][..]
-    };
-
+    let use_custom = pCtx.bUseScalingList && pCtx.bDequantCoeff4x4Init;
     let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {
         max_level_prefix_for_profile(sps.uiProfileIdc)
     });
-    let res = CavlcGetLevelVal(
-        &mut iLevel,
-        &mut sReadBitsCache,
-        uiTotalCoeff,
-        uiTrailingOnes,
-        max_level_prefix,
-    );
-    if res == -1 {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_LEVEL);
-    }
-    iUsedBits += res;
+    let mut br = CavlcBitReader::new(buf, start_bit.max(0) as usize, limit_bit);
 
-    let mut iZerosLeft: i32 = 0;
-    if (uiTotalCoeff as i32) < iMaxNumCoeff {
-        iUsedBits += CavlcGetTotalZeros(
-            &mut iZerosLeft,
-            &mut sReadBitsCache,
-            uiTotalCoeff,
-            pVlcTable,
-            bChromaDc,
-        );
-    }
-
-    if iZerosLeft < 0 || (iZerosLeft + uiTotalCoeff as i32) > iMaxNumCoeff {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
-    }
-    let res = CavlcGetRunBefore(
-        &mut iRun,
-        &mut sReadBitsCache,
-        uiTotalCoeff,
-        pVlcTable,
-        iZerosLeft,
-    );
-    if res == -1 {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_RUN_BEFORE);
-    }
-    iUsedBits += res;
-    pBs.advance_cavlc_bits(iUsedBits as isize);
-    if pBs.cavlc_bit_pos() > (pBs.bits() as isize - 1) {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
-    }
-    let mut iCoeffNum: i32 = -1;
-    let qp_div6 = uiQp as i32 / 6;
-
-    if uiQp >= 36 {
-        let shift = qp_div6 - 6;
-        for i in (0..(uiTotalCoeff as usize)).rev() {
-            iCoeffNum += iRun[i] + 1;
-            let j = (iCoeffNum << 2) + iIdx4x4;
-            let j = kpZigzagTable[j as usize] as usize;
-            pTCoeff[j] = ((iLevel[i] as i64 * kpDequantCoeff[j] as i64) << shift) as i16;
+    let ret = 'decode: {
+        if mb_type == MB_TYPE_INTRA16x16 {
+            scaled_tcoeff_mb[..256].fill(0);
+            let r = cavlc_block_i16_dc(
+                &mut br,
+                pVlcTable,
+                pNonZeroCount,
+                max_level_prefix,
+                luma_qp,
+                scaled_tcoeff_mb,
+                pCtx,
+            );
+            if r != ERR_NONE {
+                break 'decode r;
+            }
+            if uiCbpL != 0 {
+                let zz_off = iScanIdxStart.max(1);
+                let max_num = if iScanIdxEnd >= zz_off {
+                    iScanIdxEnd - zz_off + 1
+                } else {
+                    0
+                };
+                for q in 0..4usize {
+                    let blk64: &mut [i16; 64] = (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
+                        .try_into()
+                        .unwrap();
+                    let meta =
+                        pack_quad_4x4(LUMA_QUAD_NZC_BASE[q], zz_off, max_num, max_level_prefix);
+                    let r = if !use_custom {
+                        decode_cavlc_4x4_quad_default(
+                            &mut br,
+                            pVlcTable,
+                            pNonZeroCount,
+                            &g_kuiDequantCoeff[luma_qp as usize],
+                            blk64,
+                            meta,
+                        )
+                    } else {
+                        decode_cavlc_4x4_quad_custom(
+                            &mut br,
+                            pVlcTable,
+                            pNonZeroCount,
+                            &pCtx.pDequant_coeff_buffer4x4[0][luma_qp as usize],
+                            blk64,
+                            meta,
+                        )
+                    };
+                    if r != ERR_NONE {
+                        break 'decode r;
+                    }
+                }
+                copy_nzc_4(pNzc, 0, pNonZeroCount, 1 + 8);
+                copy_nzc_4(pNzc, 4, pNonZeroCount, 1 + 8 * 2);
+                copy_nzc_4(pNzc, 8, pNonZeroCount, 1 + 8 * 3);
+                copy_nzc_4(pNzc, 12, pNonZeroCount, 1 + 8 * 4);
+            }
+        } else {
+            let max_num = if iScanIdxEnd >= iScanIdxStart {
+                iScanIdxEnd - iScanIdxStart + 1
+            } else {
+                0
+            };
+            if is_8x8 {
+                let prop_idx = if is_intra { 0 } else { 1 };
+                let dq8x8: &[u16; 64] = if use_custom {
+                    &pCtx.pDequant_coeff_buffer8x8[prop_idx][luma_qp as usize]
+                } else {
+                    &g_kuiDequantCoeff8x8[luma_qp as usize]
+                };
+                for q in 0..4usize {
+                    let nzc_base = LUMA_QUAD_NZC_BASE[q];
+                    if (uiCbpL & (1 << q)) != 0 {
+                        let blk64: &mut [i16; 64] =
+                            (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
+                                .try_into()
+                                .unwrap();
+                        *blk64 = [0; 64];
+                        let meta = (nzc_base as u64)
+                            | ((iScanIdxStart as u64) << 8)
+                            | ((max_num as u64) << 16)
+                            | ((luma_qp as u64) << 24)
+                            | ((max_level_prefix as u64) << 32);
+                        let r = decode_cavlc_8x8_quad(
+                            &mut br,
+                            pVlcTable,
+                            pNonZeroCount,
+                            dq8x8,
+                            blk64,
+                            meta,
+                        );
+                        if r != ERR_NONE {
+                            break 'decode r;
+                        }
+                    } else {
+                        pNonZeroCount[nzc_base] = 0;
+                        pNonZeroCount[nzc_base + 1] = 0;
+                        pNonZeroCount[nzc_base + 8] = 0;
+                        pNonZeroCount[nzc_base + 9] = 0;
+                    }
+                }
+            } else {
+                let prop_idx = if is_intra { 0 } else { 3 };
+                for q in 0..4usize {
+                    let nzc_base = LUMA_QUAD_NZC_BASE[q];
+                    if (uiCbpL & (1 << q)) != 0 {
+                        let blk64: &mut [i16; 64] =
+                            (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
+                                .try_into()
+                                .unwrap();
+                        *blk64 = [0; 64];
+                        let meta = pack_quad_4x4(nzc_base, iScanIdxStart, max_num, max_level_prefix);
+                        let r = if !use_custom {
+                            decode_cavlc_4x4_quad_default(
+                                &mut br,
+                                pVlcTable,
+                                pNonZeroCount,
+                                &g_kuiDequantCoeff[luma_qp as usize],
+                                blk64,
+                                meta,
+                            )
+                        } else {
+                            decode_cavlc_4x4_quad_custom(
+                                &mut br,
+                                pVlcTable,
+                                pNonZeroCount,
+                                &pCtx.pDequant_coeff_buffer4x4[prop_idx][luma_qp as usize],
+                                blk64,
+                                meta,
+                            )
+                        };
+                        if r != ERR_NONE {
+                            break 'decode r;
+                        }
+                    } else {
+                        pNonZeroCount[nzc_base] = 0;
+                        pNonZeroCount[nzc_base + 1] = 0;
+                        pNonZeroCount[nzc_base + 8] = 0;
+                        pNonZeroCount[nzc_base + 9] = 0;
+                    }
+                }
+            }
+            copy_nzc_4(pNzc, 0, pNonZeroCount, 1 + 8);
+            copy_nzc_4(pNzc, 4, pNonZeroCount, 1 + 8 * 2);
+            copy_nzc_4(pNzc, 8, pNonZeroCount, 1 + 8 * 3);
+            copy_nzc_4(pNzc, 12, pNonZeroCount, 1 + 8 * 4);
         }
-    } else {
-        let round = 1i64 << (5 - qp_div6);
-        let shift = 6 - qp_div6;
-        for i in (0..(uiTotalCoeff as usize)).rev() {
-            iCoeffNum += iRun[i] + 1;
-            let j = (iCoeffNum << 2) + iIdx4x4;
-            let j = kpZigzagTable[j as usize] as usize;
-            pTCoeff[j] = ((iLevel[i] as i64 * kpDequantCoeff[j] as i64 + round) >> shift) as i16;
-        }
-    }
 
-    ERR_NONE
+        if has_chroma {
+            let prop_base = if is_intra { 1 } else { 4 };
+            let c_qp = [(chroma_qp[0] as u8).min(51), (chroma_qp[1] as u8).min(51)];
+            let (cb_slice, cr_slice) = scaled_tcoeff_mb[256..384].split_at_mut(64);
+            let cb64: &mut [i16; 64] = cb_slice.try_into().unwrap();
+            let cr64: &mut [i16; 64] = cr_slice.try_into().unwrap();
+            *cb64 = [0; 64];
+            *cr64 = [0; 64];
+            let planes: [&mut [i16; 64]; 2] = [cb64, cr64];
+            for i in 0..2usize {
+                let qp = c_qp[i] as usize;
+                let (mul0, shift) = if !use_custom {
+                    (g_kuiDequantCoeff[qp][0] as i64, 1u32)
+                } else {
+                    (pCtx.pDequant_coeff_buffer4x4[prop_base + i][qp][0] as i64, 5u32)
+                };
+                let r = cavlc_block_chroma_dc(&mut br, max_level_prefix, mul0, shift, planes[i]);
+                if r != ERR_NONE {
+                    break 'decode r;
+                }
+            }
+            if uiCbpC == 2 {
+                let zz_off = iScanIdxStart.max(1);
+                let max_num = if iScanIdxEnd >= zz_off {
+                    iScanIdxEnd - zz_off + 1
+                } else {
+                    0
+                };
+                for i in 0..2usize {
+                    let qp = c_qp[i] as usize;
+                    let meta =
+                        pack_quad_4x4(CHROMA_QUAD_NZC_BASE[i], zz_off, max_num, max_level_prefix);
+                    let r = if !use_custom {
+                        decode_cavlc_4x4_quad_default(
+                            &mut br,
+                            pVlcTable,
+                            pNonZeroCount,
+                            &g_kuiDequantCoeff[qp],
+                            planes[i],
+                            meta,
+                        )
+                    } else {
+                        decode_cavlc_4x4_quad_custom(
+                            &mut br,
+                            pVlcTable,
+                            pNonZeroCount,
+                            &pCtx.pDequant_coeff_buffer4x4[prop_base + i][qp],
+                            planes[i],
+                            meta,
+                        )
+                    };
+                    if r != ERR_NONE {
+                        break 'decode r;
+                    }
+                }
+                copy_nzc_2(pNzc, 16, pNonZeroCount, 6 + 8);
+                copy_nzc_2(pNzc, 20, pNonZeroCount, 6 + 8 * 2);
+                copy_nzc_2(pNzc, 18, pNonZeroCount, 6 + 8 * 4);
+                copy_nzc_2(pNzc, 22, pNonZeroCount, 6 + 8 * 5);
+            }
+        }
+        ERR_NONE
+    };
+
+    if will_read {
+        pBs.advance_cavlc_bits(br.bit_pos() - start_bit);
+    }
+    ret
 }
 
 // ============================================================================
@@ -3620,5 +4673,155 @@ mod tests {
             assert_eq!(coeffs[32], 0);
             assert_eq!(coeffs[48], 0);
         }
+    }
+
+    #[test]
+    fn flat_vlc_and_64bit_reader_match_svlc_table() {
+        let mut t = SVlcTable {
+            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
+            kpChromaCoeffTokenVlcTable: &[],
+            kpZeroTable: [&[]; 7],
+            kpTotalZerosTable: [[&[]; 15]; 2],
+        };
+        InitVlcTable(&mut t);
+
+        // coeff_token primary rows 0..3 and chroma DC
+        for row in 0..3 {
+            let thresh = g_kuiVlcTableNeedMoreBitsThread[row] as usize;
+            for v in 0..256 {
+                let e = FLAT_VLC.coeff_token[row][v];
+                if v < thresh {
+                    assert_eq!(e, 0);
+                } else {
+                    let raw = t.kpCoeffTokenVlcTable[0][row][v];
+                    let pair = g_kuiVlcTrailingOneTotalCoeffTable[raw[0] as usize];
+                    assert_eq!((e & 0x0f) as u8, raw[1]);
+                    assert_eq!(((e >> 4) & 3) as u8, pair[0]);
+                    assert_eq!((e >> 8) as u8, pair[1]);
+                }
+            }
+        }
+        for v in 0..256 {
+            let e = FLAT_VLC.coeff_token[3][v];
+            let raw = t.kpCoeffTokenVlcTable[0][3][v >> 2];
+            let pair = g_kuiVlcTrailingOneTotalCoeffTable[raw[0] as usize];
+            assert_eq!(e & 0x0f, 6);
+            assert_eq!(((e >> 4) & 3) as u8, pair[0]);
+            assert_eq!((e >> 8) as u8, pair[1]);
+
+            let ce = FLAT_VLC.chroma_dc_ct[v];
+            let craw = t.kpChromaCoeffTokenVlcTable[v];
+            let cpair = g_kuiVlcTrailingOneTotalCoeffTable[craw[0] as usize];
+            assert_eq!((ce & 0x0f) as u8, craw[1]);
+            assert_eq!(((ce >> 4) & 3) as u8, cpair[0]);
+            assert_eq!((ce >> 8) as u8, cpair[1]);
+        }
+
+        // total_zeros 2..=15 and chroma 1..=3
+        for tc in 2..=15 {
+            let w = g_kuiTotalZerosBitNumMap[tc - 1] as usize;
+            for v in 0..64 {
+                let e = FLAT_VLC.tz_2_15[tc][v];
+                let raw = t.kpTotalZerosTable[0][tc - 1][v >> (6 - w)];
+                assert_eq!(e & 0x0f, raw[0]);
+                assert_eq!(e >> 4, raw[1]);
+            }
+        }
+        for tc in 1..=3 {
+            let w = g_kuiTotalZerosBitNumChromaMap[tc - 1] as usize;
+            for v in 0..8 {
+                let e = FLAT_VLC.tz_chroma[tc][v];
+                let raw = t.kpTotalZerosTable[1][tc - 1][v >> (3 - w)];
+                assert_eq!(e & 0x0f, raw[0]);
+                assert_eq!(e >> 4, raw[1]);
+            }
+        }
+
+        // run_before 1..=15
+        for z in 1..=15 {
+            let row = (z - 1).min(6);
+            let w = g_kuiZeroLeftBitNumMap[z] as usize;
+            for v in 0..8 {
+                let e = FLAT_VLC.run_before[z][v];
+                let raw = t.kpZeroTable[row][v >> (3 - w)];
+                assert_eq!(e & 0x0f, raw[0]);
+                assert_eq!(e >> 4, raw[1]);
+            }
+        }
+
+        // CavlcBitReader + cavlc_decode_levels across every bit phase 0..8 and escape prefix 19
+        for off in 0..8usize {
+            let mut packer = BitPacker::new();
+            packer.push_bits(0b1010_1010, off);
+            packer.push_prefix_and_suffix(7, 0, 0);
+            packer.push_prefix_and_suffix(19, 0xbeef, 16);
+            packer.push_prefix_and_suffix(14, 0b1010, 4);
+            let mut br = CavlcBitReader::new(&packer.bytes, off, (packer.bytes.len() * 8) as isize);
+            let mut fast_levels = [0i32; 16];
+            assert!(cavlc_decode_levels(&mut br, &mut fast_levels, 3, 0, MAX_LEVEL_PREFIX_HIGH));
+            let mut old_cache = packer.cache_at(off);
+            let mut old_levels = [0i32; 16];
+            let used = CavlcGetLevelVal(&mut old_levels, &mut old_cache, 3, 0, MAX_LEVEL_PREFIX_HIGH);
+            assert_eq!(br.bit_pos() - off as isize, used as isize);
+            assert_eq!(fast_levels[..3], old_levels[..3]);
+        }
+
+        // Quad nzc base offsets match g_kuiCache48CountScan4Idx[0..24].
+        for q in 0..4 {
+            for k in 0..4 {
+                assert_eq!(
+                    LUMA_QUAD_NZC_BASE[q] + QUAD_NZC_OFF[k],
+                    g_kuiCache48CountScan4Idx[q * 4 + k] as usize
+                );
+            }
+        }
+        for c in 0..2 {
+            for k in 0..4 {
+                assert_eq!(
+                    CHROMA_QUAD_NZC_BASE[c] + QUAD_NZC_OFF[k],
+                    g_kuiCache48CountScan4Idx[16 + c * 4 + k] as usize
+                );
+            }
+        }
+
+        // Branchless level_code identity for all lz in 0..14 and suffix_len in 0..=6.
+        for lz in 0..14u32 {
+            for sl in 0..=6u32 {
+                let total = lz + 1 + sl;
+                for suffix in 0..(1u32 << sl) {
+                    let cache = ((1u64 << sl) | (suffix as u64)) << (64 - total);
+                    assert_eq!(cache.leading_zeros(), lz);
+                    let top = (cache >> (64 - total)) as i32;
+                    let fast = ((lz as i32) - 1).wrapping_shl(sl) + top;
+                    let expected = ((lz as i32) << sl) + suffix as i32;
+                    assert_eq!(fast, expected);
+                }
+            }
+        }
+
+        // Quad helper tc==1 && t1==1 (+1 and -1) fast path + tc==0 parity against legacy.
+        let mut packer = BitPacker::new();
+        packer.push_bits(0b01, 2); // nC=0: tc=1, t1=1
+        packer.push_bits(0b0, 1); // sign = +1
+        packer.push_bits(0b011, 3); // tc=1 total_zeros = 1 (zigzag[1] = 1)
+        packer.push_bits(0b01, 2); // nC=1: tc=1, t1=1
+        packer.push_bits(0b1, 1); // sign = -1
+        packer.push_bits(0b1, 1); // tc=1 total_zeros = 0 (zigzag[0] = 0)
+        packer.push_bits(0b1, 1); // tc=0
+        packer.push_bits(0b1, 1); // tc=0
+        let mut br = CavlcBitReader::new(&packer.bytes, 0, (packer.bytes.len() * 8) as isize);
+        let mut nzc = [0u8; 48];
+        let mut blk64 = [0i16; 64];
+        let meta = pack_quad_4x4(9, 0, 16, MAX_LEVEL_PREFIX_HIGH);
+        assert_eq!(
+            decode_cavlc_4x4_quad_default(&mut br, &t, &mut nzc, &g_kuiDequantCoeff[26], &mut blk64, meta),
+            ERR_NONE
+        );
+        assert_eq!(nzc[9], 1);
+        assert_eq!(nzc[10], 1);
+        assert_eq!(nzc[17], 0);
+        assert_eq!(nzc[18], 0);
+        assert_eq!(blk64[1], g_kuiDequantCoeff[26][1] as i16);
+        assert_eq!(blk64[16], -(g_kuiDequantCoeff[26][0] as i16));
     }
 }

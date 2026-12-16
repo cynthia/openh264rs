@@ -52,23 +52,111 @@ fn avg_row<const W: usize>(out: &mut [u8; W], a: &[u8; W], b: &[u8; W]) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn avg_block_narrow_stride<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
-    dst: &mut PlaneCursorMut<'_>,
-    a: &A,
-    b: &B,
-) {
-    let sa = a.span::<W, H>(0, 0);
-    let sb = b.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    for y in 0..H {
-        let (ra, rb) = (sa.row::<W>(y, 0), sb.row::<W>(y, 0));
-        let out = d.row_mut::<W>(y, 0);
-        for j in 0..W {
-            out[j] = (((ra[j] as u32) + (rb[j] as u32) + 1) >> 1) as u8;
+/// Walks `H` destination rows of a `W`-wide [`PlaneSpanMut`], using a binary 4-row
+/// window split for `H == 8` / `H == 16` so every `row_mut` index is in `0..4`.
+macro_rules! walk_dst_rows {
+    ($d:expr, $W:expr, $H:expr, |$y:ident, $out:ident| $body:block) => {{
+        let mut d = $d;
+        if $H == 16 {
+            {
+                let mut h0 = d.window_mut::<$W>(0, 8);
+                {
+                    let mut q = h0.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h0.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 4 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+            {
+                let mut h1 = d.window_mut::<$W>(8, 8);
+                {
+                    let mut q = h1.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = 8 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h1.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 12 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+        } else if $H == 8 {
+            {
+                let mut q = d.window_mut::<$W>(0, 4);
+                for i in 0..4 {
+                    let $y: usize = i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+            {
+                let mut q = d.window_mut::<$W>(4, 4);
+                for i in 0..4 {
+                    let $y: usize = 4 + i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+        } else {
+            for $y in 0..$H {
+                let $out: &mut [u8; $W] = d.row_mut::<$W>($y, 0);
+                $body
+            }
         }
-    }
+    }};
+}
+
+/// Walks `H` (`<= 8`) paired destination rows of two `W`-wide [`PlaneSpanMut`] blocks
+/// via binary 4-row `window_mut` splits so LLVM folds away every per-row bounds check.
+macro_rules! walk_dst_uv_rows {
+    ($du:expr, $dv:expr, $W:expr, $H:expr, |$y:ident, $out_u:ident, $out_v:ident| $body:block) => {{
+        let mut du = $du;
+        let mut dv = $dv;
+        if $H == 8 {
+            {
+                let mut qu = du.window_mut::<$W>(0, 4);
+                let mut qv = dv.window_mut::<$W>(0, 4);
+                for i in 0..4 {
+                    let $y: usize = i;
+                    let $out_u: &mut [u8; $W] = qu.row_mut::<$W>(i, 0);
+                    let $out_v: &mut [u8; $W] = qv.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+            {
+                let mut qu = du.window_mut::<$W>(4, 4);
+                let mut qv = dv.window_mut::<$W>(4, 4);
+                for i in 0..4 {
+                    let $y: usize = 4 + i;
+                    let $out_u: &mut [u8; $W] = qu.row_mut::<$W>(i, 0);
+                    let $out_v: &mut [u8; $W] = qv.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+        } else {
+            for $y in 0..$H {
+                let $out_u: &mut [u8; $W] = du.row_mut::<$W>($y, 0);
+                let $out_v: &mut [u8; $W] = dv.row_mut::<$W>($y, 0);
+                $body
+            }
+        }
+    }};
 }
 
 simd_entry! {
@@ -79,24 +167,27 @@ simd_entry! {
         b: &B,
         _token: Sse2Token,
     ) {
+        if H == 0 {
+            return;
+        }
         let sa = a.span::<W, H>(0, 0);
         let sb = b.span::<W, H>(0, 0);
-        let mut d = dst.span_mut::<W, H>(0, 0);
-        if let (Some((mut ah, at)), Some((mut bh, bt)), Some((dh, dt))) = (
-            sa.split_rows::<W, H>(),
-            sb.split_rows::<W, H>(),
-            d.split_rows_mut::<W, H>(),
-        ) {
-            for out in dh {
-                let (Some(ra), Some(rb)) = (ah.next(), bh.next()) else {
-                    break;
-                };
-                avg_row::<W>(out, &ra, &rb);
+        let (ra_raw, sa_st) = sa.raw_parts();
+        let (rb_raw, sb_st) = sb.raw_parts();
+        let ssa = sa_st as usize;
+        let ssb = sb_st as usize;
+        let mut ra_s = A::Span::slice_prefix(ra_raw, (H - 1) * ssa + W);
+        let mut rb_s = B::Span::slice_prefix(rb_raw, (H - 1) * ssb + W);
+        let d = dst.span_mut::<W, H>(0, 0);
+        walk_dst_rows!(d, W, H, |y, out| {
+            let ra = A::Span::read_head::<W>(ra_s);
+            let rb = B::Span::read_head::<W>(rb_s);
+            avg_row::<W>(out, &ra, &rb);
+            if y + 1 < H {
+                ra_s = A::Span::split_suffix(ra_s, ssa);
+                rb_s = B::Span::split_suffix(rb_s, ssb);
             }
-            avg_row::<W>(dt, &at(), &bt());
-        } else {
-            avg_block_narrow_stride::<A, B, W, H>(dst, a, b);
-        }
+        });
     }
 }
 
@@ -141,39 +232,12 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
 // Chroma MC (SSE2 / SSSE3)
 // ============================================================================
 
-#[cold]
-#[inline(never)]
-fn chroma_narrow<
-    S: RefSamples + Copy,
-    const W: usize,
-    const SW: usize,
-    const H: usize,
-    const SH: usize,
->(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    w: &[u8; 4],
-) {
-    let s = src.span::<SW, SH>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    let (iA, iB, iC, iD) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-    for y in 0..H {
-        let (r0, r1) = (s.row::<SW>(y, 0), s.row::<SW>(y + 1, 0));
-        let out = d.row_mut::<W>(y, 0);
-        for j in 0..W {
-            out[j] = ((iA * (r0[j] as i32)
-                + iB * (r0[j + 1] as i32)
-                + iC * (r1[j] as i32)
-                + iD * (r1[j + 1] as i32)
-                + 32)
-                >> 6) as u8;
-        }
-    }
-}
-
 simd_entry! {
-    /// The bilinear chroma filter over one const-shape block. Widths 8 and 4 take the
-    /// lane path; width 2 is the scalar.
+    /// The bilinear chroma filter over one const-shape block (`H <= 8`).
+    ///
+    /// Uses `span::<SW, SH>` + `span_mut::<W, H>` with a constant-trip `0..H` row walk so
+    /// LLVM eliminates all per-row bounds checks, skips the `split_views`/`split_rows_mut`
+    /// prologue, and handles overlapping narrow strides without a separate fallback.
     #[target_feature(enable = "ssse3")]
     fn chroma_block<
         S: RefSamples + Copy,
@@ -187,133 +251,101 @@ simd_entry! {
         w: &[u8; 4],
         _token: Ssse3Token,
     ) {
+        const { assert!(SH == H + 1 && SW == W + 1, "chroma shape invariant violated") };
         let s = src.span::<SW, SH>(0, 0);
-        let mut d = dst.span_mut::<W, H>(0, 0);
-        let (Some((mut sh, st)), Some((dh, dt))) =
-            (s.split_views::<SW, SH>(), d.split_rows_mut::<W, H>())
-        else {
-            chroma_narrow::<S, W, SW, H, SH>(src, dst, w);
-            return;
-        };
+        let (s_raw, s_st) = s.raw_parts();
+        let ss = s_st as usize;
+        let mut sr = S::Span::slice_prefix(s_raw, H * ss + SW);
+        let d = dst.span_mut::<W, H>(0, 0);
         if W == 8 {
-            let coeff_ab = _mm_set1_epi16(((w[1] as i16) << 8) | (w[0] as i16));
-            let coeff_cd = _mm_set1_epi16(((w[3] as i16) << 8) | (w[2] as i16));
+            let coeff_ab = _mm_set1_epi16(i16::from_ne_bytes([w[0], w[1]]));
+            let coeff_cd = _mm_set1_epi16(i16::from_ne_bytes([w[2], w[3]]));
             let round_32 = _mm_set1_epi16(32);
 
-            let interleave8 = |row: <S::Span<'_> as BlockRows>::View<'_, SW>| -> __m128i {
-                let r0 = ld8(&row.sub::<8>(0));
-                let r1 = ld8(&row.sub::<8>(1));
-                _mm_unpacklo_epi8(r0, r1)
+            let interleave8 = |row: <S::Span<'_> as BlockRows>::RawSlice<'_>| -> __m128i {
+                let r0 = S::Span::read_head::<8>(row);
+                let r1 = S::Span::read_head::<8>(S::Span::split_suffix(row, 1));
+                _mm_unpacklo_epi8(ld8(&r0), ld8(&r1))
             };
 
-            let mut curr = interleave8(sh.next().expect("chroma row 0"));
-            for out in dh {
-                let next = interleave8(sh.next().expect("chroma head row"));
+            let mut curr = interleave8(sr);
+            walk_dst_rows!(d, W, H, |_y, out| {
+                sr = S::Span::split_suffix(sr, ss);
+                let next = interleave8(sr);
                 let sum = _mm_add_epi16(
                     _mm_maddubs_epi16(curr, coeff_ab),
                     _mm_maddubs_epi16(next, coeff_cd),
                 );
-                let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
-                let packed = _mm_packus_epi16(shifted, shifted);
-                st8(out, packed);
+                let shifted = _mm_srli_epi16::<6>(_mm_add_epi16(sum, round_32));
+                st8(out, _mm_packus_epi16(shifted, shifted));
                 curr = next;
-            }
-            let next = interleave8(st);
-            let sum = _mm_add_epi16(
-                _mm_maddubs_epi16(curr, coeff_ab),
-                _mm_maddubs_epi16(next, coeff_cd),
-            );
-            let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
-            let packed = _mm_packus_epi16(shifted, shifted);
-            st8(dt, packed);
+            });
         } else if W == 4 {
-            let coeff_ab = _mm_set1_epi16(((w[1] as i16) << 8) | (w[0] as i16));
-            let coeff_cd = _mm_set1_epi16(((w[3] as i16) << 8) | (w[2] as i16));
+            let coeff_ab = _mm_set1_epi16(i16::from_ne_bytes([w[0], w[1]]));
+            let coeff_cd = _mm_set1_epi16(i16::from_ne_bytes([w[2], w[3]]));
             let round_32 = _mm_set1_epi16(32);
 
-            let interleave4 = |row: <S::Span<'_> as BlockRows>::View<'_, SW>| -> __m128i {
-                let r0 = ld4(&row.sub::<4>(0));
-                let r1 = ld4(&row.sub::<4>(1));
-                _mm_unpacklo_epi8(r0, r1)
+            let interleave4 = |row: <S::Span<'_> as BlockRows>::RawSlice<'_>| -> __m128i {
+                let r0 = S::Span::read_head::<4>(row);
+                let r1 = S::Span::read_head::<4>(S::Span::split_suffix(row, 1));
+                _mm_unpacklo_epi8(ld4(&r0), ld4(&r1))
             };
 
-            let mut curr = interleave4(sh.next().expect("chroma row 0"));
-            for out in dh {
-                let next = interleave4(sh.next().expect("chroma head row"));
+            let mut curr = interleave4(sr);
+            walk_dst_rows!(d, W, H, |_y, out| {
+                sr = S::Span::split_suffix(sr, ss);
+                let next = interleave4(sr);
                 let sum = _mm_add_epi16(
                     _mm_maddubs_epi16(curr, coeff_ab),
                     _mm_maddubs_epi16(next, coeff_cd),
                 );
-                let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
-                let packed = _mm_packus_epi16(shifted, shifted);
-                st4(out, packed);
+                let shifted = _mm_srli_epi16::<6>(_mm_add_epi16(sum, round_32));
+                st4(out, _mm_packus_epi16(shifted, shifted));
                 curr = next;
-            }
-            let next = interleave4(st);
-            let sum = _mm_add_epi16(
-                _mm_maddubs_epi16(curr, coeff_ab),
-                _mm_maddubs_epi16(next, coeff_cd),
-            );
-            let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
-            let packed = _mm_packus_epi16(shifted, shifted);
-            st4(dt, packed);
+            });
         } else if W == 2 {
-            let coeff_ab = _mm_set1_epi16(((w[1] as i16) << 8) | (w[0] as i16));
-            let coeff_cd = _mm_set1_epi16(((w[3] as i16) << 8) | (w[2] as i16));
+            let coeff_ab = _mm_set1_epi16(i16::from_ne_bytes([w[0], w[1]]));
+            let coeff_cd = _mm_set1_epi16(i16::from_ne_bytes([w[2], w[3]]));
             let round_32 = _mm_set1_epi16(32);
 
-            let interleave2 = |row: <S::Span<'_> as BlockRows>::View<'_, SW>| -> __m128i {
-                let r0 = _mm_cvtsi32_si128(u16::from_ne_bytes(row.sub::<2>(0)) as i32);
-                let r1 = _mm_cvtsi32_si128(u16::from_ne_bytes(row.sub::<2>(1)) as i32);
+            let interleave2 = |row: <S::Span<'_> as BlockRows>::RawSlice<'_>| -> __m128i {
+                let r0 = _mm_cvtsi32_si128(u16::from_ne_bytes(S::Span::read_head::<2>(row)) as i32);
+                let r1 = _mm_cvtsi32_si128(u16::from_ne_bytes(S::Span::read_head::<2>(
+                    S::Span::split_suffix(row, 1),
+                )) as i32);
                 _mm_unpacklo_epi8(r0, r1)
             };
 
-            let mut curr = interleave2(sh.next().expect("chroma row 0"));
-            for out in dh {
-                let next = interleave2(sh.next().expect("chroma head row"));
+            let mut curr = interleave2(sr);
+            walk_dst_rows!(d, W, H, |_y, out| {
+                sr = S::Span::split_suffix(sr, ss);
+                let next = interleave2(sr);
                 let sum = _mm_add_epi16(
                     _mm_maddubs_epi16(curr, coeff_ab),
                     _mm_maddubs_epi16(next, coeff_cd),
                 );
-                let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
+                let shifted = _mm_srli_epi16::<6>(_mm_add_epi16(sum, round_32));
                 let packed = _mm_packus_epi16(shifted, shifted);
                 *out.first_chunk_mut::<2>().expect("2 bytes") =
                     (_mm_cvtsi128_si32(packed) as u16).to_ne_bytes();
                 curr = next;
-            }
-            let next = interleave2(st);
-            let sum = _mm_add_epi16(
-                _mm_maddubs_epi16(curr, coeff_ab),
-                _mm_maddubs_epi16(next, coeff_cd),
-            );
-            let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
-            let packed = _mm_packus_epi16(shifted, shifted);
-            *dt.first_chunk_mut::<2>().expect("2 bytes") =
-                (_mm_cvtsi128_si32(packed) as u16).to_ne_bytes();
+            });
         } else {
             let (iA, iB, iC, iD) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-            let mut r0 = sh.next().expect("chroma row 0");
-            for out in dh {
-                let r1 = sh.next().expect("chroma head row");
+            let mut r0 = S::Span::read_head::<SW>(sr);
+            walk_dst_rows!(d, W, H, |_y, out| {
+                sr = S::Span::split_suffix(sr, ss);
+                let r1 = S::Span::read_head::<SW>(sr);
                 for (j, o) in out.iter_mut().enumerate() {
-                    *o = ((iA * (r0.sample(j) as i32)
-                        + iB * (r0.sample(j + 1) as i32)
-                        + iC * (r1.sample(j) as i32)
-                        + iD * (r1.sample(j + 1) as i32)
+                    *o = ((iA * (r0[j] as i32)
+                        + iB * (r0[j + 1] as i32)
+                        + iC * (r1[j] as i32)
+                        + iD * (r1[j + 1] as i32)
                         + 32)
                         >> 6) as u8;
                 }
                 r0 = r1;
-            }
-            let r1 = st;
-            for (j, o) in dt.iter_mut().enumerate() {
-                *o = ((iA * (r0.sample(j) as i32)
-                    + iB * (r0.sample(j + 1) as i32)
-                    + iC * (r1.sample(j) as i32)
-                    + iD * (r1.sample(j + 1) as i32)
-                    + 32)
-                    >> 6) as u8;
-            }
+            });
         }
     }
 }
@@ -347,29 +379,236 @@ fn copy_block_simd<const W: usize, const H: usize, S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
-    #[cold]
-    #[inline(never)]
-    fn narrow<const W: usize, const H: usize, S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-    ) {
-        let s = src.span::<W, H>(0, 0);
-        let mut d = dst.span_mut::<W, H>(0, 0);
-        for y in 0..H {
-            *d.row_mut::<W>(y, 0) = s.row::<W>(y, 0);
-        }
+    if H == 0 {
+        return;
     }
     let s = src.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if let (Some((mut sh, st)), Some((mut dh, dt))) =
-        (s.split_rows::<W, H>(), d.split_rows_mut::<W, H>())
-    {
-        for _ in 0..(H - 1) {
-            *dh.next().expect("mc copy dst row") = sh.next().expect("mc copy src row");
+    let (s_raw, s_st) = s.raw_parts();
+    let ss = s_st as usize;
+    let mut sr = S::Span::slice_prefix(s_raw, (H - 1) * ss + W);
+    let d = dst.span_mut::<W, H>(0, 0);
+    walk_dst_rows!(d, W, H, |y, out| {
+        *out = S::Span::read_head::<W>(sr);
+        if y + 1 < H {
+            sr = S::Span::split_suffix(sr, ss);
         }
-        *dt = st();
+    });
+}
+
+simd_entry! {
+    /// Fused Cb/Cr bilinear chroma filter for `W = 8` using AVX2: Cb runs in the low
+    /// 128-bit lane and Cr in the high 128-bit lane so weight setup, dispatch, and SIMD
+    /// arithmetic are shared while Cb and Cr reference-plane loads overlap.
+    #[target_feature(enable = "avx2")]
+    fn chroma_block_uv_avx2_8x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+        src_u: &S,
+        src_v: &S,
+        dst_u: &mut PlaneCursorMut<'_>,
+        dst_v: &mut PlaneCursorMut<'_>,
+        w: &[u8; 4],
+        _token: Avx2Token,
+    ) {
+        const { assert!(SH == H + 1 && (H == 4 || H == 8), "invalid chroma_uv_8x shape") };
+        let su = src_u.span::<9, SH>(0, 0);
+        let sv = src_v.span::<9, SH>(0, 0);
+        let (su_raw, su_st) = su.raw_parts();
+        let (sv_raw, sv_st) = sv.raw_parts();
+        let ssu = su_st as usize;
+        let ssv = sv_st as usize;
+        let mut sru = S::Span::slice_prefix(su_raw, H * ssu + 9);
+        let mut srv = S::Span::slice_prefix(sv_raw, H * ssv + 9);
+        let du = dst_u.span_mut::<8, H>(0, 0);
+        let dv = dst_v.span_mut::<8, H>(0, 0);
+
+        let coeff_ab = _mm256_set1_epi16(i16::from_ne_bytes([w[0], w[1]]));
+        let coeff_cd = _mm256_set1_epi16(i16::from_ne_bytes([w[2], w[3]]));
+        let round_32 = _mm256_set1_epi16(32);
+
+        let interleave_uv8 = |ru: <S::Span<'_> as BlockRows>::RawSlice<'_>,
+                              rv: <S::Span<'_> as BlockRows>::RawSlice<'_>|
+         -> __m256i {
+            let u0 = ld8(&S::Span::read_head::<8>(ru));
+            let u1 = ld8(&S::Span::read_head::<8>(S::Span::split_suffix(ru, 1)));
+            let v0 = ld8(&S::Span::read_head::<8>(rv));
+            let v1 = ld8(&S::Span::read_head::<8>(S::Span::split_suffix(rv, 1)));
+            _mm256_set_m128i(_mm_unpacklo_epi8(v0, v1), _mm_unpacklo_epi8(u0, u1))
+        };
+
+        let mut curr = interleave_uv8(sru, srv);
+        walk_dst_uv_rows!(du, dv, 8, H, |_y, out_u, out_v| {
+            sru = S::Span::split_suffix(sru, ssu);
+            srv = S::Span::split_suffix(srv, ssv);
+            let next = interleave_uv8(sru, srv);
+            let sum = _mm256_add_epi16(
+                _mm256_maddubs_epi16(curr, coeff_ab),
+                _mm256_maddubs_epi16(next, coeff_cd),
+            );
+            let shifted = _mm256_srli_epi16::<6>(_mm256_add_epi16(sum, round_32));
+            let packed = _mm256_packus_epi16(shifted, shifted);
+            st8(out_u, _mm256_castsi256_si128(packed));
+            st8(out_v, _mm256_extracti128_si256::<1>(packed));
+            curr = next;
+        });
+    }
+
+    /// Fused Cb/Cr bilinear chroma filter for `W = 4` using SSSE3: packs 4 Cb pairs in
+    /// the low 64 bits and 4 Cr pairs in the high 64 bits of one 128-bit vector.
+    #[target_feature(enable = "ssse3")]
+    fn chroma_block_uv_ssse3_4x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+        src_u: &S,
+        src_v: &S,
+        dst_u: &mut PlaneCursorMut<'_>,
+        dst_v: &mut PlaneCursorMut<'_>,
+        w: &[u8; 4],
+        _token: Ssse3Token,
+    ) {
+        const { assert!(SH == H + 1 && H >= 1 && H <= 8, "invalid chroma_uv_4x shape") };
+        let su = src_u.span::<5, SH>(0, 0);
+        let sv = src_v.span::<5, SH>(0, 0);
+        let (su_raw, su_st) = su.raw_parts();
+        let (sv_raw, sv_st) = sv.raw_parts();
+        let ssu = su_st as usize;
+        let ssv = sv_st as usize;
+        let mut sru = S::Span::slice_prefix(su_raw, H * ssu + 5);
+        let mut srv = S::Span::slice_prefix(sv_raw, H * ssv + 5);
+        let du = dst_u.span_mut::<4, H>(0, 0);
+        let dv = dst_v.span_mut::<4, H>(0, 0);
+
+        let coeff_ab = _mm_set1_epi16(i16::from_ne_bytes([w[0], w[1]]));
+        let coeff_cd = _mm_set1_epi16(i16::from_ne_bytes([w[2], w[3]]));
+        let round_32 = _mm_set1_epi16(32);
+
+        let interleave_uv4 = |ru: <S::Span<'_> as BlockRows>::RawSlice<'_>,
+                              rv: <S::Span<'_> as BlockRows>::RawSlice<'_>|
+         -> __m128i {
+            let u0 = ld4(&S::Span::read_head::<4>(ru));
+            let u1 = ld4(&S::Span::read_head::<4>(S::Span::split_suffix(ru, 1)));
+            let v0 = ld4(&S::Span::read_head::<4>(rv));
+            let v1 = ld4(&S::Span::read_head::<4>(S::Span::split_suffix(rv, 1)));
+            _mm_unpacklo_epi64(_mm_unpacklo_epi8(u0, u1), _mm_unpacklo_epi8(v0, v1))
+        };
+
+        let mut curr = interleave_uv4(sru, srv);
+        walk_dst_uv_rows!(du, dv, 4, H, |_y, out_u, out_v| {
+            sru = S::Span::split_suffix(sru, ssu);
+            srv = S::Span::split_suffix(srv, ssv);
+            let next = interleave_uv4(sru, srv);
+            let sum = _mm_add_epi16(
+                _mm_maddubs_epi16(curr, coeff_ab),
+                _mm_maddubs_epi16(next, coeff_cd),
+            );
+            let shifted = _mm_srli_epi16::<6>(_mm_add_epi16(sum, round_32));
+            let packed = _mm_packus_epi16(shifted, shifted);
+            st4(out_u, packed);
+            st4(out_v, _mm_srli_si128::<4>(packed));
+            curr = next;
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn chroma_block_uv_8x_fallback<S: RefSamples + Copy, const H: usize, const SH: usize>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    w: &[u8; 4],
+) {
+    if let Some(token) = Avx2Token::try_new_enabled() {
+        chroma_block_uv_avx2_8x::<S, H, SH>(src_u, src_v, dst_u, dst_v, w, token);
     } else {
-        narrow::<W, H, S>(src, dst);
+        let tok = ssse3_token();
+        chroma_block::<S, 8, 9, H, SH>(src_u, dst_u, w, tok);
+        chroma_block::<S, 8, 9, H, SH>(src_v, dst_v, w, tok);
+    }
+}
+
+#[inline(always)]
+fn chroma_block_uv_8x_dispatch<S: RefSamples + Copy, const H: usize, const SH: usize>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    w: &[u8; 4],
+) {
+    if let Some(token) = Avx2Token::try_fast_enabled() {
+        chroma_block_uv_avx2_8x::<S, H, SH>(src_u, src_v, dst_u, dst_v, w, token);
+    } else {
+        chroma_block_uv_8x_fallback::<S, H, SH>(src_u, src_v, dst_u, dst_v, w);
+    }
+}
+
+/// Interleaved whole-pixel Cb/Cr block copy so Cb and Cr reference-plane loads overlap.
+#[inline(always)]
+fn copy_block_uv_simd<const W: usize, const H: usize, S: RefSamples + Copy>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+) {
+    let su = src_u.span::<W, H>(0, 0);
+    let sv = src_v.span::<W, H>(0, 0);
+    let (su_raw, su_st) = su.raw_parts();
+    let (sv_raw, sv_st) = sv.raw_parts();
+    let ssu = su_st as usize;
+    let ssv = sv_st as usize;
+    let mut sru = S::Span::slice_prefix(su_raw, (H - 1) * ssu + W);
+    let mut srv = S::Span::slice_prefix(sv_raw, (H - 1) * ssv + W);
+    let du = dst_u.span_mut::<W, H>(0, 0);
+    let dv = dst_v.span_mut::<W, H>(0, 0);
+    walk_dst_uv_rows!(du, dv, W, H, |y, out_u, out_v| {
+        *out_u = S::Span::read_head::<W>(sru);
+        *out_v = S::Span::read_head::<W>(srv);
+        if y + 1 < H {
+            sru = S::Span::split_suffix(sru, ssu);
+            srv = S::Span::split_suffix(srv, ssv);
+        }
+    });
+}
+
+/// Public safe entry point for fused dual-plane (Cb/Cr) chroma MC sharing `(mv_x, mv_y)`.
+#[inline(always)]
+pub fn mc_chroma_uv<S: RefSamples + Copy>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+    width: usize,
+    height: usize,
+) {
+    if ((mv_x | mv_y) & 0x07) == 0 {
+        match (width, height) {
+            (8, 8) => copy_block_uv_simd::<8, 8, S>(src_u, src_v, dst_u, dst_v),
+            (8, 4) => copy_block_uv_simd::<8, 4, S>(src_u, src_v, dst_u, dst_v),
+            (4, 8) => copy_block_uv_simd::<4, 8, S>(src_u, src_v, dst_u, dst_v),
+            (4, 4) => copy_block_uv_simd::<4, 4, S>(src_u, src_v, dst_u, dst_v),
+            (4, 2) => copy_block_uv_simd::<4, 2, S>(src_u, src_v, dst_u, dst_v),
+            (2, 4) => copy_block_uv_simd::<2, 4, S>(src_u, src_v, dst_u, dst_v),
+            (2, 2) => copy_block_uv_simd::<2, 2, S>(src_u, src_v, dst_u, dst_v),
+            _ => {
+                mc_copy(src_u, dst_u, width, height);
+                mc_copy(src_v, dst_v, width, height);
+            }
+        }
+        return;
+    }
+    if width == 0 {
+        return;
+    }
+    let w = &g_kuiABCD[(mv_y & 0x07) as usize][(mv_x & 0x07) as usize];
+    match (width, height) {
+        (8, 8) => chroma_block_uv_8x_dispatch::<S, 8, 9>(src_u, src_v, dst_u, dst_v, w),
+        (8, 4) => chroma_block_uv_8x_dispatch::<S, 4, 5>(src_u, src_v, dst_u, dst_v, w),
+        (4, 8) => chroma_block_uv_ssse3_4x::<S, 8, 9>(src_u, src_v, dst_u, dst_v, w, ssse3_token()),
+        (4, 4) => chroma_block_uv_ssse3_4x::<S, 4, 5>(src_u, src_v, dst_u, dst_v, w, ssse3_token()),
+        (4, 2) => chroma_block_uv_ssse3_4x::<S, 2, 3>(src_u, src_v, dst_u, dst_v, w, ssse3_token()),
+        _ => {
+            chroma_shaped::<Sse2Leaves, S>(src_u, dst_u, w, width, height);
+            chroma_shaped::<Sse2Leaves, S>(src_v, dst_v, w, width, height);
+        }
     }
 }
 
@@ -440,6 +679,81 @@ fn filter_6tap_intermediate_8_samples(
     let x = _mm_sub_epi16(_mm_slli_epi16(p23, 2), p14);
     let p05 = _mm_add_epi16(p0, p5);
     _mm_add_epi16(p05, _mm_add_epi16(x, _mm_slli_epi16(x, 2)))
+}
+
+/// Computes the unclipped 16-bit intermediate for 16 parallel samples using AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_6tap_intermediate_avx2(
+    p0: __m256i,
+    p1: __m256i,
+    p2: __m256i,
+    p3: __m256i,
+    p4: __m256i,
+    p5: __m256i,
+) -> __m256i {
+    let p14 = _mm256_add_epi16(p1, p4);
+    let p23 = _mm256_add_epi16(p2, p3);
+    let x = _mm256_sub_epi16(_mm256_slli_epi16::<2>(p23), p14);
+    let p05 = _mm256_add_epi16(p0, p5);
+    _mm256_add_epi16(p05, _mm256_add_epi16(x, _mm256_slli_epi16::<2>(x)))
+}
+
+/// Vectorized horizontal 6-tap Wiener filter on 16 samples (`sr[0..21]`) using AVX2,
+/// returning 16 rounded and clipped `u8` samples in one `xmm` register.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_6tap_16px_avx2_u8<V: RowSampleView<21>>(sr: V) -> __m128i {
+    let r0 = ld16(&sr.sub::<16>(0));
+    let r_hi = _mm_srli_si128::<3>(ld16(&sr.sub::<16>(5)));
+    let raw = _mm256_set_m128i(r_hi, r0);
+
+    let mask_01 =
+        _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8));
+    let mask_23 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10,
+    ));
+    let mask_45 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+    ));
+
+    let coeff_01 = _mm256_set1_epi16(i16::from_ne_bytes([1, -5i8 as u8]));
+    let coeff_23 = _mm256_set1_epi8(20);
+    let coeff_45 = _mm256_set1_epi16(i16::from_ne_bytes([-5i8 as u8, 1]));
+
+    let m01 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(raw, mask_01), coeff_01);
+    let m23 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(raw, mask_23), coeff_23);
+    let m45 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(raw, mask_45), coeff_45);
+
+    let sum = _mm256_add_epi16(_mm256_add_epi16(m01, m45), m23);
+    let shifted = _mm256_srai_epi16::<5>(_mm256_add_epi16(sum, _mm256_set1_epi16(16)));
+    _mm_packus_epi16(
+        _mm256_castsi256_si128(shifted),
+        _mm256_extracti128_si256::<1>(shifted),
+    )
+}
+
+/// Vectorized horizontal 6-tap filter on 8 `i16` intermediates using AVX2 `vpmaddwd`.
+/// `x0` holds `[t[k..k+8] | t[k+4..k+12]]`, `x4` holds `[t[k+4..k+12] | t[k+8..k+16]]`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hor_filter_8px_16bit_avx2(x0: __m256i, x4: __m256i) -> __m256i {
+    let mask_01 =
+        _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9));
+    let mask_23 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        4, 5, 6, 7, 6, 7, 8, 9, 8, 9, 10, 11, 10, 11, 12, 13,
+    ));
+
+    let coeff_01 = _mm256_broadcastsi128_si256(_mm_setr_epi16(1, -5, 1, -5, 1, -5, 1, -5));
+    let coeff_23 = _mm256_set1_epi16(20);
+    let coeff_45 = _mm256_broadcastsi128_si256(_mm_setr_epi16(-5, 1, -5, 1, -5, 1, -5, 1));
+
+    let m01 = _mm256_madd_epi16(_mm256_shuffle_epi8(x0, mask_01), coeff_01);
+    let m23 = _mm256_madd_epi16(_mm256_shuffle_epi8(x0, mask_23), coeff_23);
+    let m45 = _mm256_madd_epi16(_mm256_shuffle_epi8(x4, mask_01), coeff_45);
+
+    let sum = _mm256_add_epi32(_mm256_add_epi32(m01, m45), m23);
+    _mm256_srai_epi32::<10>(_mm256_add_epi32(sum, _mm256_set1_epi32(512)))
 }
 
 // ============================================================================
@@ -604,6 +918,36 @@ fn hor_narrow<
 }
 
 simd_entry! {
+    #[target_feature(enable = "avx2")]
+    fn hor_block_avx2_16x<S: RefSamples + Copy, const H: usize, const AVG: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        _token: Avx2Token,
+    ) {
+        const { assert!(AVG == 0 || AVG == 2 || AVG == 3, "AVG must be 0, 2, or 3") };
+        let s = src.span::<21, H>(0, -2);
+        let mut d = dst.span_mut::<16, H>(0, 0);
+        if let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<21, H>(), d.split_rows_mut::<16, H>())
+        {
+            for out in dh {
+                let sr = sh.next().expect("hor_avx2 head row");
+                let mut res16 = filter_6tap_16px_avx2_u8(sr);
+                if AVG != 0 {
+                    res16 = _mm_avg_epu8(res16, ld16(&sr.sub::<16>(AVG)));
+                }
+                st16(out, res16);
+            }
+            let mut res16 = filter_6tap_16px_avx2_u8(st);
+            if AVG != 0 {
+                res16 = _mm_avg_epu8(res16, ld16(&st.sub::<16>(AVG)));
+            }
+            st16(dt, res16);
+        } else {
+            hor_narrow::<S, 16, 21, H, AVG>(src, dst);
+        }
+    }
+
     /// `McHorVer20` over one const-shape block: one span for the source, one for the
     /// destination, walked via `split_views` / `split_rows_mut` with zero per-row checks.
     #[target_feature(enable = "ssse3")]
@@ -631,6 +975,50 @@ simd_entry! {
         } else {
             hor_narrow::<S, W, SW, H, AVG>(src, dst);
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn hor_block_fallback<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const AVG: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if W == 16
+        && SW == 21
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        hor_block_avx2_16x::<S, H, AVG>(src, dst, token)
+    } else {
+        hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
+    }
+}
+
+#[inline(always)]
+fn hor_block_dispatch<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const AVG: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if W == 16 && SW == 21 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            hor_block_avx2_16x::<S, H, AVG>(src, dst, token)
+        } else {
+            hor_block_fallback::<S, W, SW, H, AVG>(src, dst)
+        }
+    } else {
+        hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
     }
 }
 
@@ -1410,6 +1798,283 @@ fn diag_narrow<
 }
 
 simd_entry! {
+    /// AVX2 `McHorVer22` (and fused `McHorVer12/21/32/23`) for `W = 16, SW = 21`.
+    /// Holds only 5 widened `ymm` rows (reloading the 8-byte right overlap `13..21` from
+    /// L1d via sliding row views instead of keeping 5 extra `xmm` registers live),
+    /// eliminating the SSSE3 `0x160`-byte stack frame and register spills. `MODE = 2`
+    /// handles both `McHorVer21` (`hy = false`) and `McHorVer23` (`hy = true`).
+    #[target_feature(enable = "avx2")]
+    fn cen_block_avx2_16x<S: RefSamples + Copy, const H: usize, const SH: usize, const MODE: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        hy: bool,
+        _token: Avx2Token,
+    ) {
+        const {
+            assert!(SH == H + 5 && H >= 1 && (MODE <= 3), "invalid cen_block_avx2_16x params");
+        };
+        let s = src.span::<21, SH>(-2, -2);
+        let mut d = dst.span_mut::<16, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<21, SH>(), d.split_rows_mut::<16, H>())
+        else {
+            if MODE == 2 && hy {
+                cen_narrow::<S, 16, 21, H, SH, 4>(src, dst);
+            } else {
+                cen_narrow::<S, 16, 21, H, SH, MODE>(src, dst);
+            }
+            return;
+        };
+
+        let load_lo = |sr: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m256i {
+            _mm256_cvtepu8_epi16(ld16(&sr.sub::<16>(0)))
+        };
+        let load_hi = |sr: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m128i {
+            _mm_cvtepu8_epi16(ld8(&sr.sub::<8>(13)))
+        };
+
+        let mut raw0 = sh.next().expect("cen_avx2_16 row");
+        let mut raw1 = sh.next().expect("cen_avx2_16 row");
+        let mut raw2 = sh.next().expect("cen_avx2_16 row");
+        let mut raw3 = sh.next().expect("cen_avx2_16 row");
+        let mut raw4 = sh.next().expect("cen_avx2_16 row");
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+            load_lo(raw0),
+            load_lo(raw1),
+            load_lo(raw2),
+            load_lo(raw3),
+            load_lo(raw4),
+        );
+
+        let filter_and_store = |out: &mut [u8; 16],
+                                t_lo: __m256i,
+                                t_hi_ov: __m128i,
+                                raw_h: <S::Span<'_> as BlockRows>::View<'_, 21>| {
+            let t0 = _mm256_castsi256_si128(t_lo);
+            let t1 = _mm256_extracti128_si256::<1>(t_lo);
+            let t2 = _mm_srli_si128::<6>(t_hi_ov);
+            let t04 = _mm_alignr_epi8::<8>(t1, t0);
+            let t12 = _mm_alignr_epi8::<8>(t2, t1);
+            let s_lo =
+                hor_filter_8px_16bit_avx2(_mm256_set_m128i(t04, t0), _mm256_set_m128i(t1, t04));
+            let s_hi =
+                hor_filter_8px_16bit_avx2(_mm256_set_m128i(t12, t1), _mm256_set_m128i(t2, t12));
+            let p16 = _mm256_packs_epi32(s_lo, s_hi);
+            let p8 = _mm_packus_epi16(
+                _mm256_castsi256_si128(p16),
+                _mm256_extracti128_si256::<1>(p16),
+            );
+            let mut res16 = _mm_shuffle_epi32::<0xD8>(p8);
+            if MODE == 1 || MODE == 3 {
+                let (v_lo, v_hi) = if MODE == 1 {
+                    (_mm_alignr_epi8::<4>(t1, t0), _mm_alignr_epi8::<4>(t2, t1))
+                } else {
+                    (_mm_alignr_epi8::<6>(t1, t0), _mm_alignr_epi8::<6>(t2, t1))
+                };
+                let v = _mm256_set_m128i(v_hi, v_lo);
+                let sv = _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
+                let ver16 = _mm_packus_epi16(
+                    _mm256_castsi256_si128(sv),
+                    _mm256_extracti128_si256::<1>(sv),
+                );
+                res16 = _mm_avg_epu8(res16, ver16);
+            } else if MODE == 2 {
+                res16 = _mm_avg_epu8(res16, filter_6tap_16px_avx2_u8(raw_h));
+            }
+            st16(out, res16);
+        };
+
+        for out in dh {
+            let raw5 = sh.next().expect("cen_avx2_16 row");
+            let r5 = load_lo(raw5);
+            let t_lo = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
+            let t_hi_ov = filter_6tap_intermediate_8_samples(
+                load_hi(raw0),
+                load_hi(raw1),
+                load_hi(raw2),
+                load_hi(raw3),
+                load_hi(raw4),
+                load_hi(raw5),
+            );
+            let raw_h = if hy { raw3 } else { raw2 };
+            filter_and_store(out, t_lo, t_hi_ov, raw_h);
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            (raw0, raw1, raw2, raw3, raw4) = (raw1, raw2, raw3, raw4, raw5);
+        }
+        let r5 = load_lo(st);
+        let t_lo = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
+        let t_hi_ov = filter_6tap_intermediate_8_samples(
+            load_hi(raw0),
+            load_hi(raw1),
+            load_hi(raw2),
+            load_hi(raw3),
+            load_hi(raw4),
+            load_hi(st),
+        );
+        let raw_h = if hy { raw3 } else { raw2 };
+        filter_and_store(dt, t_lo, t_hi_ov, raw_h);
+    }
+
+    /// AVX2 `McHorVer22` (and fused `McHorVer12/21/32/23`) for `W = 8, SW = 13`.
+    /// Each 13-byte row fits in a single `ymm` register (5 live window registers total).
+    #[target_feature(enable = "avx2")]
+    fn cen_block_avx2_8x<S: RefSamples + Copy, const H: usize, const SH: usize, const MODE: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        hy: bool,
+        _token: Avx2Token,
+    ) {
+        const {
+            assert!(SH == H + 5 && H >= 1 && (MODE <= 3), "invalid cen_block_avx2_8x params");
+        };
+        let s = src.span::<13, SH>(-2, -2);
+        let mut d = dst.span_mut::<8, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<13, SH>(), d.split_rows_mut::<8, H>())
+        else {
+            if MODE == 2 && hy {
+                cen_narrow::<S, 8, 13, H, SH, 4>(src, dst);
+            } else {
+                cen_narrow::<S, 8, 13, H, SH, MODE>(src, dst);
+            }
+            return;
+        };
+
+        let load_raw13 = |sr: <S::Span<'_> as BlockRows>::View<'_, 13>| -> __m128i {
+            let b0 = ld8(&sr.sub::<8>(0));
+            let bt = ld8(&sr.sub::<8>(5));
+            _mm_unpacklo_epi64(b0, _mm_srli_si128::<3>(bt))
+        };
+
+        let mut raw0 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+        let mut raw1 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+        let mut raw2 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+        let mut raw3 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+        let mut raw4 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+            _mm256_cvtepu8_epi16(raw0),
+            _mm256_cvtepu8_epi16(raw1),
+            _mm256_cvtepu8_epi16(raw2),
+            _mm256_cvtepu8_epi16(raw3),
+            _mm256_cvtepu8_epi16(raw4),
+        );
+        let _ = (&mut raw0, &mut raw1);
+
+        let filter_and_store = |out: &mut [u8; 8], t: __m256i, raw_h: __m128i| {
+            let t0 = _mm256_castsi256_si128(t);
+            let t1 = _mm256_extracti128_si256::<1>(t);
+            let t04 = _mm_alignr_epi8::<8>(t1, t0);
+            let s_lo =
+                hor_filter_8px_16bit_avx2(_mm256_set_m128i(t04, t0), _mm256_set_m128i(t1, t04));
+            let w_lo = _mm_packs_epi32(
+                _mm256_castsi256_si128(s_lo),
+                _mm256_extracti128_si256::<1>(s_lo),
+            );
+            let mut res8 = _mm_packus_epi16(w_lo, w_lo);
+            if MODE == 1 || MODE == 3 {
+                let v_lo = if MODE == 1 {
+                    _mm_alignr_epi8::<4>(t1, t0)
+                } else {
+                    _mm_alignr_epi8::<6>(t1, t0)
+                };
+                let s0 = _mm_srai_epi16::<5>(_mm_add_epi16(v_lo, _mm_set1_epi16(16)));
+                res8 = _mm_avg_epu8(res8, _mm_packus_epi16(s0, s0));
+            } else if MODE == 2 {
+                let sum0 = filter_6tap_8px(raw_h);
+                let s0 = _mm_srai_epi16::<5>(_mm_add_epi16(sum0, _mm_set1_epi16(16)));
+                res8 = _mm_avg_epu8(res8, _mm_packus_epi16(s0, s0));
+            }
+            st8(out, res8);
+        };
+
+        for out in dh {
+            let raw5 = load_raw13(sh.next().expect("cen_avx2_8 row"));
+            let r5 = _mm256_cvtepu8_epi16(raw5);
+            let t = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
+            let raw_h = if hy { raw3 } else { raw2 };
+            filter_and_store(out, t, raw_h);
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            if MODE == 2 {
+                (raw2, raw3, raw4) = (raw3, raw4, raw5);
+            }
+        }
+        let raw5 = load_raw13(st);
+        let r5 = _mm256_cvtepu8_epi16(raw5);
+        let t = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
+        let raw_h = if hy { raw3 } else { raw2 };
+        filter_and_store(dt, t, raw_h);
+    }
+
+    /// AVX2 fused `McHorVer11/13/31/33` for `W = 16, SW = 21`, unifying vertical and
+    /// horizontal taps onto a single `(-2, -2)` span with a 5-`ymm` vertical window.
+    #[target_feature(enable = "avx2")]
+    fn diag_block_avx2_16x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        vx: bool,
+        hy: bool,
+        _token: Avx2Token,
+    ) {
+        const { assert!(SH == H + 5 && H >= 1, "invalid diag_block_avx2_16x params") };
+        let s = src.span::<21, SH>(-2, -2);
+        let mut d = dst.span_mut::<16, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<21, SH>(), d.split_rows_mut::<16, H>())
+        else {
+            match (vx, hy) {
+                (false, false) => diag_narrow::<S, 16, 21, H, SH, 0, 0>(src, dst),
+                (false, true) => diag_narrow::<S, 16, 21, H, SH, 0, 1>(src, dst),
+                (true, false) => diag_narrow::<S, 16, 21, H, SH, 1, 0>(src, dst),
+                (true, true) => diag_narrow::<S, 16, 21, H, SH, 1, 1>(src, dst),
+            }
+            return;
+        };
+
+        let load_ver = |row: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m256i {
+            let raw = if vx {
+                ld16(&row.sub::<16>(3))
+            } else {
+                ld16(&row.sub::<16>(2))
+            };
+            _mm256_cvtepu8_epi16(raw)
+        };
+
+        let v0 = sh.next().expect("diag_avx2_16 row");
+        let v1 = sh.next().expect("diag_avx2_16 row");
+        let mut v2 = sh.next().expect("diag_avx2_16 row");
+        let mut v3 = sh.next().expect("diag_avx2_16 row");
+        let mut v4 = sh.next().expect("diag_avx2_16 row");
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+            load_ver(v0),
+            load_ver(v1),
+            load_ver(v2),
+            load_ver(v3),
+            load_ver(v4),
+        );
+
+        for out in dh {
+            let v5 = sh.next().expect("diag_avx2_16 row");
+            let r5 = load_ver(v5);
+            let w = filter_6tap_vertical_avx2(r0, r1, r2, r3, r4, r5);
+            let ver16 = _mm_packus_epi16(
+                _mm256_castsi256_si128(w),
+                _mm256_extracti128_si256::<1>(w),
+            );
+            let hor16 = filter_6tap_16px_avx2_u8(if hy { v3 } else { v2 });
+            st16(out, _mm_avg_epu8(hor16, ver16));
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            (v2, v3, v4) = (v3, v4, v5);
+        }
+        let r5 = load_ver(st);
+        let w = filter_6tap_vertical_avx2(r0, r1, r2, r3, r4, r5);
+        let ver16 = _mm_packus_epi16(
+            _mm256_castsi256_si128(w),
+            _mm256_extracti128_si256::<1>(w),
+        );
+        let hor16 = filter_6tap_16px_avx2_u8(if hy { v3 } else { v2 });
+        st16(dt, _mm_avg_epu8(hor16, ver16));
+    }
+
     /// `McHorVer22` (and fused `McHorVer12/21/32/23` when `MODE != 0`) over one const-shape
     /// block: the vertical 6-tap and horizontal 6-tap executed entirely in XMM registers
     /// over a sliding 6-row window.
@@ -1532,6 +2197,133 @@ simd_entry! {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn cen_block_fallback<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const MODE: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if W == 16
+        && SW == 21
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        match MODE {
+            0 => cen_block_avx2_16x::<S, H, SH, 0>(src, dst, false, token),
+            1 => cen_block_avx2_16x::<S, H, SH, 1>(src, dst, false, token),
+            2 => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, false, token),
+            3 => cen_block_avx2_16x::<S, H, SH, 3>(src, dst, false, token),
+            _ => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, true, token),
+        }
+    } else if W == 8
+        && SW == 13
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        match MODE {
+            0 => cen_block_avx2_8x::<S, H, SH, 0>(src, dst, false, token),
+            1 => cen_block_avx2_8x::<S, H, SH, 1>(src, dst, false, token),
+            2 => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, false, token),
+            3 => cen_block_avx2_8x::<S, H, SH, 3>(src, dst, false, token),
+            _ => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, true, token),
+        }
+    } else {
+        cen_block::<S, W, SW, H, SH, MODE>(src, dst, ssse3_token())
+    }
+}
+
+#[inline(always)]
+fn cen_block_dispatch<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const MODE: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if (W == 16 && SW == 21) || (W == 8 && SW == 13) {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            if W == 16 {
+                match MODE {
+                    0 => cen_block_avx2_16x::<S, H, SH, 0>(src, dst, false, token),
+                    1 => cen_block_avx2_16x::<S, H, SH, 1>(src, dst, false, token),
+                    2 => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, false, token),
+                    3 => cen_block_avx2_16x::<S, H, SH, 3>(src, dst, false, token),
+                    _ => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, true, token),
+                }
+            } else {
+                match MODE {
+                    0 => cen_block_avx2_8x::<S, H, SH, 0>(src, dst, false, token),
+                    1 => cen_block_avx2_8x::<S, H, SH, 1>(src, dst, false, token),
+                    2 => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, false, token),
+                    3 => cen_block_avx2_8x::<S, H, SH, 3>(src, dst, false, token),
+                    _ => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, true, token),
+                }
+            }
+        } else {
+            cen_block_fallback::<S, W, SW, H, SH, MODE>(src, dst)
+        }
+    } else {
+        cen_block::<S, W, SW, H, SH, MODE>(src, dst, ssse3_token())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn diag_block_fallback<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const VX: isize,
+    const HY: isize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if W == 16
+        && SW == 21
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        diag_block_avx2_16x::<S, H, SH>(src, dst, VX != 0, HY != 0, token)
+    } else {
+        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
+    }
+}
+
+#[inline(always)]
+fn diag_block_dispatch<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const VX: isize,
+    const HY: isize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    if W == 16 && SW == 21 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            diag_block_avx2_16x::<S, H, SH>(src, dst, VX != 0, HY != 0, token)
+        } else {
+            diag_block_fallback::<S, W, SW, H, SH, VX, HY>(src, dst)
+        }
+    } else {
+        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
+    }
+}
+
 /// The run-time-shape twin — cold; see [`McLeaves`]. The `width <= 17` contract is what
 /// sizes `iTmp`.
 fn cen_any<S: RefSamples + Copy>(
@@ -1591,7 +2383,7 @@ impl McLeaves for Sse2Leaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
+        hor_block_dispatch::<S, W, SW, H, AVG>(src, dst)
     }
     #[inline(always)]
     fn hor_any<S: RefSamples + Copy, const AVG: usize>(
@@ -1635,7 +2427,7 @@ impl McLeaves for Sse2Leaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        cen_block::<S, W, SW, H, SH, 0>(src, dst, ssse3_token())
+        cen_block_dispatch::<S, W, SW, H, SH, 0>(src, dst)
     }
     #[inline(always)]
     fn cen_any<S: RefSamples + Copy>(
@@ -1658,7 +2450,7 @@ impl McLeaves for Sse2Leaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        cen_block::<S, W, SW, H, SH, MODE>(src, dst, ssse3_token())
+        cen_block_dispatch::<S, W, SW, H, SH, MODE>(src, dst)
     }
     #[inline(always)]
     fn diag_qpel<
@@ -1673,7 +2465,7 @@ impl McLeaves for Sse2Leaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
+        diag_block_dispatch::<S, W, SW, H, SH, VX, HY>(src, dst)
     }
     #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
@@ -2344,6 +3136,43 @@ mod tests {
                     want, got,
                     "narrow-stride mc_hor_ver22 mismatch at {w}x{h} stride={src_stride}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_mc_chroma_uv_parity() {
+        let base_u = filled_plane();
+        let base_v: Vec<u8> = base_u.iter().map(|&b| b.wrapping_mul(3).wrapping_add(71)).collect();
+        let shapes = [(8, 8), (8, 4), (4, 8), (4, 4), (4, 2), (2, 4), (2, 2)];
+        for &(su_st, sv_st, du_st, dv_st) in &[(STRIDE, STRIDE, STRIDE, STRIDE), (STRIDE, 29, 25, 31), (3, 3, 5, 4)] {
+            let su = PlaneCursor::new(&base_u, 10 * su_st + 5, su_st);
+            let sv = PlaneCursor::new(&base_v, 10 * sv_st + 7, sv_st);
+            for &(w, h) in &shapes {
+                for dy in 0..8i16 {
+                    for dx in 0..8i16 {
+                        let mut wu = vec![0xA5u8; STRIDE * ROWS];
+                        let mut wv = vec![0x5Au8; STRIDE * ROWS];
+                        let mut gu = wu.clone();
+                        let mut gv = wv.clone();
+                        let off_u = 8 * du_st + 3;
+                        let off_v = 9 * dv_st + 2;
+                        mc_chroma(&su, &mut PlaneCursorMut::new(&mut wu, off_u, du_st), dx, dy, w, h);
+                        mc_chroma(&sv, &mut PlaneCursorMut::new(&mut wv, off_v, dv_st), dx, dy, w, h);
+                        mc_chroma_uv(
+                            &su,
+                            &sv,
+                            &mut PlaneCursorMut::new(&mut gu, off_u, du_st),
+                            &mut PlaneCursorMut::new(&mut gv, off_v, dv_st),
+                            dx,
+                            dy,
+                            w,
+                            h,
+                        );
+                        assert_eq!(wu, gu, "mc_chroma_uv U mismatch {w}x{h} ({dx},{dy}) st=({su_st},{du_st})");
+                        assert_eq!(wv, gv, "mc_chroma_uv V mismatch {w}x{h} ({dx},{dy}) st=({sv_st},{dv_st})");
+                    }
+                }
             }
         }
     }

@@ -203,6 +203,113 @@ pub fn deblock_luma_lt4(
     kernels::deblock::deblock_luma_lt4(pix, step_x, step_y, alpha, beta, tc)
 }
 
+/// Directional horizontal luma bS < 4 filter taking `tc_w` packed in native byte order
+/// (caller guarantees `alpha > 0 && beta > 0` and at least one non-negative lane).
+#[inline(always)]
+pub fn deblock_luma_lt4_h_packed(
+    pix: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    debug_assert_eq!(stride, pix.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_luma_lt4_h_u32(pix, alpha, beta, tc_w);
+}
+
+/// Directional vertical luma bS < 4 filter taking `tc_w` packed in native byte order.
+#[inline(always)]
+pub fn deblock_luma_lt4_v_packed(
+    pix: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    debug_assert_eq!(stride, pix.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_luma_lt4_v_u32(pix, alpha, beta, tc_w);
+}
+
+/// Directional horizontal luma bS == 4 filter (caller guarantees `alpha > 0 && beta > 0`).
+#[inline(always)]
+pub fn deblock_luma_eq4_h_fast(pix: &mut PlaneCursorMut<'_>, stride: isize, alpha: i32, beta: i32) {
+    debug_assert_eq!(stride, pix.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_luma_eq4_h_fast(pix, alpha, beta);
+}
+
+/// Directional vertical luma bS == 4 filter (caller guarantees `alpha > 0 && beta > 0`).
+#[inline(always)]
+pub fn deblock_luma_eq4_v_fast(pix: &mut PlaneCursorMut<'_>, stride: isize, alpha: i32, beta: i32) {
+    debug_assert_eq!(stride, pix.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_luma_eq4_v_fast(pix, alpha, beta);
+}
+
+/// Directional horizontal chroma bS < 4 filter taking `tc_w` packed in native byte order.
+#[inline(always)]
+pub fn deblock_chroma_lt4_h_packed(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    debug_assert_eq!(stride, cb.stride() as isize);
+    debug_assert_eq!(stride, cr.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_chroma_lt4_h_u32(cb, cr, alpha, beta, tc_w);
+}
+
+/// Directional vertical chroma bS < 4 filter taking `tc_w` packed in native byte order.
+#[inline(always)]
+pub fn deblock_chroma_lt4_v_packed(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    debug_assert_eq!(stride, cb.stride() as isize);
+    debug_assert_eq!(stride, cr.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_chroma_lt4_v_u32(cb, cr, alpha, beta, tc_w);
+}
+
+/// Directional horizontal chroma bS == 4 filter (caller guarantees `alpha > 0 && beta > 0`).
+#[inline(always)]
+pub fn deblock_chroma_eq4_h_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    debug_assert_eq!(stride, cb.stride() as isize);
+    debug_assert_eq!(stride, cr.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_chroma_eq4_h_fast(cb, cr, alpha, beta);
+}
+
+/// Directional vertical chroma bS == 4 filter (caller guarantees `alpha > 0 && beta > 0`).
+#[inline(always)]
+pub fn deblock_chroma_eq4_v_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    stride: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    debug_assert_eq!(stride, cb.stride() as isize);
+    debug_assert_eq!(stride, cr.stride() as isize);
+    let _ = stride;
+    kernels::deblock::deblock_chroma_eq4_v_fast(cb, cr, alpha, beta);
+}
+
 pub fn deblock_luma_lt4_scalar(
     pix: &mut PlaneCursorMut<'_>,
     step_x: isize,

@@ -61,6 +61,80 @@ pub fn deblock_chroma_eq4(
 }
 
 #[inline(always)]
+pub fn deblock_luma_lt4_h_u32(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    let tc = tc_w.to_ne_bytes().map(|b| b as i8);
+    let s = pix.stride() as isize;
+    deblock_luma_lt4_scalar(pix, s, 1, alpha, beta, &tc)
+}
+
+#[inline(always)]
+pub fn deblock_luma_lt4_v_u32(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    let tc = tc_w.to_ne_bytes().map(|b| b as i8);
+    let s = pix.stride() as isize;
+    deblock_luma_lt4_scalar(pix, 1, s, alpha, beta, &tc)
+}
+
+#[inline(always)]
+pub fn deblock_luma_eq4_h_fast(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    let s = pix.stride() as isize;
+    deblock_luma_eq4_scalar(pix, s, 1, alpha, beta)
+}
+
+#[inline(always)]
+pub fn deblock_luma_eq4_v_fast(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    let s = pix.stride() as isize;
+    deblock_luma_eq4_scalar(pix, 1, s, alpha, beta)
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_h_u32(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    let tc = tc_w.to_ne_bytes().map(|b| b as i8);
+    let s = cb.stride() as isize;
+    deblock_chroma_lt4_scalar(cb, cr, s, 1, alpha, beta, &tc)
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_v_u32(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    let tc = tc_w.to_ne_bytes().map(|b| b as i8);
+    let s = cb.stride() as isize;
+    deblock_chroma_lt4_scalar(cb, cr, 1, s, alpha, beta, &tc)
+}
+
+#[inline(always)]
+pub fn deblock_chroma_eq4_h_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    let s = cb.stride() as isize;
+    deblock_chroma_eq4_scalar(cb, cr, s, 1, alpha, beta)
+}
+
+#[inline(always)]
+pub fn deblock_chroma_eq4_v_fast(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    let s = cb.stride() as isize;
+    deblock_chroma_eq4_scalar(cb, cr, 1, s, alpha, beta)
+}
+
+#[inline(always)]
 pub fn deblock_chroma_lt42(
     cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,

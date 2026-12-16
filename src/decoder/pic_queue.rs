@@ -68,17 +68,28 @@ pub use crate::safe::pool::{Pool, PoolRest};
 /// the same pool slot, never when they merely share a POC.
 pub type PicId = Id;
 
+/// Allocation parameters saved on a lazily materialized [`PicPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LazyPicSpec {
+    parse_only: bool,
+    width: i32,
+    height: i32,
+}
+
 /// The decoder's recycled picture pool — C++ `SPicBuff` (`pic_queue.h:45-49`).
 #[derive(Debug)]
 pub struct PicPool {
-    /// One slot per pre-allocated picture, sized in [`CreatePicBuff`] and recycled
-    /// thereafter.
+    /// One slot per picture capacity, sized in [`CreatePicBuff`] (or reserved as
+    /// `None` in [`CreatePicBuffLazy`]) and recycled thereafter.
     ///
-    /// `None` is an empty slot, which the partial-failure and teardown paths produce
-    /// and every scan tests for.
+    /// `None` is an empty slot, which lazy pools, partial-failure, and teardown
+    /// paths produce and every scan tests for.
     slots: Pool<PicSlot>,
     /// The C's `iCurrentIdx` — the circular cursor both prefetch scans advance.
     cursor: i32,
+    /// When `Some`, `prefetch_free` materializes `None` slots on demand using this
+    /// geometry only after checking already-materialized recyclable slots.
+    lazy: Option<LazyPicSpec>,
 }
 
 /// What one pool slot holds: the picture, owned, or nothing.
@@ -106,12 +117,9 @@ enum PicView<'a> {
     /// A pool with no slot held mutably.
     Whole(&'a PicPool),
     /// [`PicPool::cur_and_rest_mut`]'s half: one slot held mutably by the caller,
-    /// every other readable — [`Pool::mut_and_rest`]'s halves. The current picture
-    /// is the caller's `&mut`, so this side keeps its *identity* and no address.
-    Split {
-        rest: PoolRest<'a, PicSlot>,
-        cur: PicId,
-    },
+    /// every other readable — [`Pool::mut_and_rest`]'s halves. The current slot's index
+    /// is encoded by `rest`'s `lo.len()`.
+    Split(PoolRest<'a, PicSlot>),
 }
 
 impl<'a> PicRefs<'a> {
@@ -126,12 +134,11 @@ impl<'a> PicRefs<'a> {
         }
     }
 
-    /// [`PicPool::cur_and_rest_mut`]'s half — the split view, told which slot its
-    /// sibling `&mut` came from.
-    #[inline]
-    fn split(rest: PoolRest<'a, PicSlot>, cur: PicId) -> Self {
+    /// [`PicPool::cur_and_rest_mut`]'s half — the split view.
+    #[inline(always)]
+    fn split(rest: PoolRest<'a, PicSlot>) -> Self {
         Self {
-            view: PicView::Split { rest, cur },
+            view: PicView::Split(rest),
         }
     }
 
@@ -146,7 +153,7 @@ impl<'a> PicRefs<'a> {
     ///
     /// `cur` is an `Option` because a bracket can open on an empty slot: the view still
     /// knows the slot's identity.
-    #[inline]
+    #[inline(always)]
     pub fn resolve<'s>(
         &self,
         slot: Option<PicId>,
@@ -169,27 +176,22 @@ impl<'a> PicRefs<'a> {
     /// and skip a reference that is also their destination. Motion compensation takes
     /// the `Current` arm to `mc_luma_same` (`common/mc.rs`), where source and
     /// destination are one allocation and there is no second cursor to build.
-    #[inline]
+    #[inline(always)]
     pub fn classify(&self, slot: Option<PicId>) -> RefSlot<'a> {
         let Some(id) = slot else {
             return RefSlot::Empty;
         };
-        match self.view {
-            PicView::None => RefSlot::Empty,
+        match &self.view {
+            PicView::Split(rest) => match rest.get_other(id) {
+                Some(Some(pic)) => RefSlot::Other(pic),
+                Some(None) => RefSlot::Empty,
+                None => RefSlot::Current,
+            },
             PicView::Whole(pool) => match pool.slot(id) {
                 Some(pic) => RefSlot::Other(pic),
                 None => RefSlot::Empty,
             },
-            PicView::Split { rest, cur } => {
-                if id == cur {
-                    RefSlot::Current // never `rest.get(cur)`, which panics.
-                } else {
-                    match rest.get(id) {
-                        Some(pic) => RefSlot::Other(pic),
-                        None => RefSlot::Empty,
-                    }
-                }
-            }
+            PicView::None => RefSlot::Empty,
         }
     }
 }
@@ -241,7 +243,7 @@ impl PicPool {
     }
 
     /// Returns a reference to the picture in slot `id`, or `None` if the slot is empty.
-    #[inline]
+    #[inline(always)]
     pub fn slot(&self, id: PicId) -> Option<&SPicture> {
         self.slots.get(id).as_deref()
     }
@@ -276,7 +278,7 @@ impl PicPool {
     #[inline]
     pub fn cur_and_rest_mut(&mut self, cur: PicId) -> (Option<&mut SPicture>, PicRefs<'_>) {
         let (slot, rest) = self.slots.mut_and_rest(cur);
-        (slot.as_deref_mut(), PicRefs::split(rest, cur))
+        (slot.as_deref_mut(), PicRefs::split(rest))
     }
 
     /// A whole-pool read view, for a bracket that holds no picture mutably.
@@ -297,14 +299,20 @@ impl PicPool {
 
     /// `PrefetchPic`'s two-pass circular scan for a recyclable slot.
     ///
-    /// Pass 1 walks `cursor + 1 .. capacity`; pass 2 wraps and walks `0 ..= cursor`.
-    /// The cursor lands on the winning index, or, when pass 2 finds nothing, where the
-    /// scan stopped. Each failed prefetch leaves the cursor one higher, bounded by the
-    /// pool's capacity, so an exhausted pool leaves it at the bound.
+    /// For eager pools (`lazy == None`), pass 1 walks `cursor + 1 .. capacity` and
+    /// pass 2 wraps over `0 ..= cursor`. The cursor lands on the winning index, or,
+    /// when pass 2 finds nothing, where the scan stopped (bounded by `capacity`).
+    ///
+    /// For lazy pools (`lazy == Some`), delegates to [`Self::prefetch_free_lazy`],
+    /// reusing already-materialized recyclable slots (skipping `cursor` first) before
+    /// allocating a `None` slot on demand.
     pub fn prefetch_free(&mut self) -> Option<PicId> {
         let capacity = self.capacity();
         if capacity == 0 {
             return None;
+        }
+        if let Some(spec) = self.lazy {
+            return self.prefetch_free_lazy(spec);
         }
 
         // Pass 1: forward from cursor + 1.
@@ -337,12 +345,69 @@ impl PicPool {
         Some(self.id(found as usize))
     }
 
+    /// Returns `true` when this pool allocates `None` slots lazily on demand.
+    #[inline]
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    /// Lazy variant of [`Self::prefetch_free`]: avoids faulting and 128-filling unused
+    /// DPB slots on startup and keeps the active working set bounded to peak occupancy
+    /// (plus one spare so `cursor` is skipped first).
+    fn prefetch_free_lazy(&mut self, spec: LazyPicSpec) -> Option<PicId> {
+        let capacity = self.capacity();
+        let cursor = self.cursor.clamp(0, capacity);
+
+        // Pass 1: reuse an already-materialized recyclable slot other than `cursor`,
+        // preserving circular order from `cursor + 1`. Keeping `cursor` behind Pass 2
+        // prevents an in-frame EC or gap-fill prefetch from overwriting a freshly
+        // prefetched non-reference `pDec` whose ref flags are still clear.
+        for index in (cursor + 1..capacity).chain(0..cursor) {
+            if self.is_recyclable(index as usize) {
+                self.cursor = index;
+                self.stamp_buff_idx(index);
+                return Some(self.id(index as usize));
+            }
+        }
+
+        // Pass 2: materialize the first `None` slot in circular order
+        // (`cursor + 1 .. capacity`, then `0 ..= cursor`).
+        let wrap_end = (cursor + 1).min(capacity);
+        for index in (cursor + 1..capacity).chain(0..wrap_end) {
+            let id = self.id(index as usize);
+            if self.slots.get(id).is_none() {
+                let Some(mut pic) = alloc_picture(spec.parse_only, spec.width, spec.height) else {
+                    self.cursor = (cursor + 1).min(capacity);
+                    return None;
+                };
+                pic.set_pic_id(id);
+                *self.slots.get_mut(id) = Some(pic);
+                self.cursor = index;
+                self.stamp_buff_idx(index);
+                return Some(id);
+            }
+        }
+
+        // Pass 3: every slot is materialized and all other slots are busy; check
+        // `cursor` itself before reporting exhaustion.
+        if cursor < capacity && self.is_recyclable(cursor as usize) {
+            self.cursor = cursor;
+            self.stamp_buff_idx(cursor);
+            return Some(self.id(cursor as usize));
+        }
+
+        self.cursor = (cursor + 1).min(capacity);
+        None
+    }
+
     /// A pool over pictures that already exist — [`CreatePicBuff`]'s tail, and the way
     /// a fixture puts its own pictures into a pool.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn over(slots: Vec<PicSlot>) -> Box<Self> {
         let mut pool = Box::new(PicPool {
             slots: Pool::new(slots),
             cursor: 0,
+            lazy: None,
         });
         pool.stamp_slots();
         pool
@@ -376,6 +441,7 @@ impl PicPool {
             Some(pic) => {
                 pic.iPicBuffIdx = index;
                 pic.bIsNonExisting = false;
+                pic.bList1WrittenCurPic = false;
                 true
             }
             None => false,
@@ -498,9 +564,88 @@ pub fn alloc_picture(bParseOnly: bool, kiPicWidth: i32, kiPicHeight: i32) -> Opt
 // Buffer Pool Lifecycle Helpers (CreatePicBuff / DestroyPicBuff)
 // ============================================================================
 
+/// Returns `true` if `kiPicWidth x kiPicHeight` matches valid non-overflowing
+/// aligned dimensions for [`alloc_picture`].
+fn valid_lazy_dims(kiPicWidth: i32, kiPicHeight: i32) -> bool {
+    if kiPicWidth <= 0 || kiPicHeight <= 0 {
+        return false;
+    }
+    let pad = PADDING_LENGTH << 1;
+    let align = PICTURE_RESOLUTION_ALIGNMENT - 1;
+    let Some(w) = kiPicWidth.checked_add(pad).and_then(|v| v.checked_add(align)) else {
+        return false;
+    };
+    let Some(h) = kiPicHeight.checked_add(pad).and_then(|v| v.checked_add(align)) else {
+        return false;
+    };
+    let aw = w & !align;
+    let ah = h & !align;
+    aw.checked_mul(ah).is_some_and(|n| n > 0)
+}
+
+/// Allocates a [`PicPool`] with `kiSize` empty (`None`) slots that are materialized
+/// on demand in [`PicPool::prefetch_free`] via [`alloc_picture`].
+pub(crate) fn CreatePicBuffLazy(
+    bParseOnly: bool,
+    kiSize: i32,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+) -> Option<Box<PicPool>> {
+    if !valid_lazy_dims(kiPicWidth, kiPicHeight) {
+        return None;
+    }
+    let cap = kiSize.max(0) as usize;
+    let mut slots: Vec<PicSlot> = Vec::new();
+    if slots.try_reserve_exact(cap).is_err() {
+        return None;
+    }
+    slots.resize_with(cap, || None);
+    Some(Box::new(PicPool {
+        slots: Pool::new(slots),
+        cursor: 0,
+        lazy: Some(LazyPicSpec {
+            parse_only: bParseOnly,
+            width: kiPicWidth,
+            height: kiPicHeight,
+        }),
+    }))
+}
+
+/// Appends unmaterialized (`None`) slots to a lazy [`PicPool`] without touching
+/// existing slot handles or reference counts.
+pub(crate) fn IncreasePicBuffLazy(
+    pool: &mut PicPool,
+    bParseOnly: bool,
+    kiOldSize: i32,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+    kiNewSize: i32,
+) -> i32 {
+    if kiOldSize <= 0 || kiNewSize <= 0 || kiPicWidth <= 0 || kiPicHeight <= 0 {
+        return ERR_INFO_INVALID_PARAM;
+    }
+    if !valid_lazy_dims(kiPicWidth, kiPicHeight) {
+        return ERR_INFO_OUT_OF_MEMORY;
+    }
+    let add = (kiNewSize - kiOldSize).max(0) as usize;
+    let mut extra: Vec<PicSlot> = Vec::new();
+    if extra.try_reserve_exact(add).is_err() {
+        return ERR_INFO_OUT_OF_MEMORY;
+    }
+    extra.resize_with(add, || None);
+    pool.slots.grow(extra);
+    pool.lazy = Some(LazyPicSpec {
+        parse_only: bParseOnly,
+        width: kiPicWidth,
+        height: kiPicHeight,
+    });
+    ERR_NONE
+}
+
 /// Allocates a [`PicPool`] and pre-allocates `kiSize` [`SPicture`] nodes into it.
 ///
 /// On partial failure everything already built is freed and the result is `None`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn CreatePicBuff(
     bParseOnly: bool,
     kiSize: i32,
@@ -1086,5 +1231,63 @@ mod tests {
             assert_eq!(pic.iPicBuffIdx, i as i32, "slot {i} iPicBuffIdx must match");
         }
         assert_eq!(pool.slot(front).unwrap().iFramePoc, 42);
+    }
+
+    #[test]
+    fn test_lazy_pic_pool_materializes_on_demand_and_reuses_warm_slots() {
+        let mut pool = CreatePicBuffLazy(false, 6, 64, 64).expect("lazy pool");
+        assert_eq!(pool.capacity(), 6);
+        assert!((0..6).all(|i| pool.slot(pool.id(i)).is_none()));
+
+        // First prefetch materializes slot 1 (starting at cursor + 1) with 128-filled planes.
+        let s1 = pool.prefetch_free().expect("slot 1");
+        assert_eq!(s1.index(), 1);
+        assert_eq!(pool.slot(s1).unwrap().pic_id(), Some(s1));
+        assert_eq!(pool.slot(s1).unwrap().iPicBuffIdx, 1);
+        assert!(pool.slot(s1).unwrap().plane(0).as_slice().iter().all(|&b| b == 128));
+
+        // Even while slot 1 is still free (e.g. in-flight non-ref pDec), a second
+        // prefetch skips `cursor` and materializes slot 2 rather than clobbering slot 1.
+        let s2 = pool.prefetch_free().expect("slot 2");
+        assert_eq!(s2.index(), 2);
+
+        // Pin slot 2 as a reference; the next prefetch recycles slot 1 instead of
+        // allocating slot 3.
+        pool.slot_mut(s2).unwrap().bUsedAsRef = true;
+        let s3 = pool.prefetch_free().expect("reuses slot 1");
+        assert_eq!(s3, s1);
+        assert!([0, 3, 4, 5].iter().all(|&i| pool.slot(pool.id(i)).is_none()));
+
+        // Grow lazily from 6 -> 8 without allocating existing or new empty slots.
+        assert_eq!(IncreasePicBuffLazy(&mut pool, false, 6, 64, 64, 8), ERR_NONE);
+        assert_eq!(pool.capacity(), 8);
+        assert!(pool.slot(s2).unwrap().bUsedAsRef);
+        assert!([0, 3, 4, 5, 6, 7].iter().all(|&i| pool.slot(pool.id(i)).is_none()));
+
+        // Shrink 8 -> 4 via DecreasePicBuff and verify exhaustion/cursor semantics.
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        ctx.pPicBuff = Some(pool);
+        assert_eq!(DecreasePicBuff(&mut ctx, 8, 64, 64, 4), ERR_NONE);
+        let pool = ctx.pPicBuff.as_deref_mut().unwrap();
+        assert_eq!(pool.capacity(), 4);
+        assert!(pool.slot(pool.id(0)).is_none());
+        assert!(pool.slot(pool.id(3)).is_none());
+
+        // Pin all 4 slots by prefetching and marking each as a reference.
+        for _ in 0..4 {
+            let id = pool.prefetch_free().expect("slot available");
+            pool.slot_mut(id).unwrap().bUsedAsRef = true;
+        }
+        // Release the slot at `cursor` itself while all others are busy; Pass 3 must recover it.
+        let cur = pool.cursor();
+        assert!((0..4).contains(&cur));
+        let cur_id = pool.id(cur as usize);
+        pool.slot_mut(cur_id).unwrap().bUsedAsRef = false;
+        assert_eq!(pool.prefetch_free(), Some(cur_id));
+        pool.slot_mut(cur_id).unwrap().bUsedAsRef = true;
+        assert!(pool.prefetch_free().is_none());
+
+        let pool = ctx.pPicBuff.take();
+        DestroyPicBuff(&mut ctx, pool);
     }
 }

@@ -1193,6 +1193,22 @@ pub fn mc_chroma<S: RefSamples + Copy>(
     mc_chroma_frac(src, dst, mv_x, mv_y, width, height)
 }
 
+/// Fused dual-plane (Cb/Cr) chroma MC forwarder for AArch64.
+#[inline(always)]
+pub fn mc_chroma_uv<S: RefSamples + Copy>(
+    src_u: &S,
+    src_v: &S,
+    dst_u: &mut PlaneCursorMut<'_>,
+    dst_v: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+    width: usize,
+    height: usize,
+) {
+    mc_chroma(src_u, dst_u, mv_x, mv_y, width, height);
+    mc_chroma(src_v, dst_v, mv_x, mv_y, width, height);
+}
+
 /// The fractional half of [`mc_chroma`]. Inlined so constant `width` and `height` at
 /// the call site fold the shape `match` in [`chroma_shaped`], matching `mc_chroma_c`.
 #[inline(always)]

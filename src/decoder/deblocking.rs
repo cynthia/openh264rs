@@ -45,6 +45,7 @@ pub const TOP_FLAG_BIT: i32 = 1;
 pub const LEFT_FLAG_MASK: i32 = 0x01;
 pub const TOP_FLAG_MASK: i32 = 0x02;
 
+#[cfg(test)]
 pub const MB_BLOCK4x4_NUM: usize = 16;
 pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
@@ -84,16 +85,12 @@ pub fn IS_INTER_16x16(mb_type: u32) -> bool {
 // `alpha_table` / `beta_table` / `tc0_table` live in `common::deblocking_common`
 // and reach this module through the glob re-export below.
 
-pub static g_kuiTableB8x8Idx: [[u8; 16]; 2] = [
-    [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15],
-    [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15],
-];
-
 pub use crate::common::deblocking_common::*;
 pub use crate::decoder::decoder_context::{MAX_DPB_COUNT, PicId, SDeblockingFilter, SRefPic};
 pub use crate::decoder::decoder_core::DqLayerState;
 pub use crate::decoder::picture::SPicture;
 pub use crate::decoder::slice::EWelsSliceType;
+#[cfg(test)]
 use crate::safe::mb_grid::MbArray;
 
 pub type PDeblockingFilterMbFunc = fn(
@@ -132,7 +129,81 @@ pub fn TC0_TBL_LOOKUP(tc: &mut [i8; 4], iIndexA: i32, pBS: &[u8], bChroma: i8) {
 }
 
 #[inline(always)]
-pub fn MB_BS_MV(
+fn pack_bs4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    #[cfg(target_endian = "little")]
+    {
+        (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        u32::from_ne_bytes([b0, b1, b2, b3])
+    }
+}
+
+#[inline(always)]
+fn mv_diff_ge4(a: [i16; MV_A], b: [i16; MV_A]) -> bool {
+    let dx = (a[0] as i32 - b[0] as i32).wrapping_add(3) as u32;
+    let dy = (a[1] as i32 - b[1] as i32).wrapping_add(3) as u32;
+    dx.max(dy) >= 7
+}
+
+#[inline(always)]
+fn nzc4_or(p: &[i8; 24], idx: [usize; 4]) -> u8 {
+    (p[idx[0]] | p[idx[1]] | p[idx[2]] | p[idx[3]]) as u8
+}
+
+/// Classifies a B-slice edge's reference-picture match across two lists:
+/// - `0`: reference sets differ (`bS = 1`)
+/// - `1`: straight match (`p0 == q0 && p1 == q1 && p0 != p1`)
+/// - `2`: crossed match (`p0 == q1 && p1 == q0 && p0 != p1`)
+/// - `3`: all four equal (`straight && crossed`)
+#[inline(always)]
+fn b_ref_mode(
+    rp0: Option<PicId>,
+    rq0: Option<PicId>,
+    rp1: Option<PicId>,
+    rq1: Option<PicId>,
+) -> u8 {
+    if rp0 == rq0 && rp1 == rq1 {
+        if rp0 == rp1 { 3 } else { 1 }
+    } else if rp0 == rq1 && rp1 == rq0 {
+        2
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn b_mv_bs_mode(
+    mode: u8,
+    mv0_p: [i16; MV_A],
+    mv0_q: [i16; MV_A],
+    mv1_p: [i16; MV_A],
+    mv1_q: [i16; MV_A],
+) -> u8 {
+    match mode {
+        1 => (mv_diff_ge4(mv0_p, mv0_q) || mv_diff_ge4(mv1_p, mv1_q)) as u8,
+        2 => (mv_diff_ge4(mv0_p, mv1_q) || mv_diff_ge4(mv1_p, mv0_q)) as u8,
+        3 => ((mv_diff_ge4(mv0_p, mv0_q) || mv_diff_ge4(mv1_p, mv1_q))
+            && (mv_diff_ge4(mv0_p, mv1_q) || mv_diff_ge4(mv1_p, mv0_q))) as u8,
+        _ => 1,
+    }
+}
+
+#[inline(always)]
+fn tc0_pack_u32(iIndexA: i32, bs_w: u32, bChroma: i8) -> u32 {
+    let tbl = tc0_table(iIndexA);
+    let b = bs_w.to_ne_bytes();
+    pack_bs4(
+        tbl[(b[0] & 3) as usize].wrapping_add(bChroma) as u8,
+        tbl[(b[1] & 3) as usize].wrapping_add(bChroma) as u8,
+        tbl[(b[2] & 3) as usize].wrapping_add(bChroma) as u8,
+        tbl[(b[3] & 3) as usize].wrapping_add(bChroma) as u8,
+    )
+}
+
+#[cfg(test)]
+fn MB_BS_MV(
     pRefPic0: Option<PicId>,
     pRefPic1: Option<PicId>,
     iMotionVector: &MbArray<[[i16; MV_A]; MB_BLOCK4x4_NUM]>,
@@ -142,51 +213,19 @@ pub fn MB_BS_MV(
     iNeighIndex: usize,
 ) -> u8 {
     if pRefPic0 != pRefPic1 {
-        return 1;
-    }
-    let mv_curr = iMotionVector.get(iMbXy)[iIndex];
-    let mv_neigh = iMotionVector.get(iMbBn)[iNeighIndex];
-    if (mv_curr[0] as i32 - mv_neigh[0] as i32).abs() >= 4
-        || (mv_curr[1] as i32 - mv_neigh[1] as i32).abs() >= 4
-    {
         1
     } else {
-        0
+        mv_diff_ge4(iMotionVector.get(iMbXy)[iIndex], iMotionVector.get(iMbBn)[iNeighIndex]) as u8
     }
 }
 
-#[inline(always)]
-pub fn ON_MB_BS_MV_DIFF(
-    iMV_A: &MbArray<[[i16; MV_A]; MB_BLOCK4x4_NUM]>,
-    iMV_B: &MbArray<[[i16; MV_A]; MB_BLOCK4x4_NUM]>,
-    iMbXy: usize,
-    iMbBn: usize,
-    iIndex: usize,
-    iNeighIndex: usize,
-) -> bool {
-    let mv_a = iMV_A.get(iMbXy)[iIndex];
-    let mv_b = iMV_B.get(iMbBn)[iNeighIndex];
-    (mv_a[0] as i32 - mv_b[0] as i32).abs() >= 4 || (mv_a[1] as i32 - mv_b[1] as i32).abs() >= 4
-}
-
-#[inline(always)]
-pub fn IN_MB_BS_MV_DIFF(
-    iMV_A: &[[i16; MV_A]; MB_BLOCK4x4_NUM],
-    iMV_B: &[[i16; MV_A]; MB_BLOCK4x4_NUM],
-    iIndex: usize,
-    iNeighIndex: usize,
-) -> bool {
-    let mv_a = iMV_A[iIndex];
-    let mv_b = iMV_B[iNeighIndex];
-    (mv_a[0] as i32 - mv_b[0] as i32).abs() >= 4 || (mv_a[1] as i32 - mv_b[1] as i32).abs() >= 4
-}
-
-#[inline(always)]
-pub fn ON_MB_BS(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn ON_MB_BS(
     ref_p0: Option<PicId>,
     ref_q0: Option<PicId>,
     ref_p1: Option<PicId>,
-    _ref_q1: Option<PicId>,
+    ref_q1: Option<PicId>,
     mv0: &MbArray<[[i16; MV_A]; MB_BLOCK4x4_NUM]>,
     mv1: &MbArray<[[i16; MV_A]; MB_BLOCK4x4_NUM]>,
     iMbXy: usize,
@@ -194,783 +233,449 @@ pub fn ON_MB_BS(
     iIndex: usize,
     iNeighIndex: usize,
 ) -> u8 {
-    let res = if ref_p0 != ref_p1 {
-        if ref_p0 == ref_q0 {
-            ON_MB_BS_MV_DIFF(mv0, mv0, iMbXy, iMbBn, iIndex, iNeighIndex)
-                || ON_MB_BS_MV_DIFF(mv1, mv1, iMbXy, iMbBn, iIndex, iNeighIndex)
-        } else {
-            ON_MB_BS_MV_DIFF(mv0, mv1, iMbXy, iMbBn, iIndex, iNeighIndex)
-                || ON_MB_BS_MV_DIFF(mv1, mv0, iMbXy, iMbBn, iIndex, iNeighIndex)
-        }
+    let mode = b_ref_mode(ref_p0, ref_q0, ref_p1, ref_q1);
+    b_mv_bs_mode(
+        mode,
+        mv0.get(iMbXy)[iIndex],
+        mv0.get(iMbBn)[iNeighIndex],
+        mv1.get(iMbXy)[iIndex],
+        mv1.get(iMbBn)[iNeighIndex],
+    )
+}
+
+#[cfg(test)]
+fn SMB_EDGE_MV(
+    pRefIds: &[Option<PicId>; MB_BLOCK4x4_NUM],
+    iMotionVector: &[[i16; MV_A]; MB_BLOCK4x4_NUM],
+    iIndex: usize,
+    iNeighIndex: usize,
+) -> u8 {
+    if pRefIds[iIndex] != pRefIds[iNeighIndex] {
+        1
     } else {
-        (ON_MB_BS_MV_DIFF(mv0, mv0, iMbXy, iMbBn, iIndex, iNeighIndex)
-            || ON_MB_BS_MV_DIFF(mv1, mv1, iMbXy, iMbBn, iIndex, iNeighIndex))
-            && (ON_MB_BS_MV_DIFF(mv0, mv1, iMbXy, iMbBn, iIndex, iNeighIndex)
-                || ON_MB_BS_MV_DIFF(mv1, mv0, iMbXy, iMbBn, iIndex, iNeighIndex))
+        mv_diff_ge4(iMotionVector[iIndex], iMotionVector[iNeighIndex]) as u8
+    }
+}
+
+const MARGINAL_B_IDX: [[usize; 4]; 2] = [[0, 4, 8, 12], [0, 1, 2, 3]];
+const MARGINAL_BN_IDX: [[usize; 4]; 2] = [[3, 7, 11, 15], [12, 13, 14, 15]];
+const MARGINAL_B8_IDX: [[[usize; 4]; 2]; 2] = [
+    [[0, 1, 4, 5], [8, 9, 12, 13]],
+    [[0, 1, 4, 5], [2, 3, 6, 7]],
+];
+const MARGINAL_BN8_IDX: [[[usize; 4]; 2]; 2] = [
+    [[2, 3, 6, 7], [10, 11, 14, 15]],
+    [[8, 9, 12, 13], [10, 11, 14, 15]],
+];
+const MARGINAL_B_REF8: [[usize; 2]; 2] = [[0, 2], [0, 1]];
+const MARGINAL_BN_REF8: [[usize; 2]; 2] = [[1, 3], [2, 3]];
+
+#[inline(always)]
+fn marginal_nzc<const EDGE: usize>(
+    nzc_curr: &[i8; 24],
+    nzc_neigh: &[i8; 24],
+    is_8x8_curr: bool,
+    is_8x8_neigh: bool,
+) -> (u8, u8, u8, u8) {
+    let (c0, c1, c2, c3) = if is_8x8_curr {
+        let a = nzc4_or(nzc_curr, MARGINAL_B8_IDX[EDGE][0]);
+        let b = nzc4_or(nzc_curr, MARGINAL_B8_IDX[EDGE][1]);
+        (a, a, b, b)
+    } else {
+        (
+            nzc_curr[MARGINAL_B_IDX[EDGE][0]] as u8,
+            nzc_curr[MARGINAL_B_IDX[EDGE][1]] as u8,
+            nzc_curr[MARGINAL_B_IDX[EDGE][2]] as u8,
+            nzc_curr[MARGINAL_B_IDX[EDGE][3]] as u8,
+        )
     };
-    if res { 1 } else { 0 }
-}
-
-#[inline(always)]
-pub fn SMB_EDGE_MV(
-    pRefIds: &[Option<PicId>; MB_BLOCK4x4_NUM],
-    iMotionVector: &[[i16; MV_A]; MB_BLOCK4x4_NUM],
-    iIndex: usize,
-    iNeighIndex: usize,
-) -> u8 {
-    let p_ref0 = pRefIds[iIndex];
-    let p_ref1 = pRefIds[iNeighIndex];
-    if p_ref0 != p_ref1 {
-        return 1;
-    }
-    let mv0 = iMotionVector[iIndex];
-    let mv1 = iMotionVector[iNeighIndex];
-    let diff0 = (mv0[0] as i32 - mv1[0] as i32).abs();
-    let diff1 = (mv0[1] as i32 - mv1[1] as i32).abs();
-    if ((diff0 & !3) | (diff1 & !3)) != 0 {
-        1
+    let (n0, n1, n2, n3) = if is_8x8_neigh {
+        let a = nzc4_or(nzc_neigh, MARGINAL_BN8_IDX[EDGE][0]);
+        let b = nzc4_or(nzc_neigh, MARGINAL_BN8_IDX[EDGE][1]);
+        (a, a, b, b)
     } else {
-        0
-    }
+        (
+            nzc_neigh[MARGINAL_BN_IDX[EDGE][0]] as u8,
+            nzc_neigh[MARGINAL_BN_IDX[EDGE][1]] as u8,
+            nzc_neigh[MARGINAL_BN_IDX[EDGE][2]] as u8,
+            nzc_neigh[MARGINAL_BN_IDX[EDGE][3]] as u8,
+        )
+    };
+    (c0 | n0, c1 | n1, c2 | n2, c3 | n3)
 }
 
-#[inline(always)]
-pub fn BS_EDGE(
-    bsx1: u8,
-    pRefIds: &[Option<PicId>; MB_BLOCK4x4_NUM],
-    iMotionVector: &[[i16; MV_A]; MB_BLOCK4x4_NUM],
-    iIndex: usize,
-    iNeighIndex: usize,
-) -> u8 {
-    if bsx1 != 0 {
-        return 2;
+#[inline(never)]
+fn bs_marginal_p_inner<const EDGE: usize>(
+    pCurDqLayer: &DqLayerState,
+    pDec: &SPicture,
+    iNeighMb: usize,
+    iMbXy: usize,
+    uniform_both: bool,
+) -> u32 {
+    let nzc_curr = pCurDqLayer.grid.nzc.get(iMbXy);
+    let nzc_neigh = pCurDqLayer.grid.nzc.get(iNeighMb);
+    let is_8x8_curr = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy);
+    let is_8x8_neigh = *pCurDqLayer.grid.transform_size8x8_flag.get(iNeighMb);
+
+    let (nz0, nz1, nz2, nz3) =
+        marginal_nzc::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh);
+    if nz0 != 0 && nz1 != 0 && nz2 != 0 && nz3 != 0 {
+        return 0x0202_0202;
     }
-    SMB_EDGE_MV(pRefIds, iMotionVector, iIndex, iNeighIndex)
-}
 
-#[inline(always)]
-pub fn IN_SMB_EDGE_MV(
-    refs: &[[Option<PicId>; MB_BLOCK4x4_NUM]; LIST_A],
-    mv: &[&[[i16; MV_A]; MB_BLOCK4x4_NUM]; LIST_A],
-    iIndex: usize,
-    iNeighborIndex: usize,
-) -> u8 {
-    let cond1 = (refs[LIST_0][iIndex] == refs[LIST_0][iNeighborIndex])
-        && (refs[LIST_1][iIndex] == refs[LIST_1][iNeighborIndex]);
-    let cond2 = (refs[LIST_0][iIndex] == refs[LIST_1][iNeighborIndex])
-        && (refs[LIST_1][iIndex] == refs[LIST_0][iNeighborIndex]);
-
-    if cond1 || cond2 {
-        if refs[LIST_0][iIndex] != refs[LIST_1][iIndex] {
-            if refs[LIST_0][iIndex] == refs[LIST_0][iNeighborIndex] {
-                if IN_MB_BS_MV_DIFF(mv[LIST_0], mv[LIST_0], iIndex, iNeighborIndex)
-                    || IN_MB_BS_MV_DIFF(mv[LIST_1], mv[LIST_1], iIndex, iNeighborIndex)
-                {
-                    1
-                } else {
-                    0
-                }
-            } else {
-                if IN_MB_BS_MV_DIFF(mv[LIST_0], mv[LIST_1], iIndex, iNeighborIndex)
-                    || IN_MB_BS_MV_DIFF(mv[LIST_1], mv[LIST_0], iIndex, iNeighborIndex)
-                {
-                    1
-                } else {
-                    0
-                }
-            }
+    let ref_curr = pDec.pRefPicture[LIST_0].get(iMbXy);
+    let ref_neigh = pDec.pRefPicture[LIST_0].get(iNeighMb);
+    if uniform_both {
+        let v = if ref_curr[0] != ref_neigh[0] {
+            1u8
         } else {
-            let a = IN_MB_BS_MV_DIFF(mv[LIST_0], mv[LIST_0], iIndex, iNeighborIndex)
-                || IN_MB_BS_MV_DIFF(mv[LIST_1], mv[LIST_1], iIndex, iNeighborIndex);
-            let b = IN_MB_BS_MV_DIFF(mv[LIST_0], mv[LIST_1], iIndex, iNeighborIndex)
-                || IN_MB_BS_MV_DIFF(mv[LIST_1], mv[LIST_0], iIndex, iNeighborIndex);
-            if a && b { 1 } else { 0 }
+            let mc = pDec.pMv[LIST_0].get(iMbXy)[0];
+            let mn = pDec.pMv[LIST_0].get(iNeighMb)[0];
+            mv_diff_ge4(mc, mn) as u8
+        };
+        return pack_bs4(
+            if nz0 != 0 { 2 } else { v },
+            if nz1 != 0 { 2 } else { v },
+            if nz2 != 0 { 2 } else { v },
+            if nz3 != 0 { 2 } else { v },
+        );
+    }
+
+    let mv_curr = pDec.pMv[LIST_0].get(iMbXy);
+    let mv_neigh = pDec.pMv[LIST_0].get(iNeighMb);
+    let eval_half = |h: usize, nza: u8, nzb: u8, ca: usize, cb: usize, na: usize, nb: usize| -> (u8, u8) {
+        if nza != 0 && nzb != 0 {
+            return (2, 2);
         }
+        if ref_curr[MARGINAL_B_REF8[EDGE][h]] != ref_neigh[MARGINAL_BN_REF8[EDGE][h]] {
+            return (if nza != 0 { 2 } else { 1 }, if nzb != 0 { 2 } else { 1 });
+        }
+        let ba = if nza != 0 {
+            2
+        } else {
+            mv_diff_ge4(mv_curr[ca & 15], mv_neigh[na & 15]) as u8
+        };
+        let bb = if nzb != 0 {
+            2
+        } else {
+            mv_diff_ge4(mv_curr[cb & 15], mv_neigh[nb & 15]) as u8
+        };
+        (ba, bb)
+    };
+    let (c0, c1, c2, c3) = if is_8x8_curr {
+        (
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+        )
     } else {
-        1
-    }
+        (
+            MARGINAL_B_IDX[EDGE][0],
+            MARGINAL_B_IDX[EDGE][1],
+            MARGINAL_B_IDX[EDGE][2],
+            MARGINAL_B_IDX[EDGE][3],
+        )
+    };
+    let (n0, n1, n2, n3) = if is_8x8_neigh {
+        (
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+        )
+    } else {
+        (
+            MARGINAL_BN_IDX[EDGE][0],
+            MARGINAL_BN_IDX[EDGE][1],
+            MARGINAL_BN_IDX[EDGE][2],
+            MARGINAL_BN_IDX[EDGE][3],
+        )
+    };
+    let (b0, b1) = eval_half(0, nz0, nz1, c0, c1, n0, n1);
+    let (b2, b3) = eval_half(1, nz2, nz3, c2, c3, n2, n3);
+    pack_bs4(b0, b1, b2, b3)
 }
 
-#[inline(always)]
-pub fn IN_BS_EDGE(
-    bsx1: u8,
-    refs: &[[Option<PicId>; MB_BLOCK4x4_NUM]; LIST_A],
-    mv: &[&[[i16; MV_A]; MB_BLOCK4x4_NUM]; LIST_A],
-    iIndex: usize,
-    iNeighborIndex: usize,
-) -> u8 {
-    if bsx1 != 0 {
-        return 2;
-    }
-    IN_SMB_EDGE_MV(refs, mv, iIndex, iNeighborIndex)
-}
-
-/// The macroblock's non-zero-count row.
-#[inline(always)]
-pub fn GetPNzc(pCurDqLayer: &DqLayerState, iMbXy: i32) -> &[i8; 24] {
-    pCurDqLayer.grid.nzc.get(iMbXy as usize)
-}
-
-// Internal Boundary Strength Matrix Computations
-
-#[inline(always)]
-pub fn DeblockingBSInsideMBAvsbase(
-    pNnzTab: &[i8; 24],
-    nBS: &mut [[[u8; 4]; 4]; 2],
-    iLShiftFactor: i32,
-) {
-    let shift = iLShiftFactor as u32;
-
-    nBS[0][1][0] = ((pNnzTab[0] as u8) | (pNnzTab[1] as u8)) << shift;
-    nBS[0][2][0] = ((pNnzTab[1] as u8) | (pNnzTab[2] as u8)) << shift;
-    nBS[0][3][0] = ((pNnzTab[2] as u8) | (pNnzTab[3] as u8)) << shift;
-
-    nBS[0][1][1] = ((pNnzTab[4] as u8) | (pNnzTab[5] as u8)) << shift;
-    nBS[0][2][1] = ((pNnzTab[5] as u8) | (pNnzTab[6] as u8)) << shift;
-    nBS[0][3][1] = ((pNnzTab[6] as u8) | (pNnzTab[7] as u8)) << shift;
-
-    nBS[1][1][0] = ((pNnzTab[0] as u8) | (pNnzTab[4] as u8)) << shift;
-    nBS[1][1][1] = ((pNnzTab[1] as u8) | (pNnzTab[5] as u8)) << shift;
-    nBS[1][1][2] = ((pNnzTab[2] as u8) | (pNnzTab[6] as u8)) << shift;
-    nBS[1][1][3] = ((pNnzTab[3] as u8) | (pNnzTab[7] as u8)) << shift;
-
-    nBS[0][1][2] = ((pNnzTab[8] as u8) | (pNnzTab[9] as u8)) << shift;
-    nBS[0][2][2] = ((pNnzTab[9] as u8) | (pNnzTab[10] as u8)) << shift;
-    nBS[0][3][2] = ((pNnzTab[10] as u8) | (pNnzTab[11] as u8)) << shift;
-
-    nBS[1][2][0] = ((pNnzTab[4] as u8) | (pNnzTab[8] as u8)) << shift;
-    nBS[1][2][1] = ((pNnzTab[5] as u8) | (pNnzTab[9] as u8)) << shift;
-    nBS[1][2][2] = ((pNnzTab[6] as u8) | (pNnzTab[10] as u8)) << shift;
-    nBS[1][2][3] = ((pNnzTab[7] as u8) | (pNnzTab[11] as u8)) << shift;
-
-    nBS[0][1][3] = ((pNnzTab[12] as u8) | (pNnzTab[13] as u8)) << shift;
-    nBS[0][2][3] = ((pNnzTab[13] as u8) | (pNnzTab[14] as u8)) << shift;
-    nBS[0][3][3] = ((pNnzTab[14] as u8) | (pNnzTab[15] as u8)) << shift;
-
-    nBS[1][3][0] = ((pNnzTab[8] as u8) | (pNnzTab[12] as u8)) << shift;
-    nBS[1][3][1] = ((pNnzTab[9] as u8) | (pNnzTab[13] as u8)) << shift;
-    nBS[1][3][2] = ((pNnzTab[10] as u8) | (pNnzTab[14] as u8)) << shift;
-    nBS[1][3][3] = ((pNnzTab[11] as u8) | (pNnzTab[15] as u8)) << shift;
-}
-
-#[inline(always)]
-pub fn DeblockingBSInsideMBAvsbase8x8(
-    pNnzTab: &[i8; 24],
-    nBS: &mut [[[u8; 4]; 4]; 2],
-    iLShiftFactor: i32,
-) {
-    let i8x8NnzTab = [
-        (pNnzTab[0] | pNnzTab[1] | pNnzTab[4] | pNnzTab[5]) as u8,
-        (pNnzTab[2] | pNnzTab[3] | pNnzTab[6] | pNnzTab[7]) as u8,
-        (pNnzTab[8] | pNnzTab[9] | pNnzTab[12] | pNnzTab[13]) as u8,
-        (pNnzTab[10] | pNnzTab[11] | pNnzTab[14] | pNnzTab[15]) as u8,
-    ];
-
-    let shift = iLShiftFactor as u32;
-    // vertical
-    let val_v0 = (i8x8NnzTab[0] | i8x8NnzTab[1]) << shift;
-    nBS[0][2][0] = val_v0;
-    nBS[0][2][1] = val_v0;
-
-    let val_v1 = (i8x8NnzTab[2] | i8x8NnzTab[3]) << shift;
-    nBS[0][2][2] = val_v1;
-    nBS[0][2][3] = val_v1;
-
-    // horizontal
-    let val_h0 = (i8x8NnzTab[0] | i8x8NnzTab[2]) << shift;
-    nBS[1][2][0] = val_h0;
-    nBS[1][2][1] = val_h0;
-
-    let val_h1 = (i8x8NnzTab[1] | i8x8NnzTab[3]) << shift;
-    nBS[1][2][2] = val_h1;
-    nBS[1][2][3] = val_h1;
-}
-
-#[inline(always)]
-pub fn DeblockingBSInsideMBNormal(
-    pFilter: &mut SDeblockingFilter,
+#[inline(never)]
+fn bs_marginal_b_inner<const EDGE: usize>(
     pCurDqLayer: &DqLayerState,
     pDec: &SPicture,
-    nBS: &mut [[[u8; 4]; 4]; 2],
-    pNnzTab: &[i8; 24],
-    iMbXy: i32,
-) {
-    let iRefIdx = *pDec.pRefIndex[LIST_0].get(iMbXy as usize);
-    let ref_ids0 = &pFilter.ref_ids[LIST_0];
-    let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy as usize);
-    let pMv = pDec.pMv[LIST_0].get(iMbXy as usize);
+    iNeighMb: usize,
+    iMbXy: usize,
+    uniform_both: bool,
+) -> u32 {
+    let nzc_curr = pCurDqLayer.grid.nzc.get(iMbXy);
+    let nzc_neigh = pCurDqLayer.grid.nzc.get(iNeighMb);
+    let is_8x8_curr = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy);
+    let is_8x8_neigh = *pCurDqLayer.grid.transform_size8x8_flag.get(iNeighMb);
 
-    if is_8x8 {
-        let mut iRefs: [Option<PicId>; MB_BLOCK4x4_NUM] = [None; MB_BLOCK4x4_NUM];
-        for &idx in &[0usize, 2, 8, 10] {
-            if iRefIdx[idx] > REF_NOT_IN_LIST {
-                iRefs[idx] = ref_ids0[iRefIdx[idx] as usize];
-            }
+    let (nz0, nz1, nz2, nz3) =
+        marginal_nzc::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh);
+    if nz0 != 0 && nz1 != 0 && nz2 != 0 && nz3 != 0 {
+        return 0x0202_0202;
+    }
+
+    let rp0_arr = pDec.pRefPicture[LIST_0].get(iMbXy);
+    let rq0_arr = pDec.pRefPicture[LIST_0].get(iNeighMb);
+    let rp1_arr = pDec.pRefPicture[LIST_1].get(iMbXy);
+    let rq1_arr = pDec.pRefPicture[LIST_1].get(iNeighMb);
+
+    if uniform_both {
+        let mode = b_ref_mode(rp0_arr[0], rq0_arr[0], rp1_arr[0], rq1_arr[0]);
+        let v = if mode == 0 {
+            1u8
+        } else {
+            b_mv_bs_mode(
+                mode,
+                pDec.pMv[LIST_0].get(iMbXy)[0],
+                pDec.pMv[LIST_0].get(iNeighMb)[0],
+                pDec.pMv[LIST_1].get(iMbXy)[0],
+                pDec.pMv[LIST_1].get(iNeighMb)[0],
+            )
+        };
+        return pack_bs4(
+            if nz0 != 0 { 2 } else { v },
+            if nz1 != 0 { 2 } else { v },
+            if nz2 != 0 { 2 } else { v },
+            if nz3 != 0 { 2 } else { v },
+        );
+    }
+
+    let mv0_c = pDec.pMv[LIST_0].get(iMbXy);
+    let mv0_n = pDec.pMv[LIST_0].get(iNeighMb);
+    let mv1_c = pDec.pMv[LIST_1].get(iMbXy);
+    let mv1_n = pDec.pMv[LIST_1].get(iNeighMb);
+    let eval_half = |h: usize, nza: u8, nzb: u8, ca: usize, cb: usize, na: usize, nb: usize| -> (u8, u8) {
+        if nza != 0 && nzb != 0 {
+            return (2, 2);
         }
-        let i8x8NnzTab = [
-            (pNnzTab[0] | pNnzTab[1] | pNnzTab[4] | pNnzTab[5]) as u8,
-            (pNnzTab[2] | pNnzTab[3] | pNnzTab[6] | pNnzTab[7]) as u8,
-            (pNnzTab[8] | pNnzTab[9] | pNnzTab[12] | pNnzTab[13]) as u8,
-            (pNnzTab[10] | pNnzTab[11] | pNnzTab[14] | pNnzTab[15]) as u8,
-        ];
-
-        let val_v0 = BS_EDGE(i8x8NnzTab[0] | i8x8NnzTab[1], &iRefs, pMv, 2, 0);
-        nBS[0][2][0] = val_v0;
-        nBS[0][2][1] = val_v0;
-
-        let val_v1 = BS_EDGE(i8x8NnzTab[2] | i8x8NnzTab[3], &iRefs, pMv, 10, 8);
-        nBS[0][2][2] = val_v1;
-        nBS[0][2][3] = val_v1;
-
-        let val_h0 = BS_EDGE(i8x8NnzTab[0] | i8x8NnzTab[2], &iRefs, pMv, 8, 0);
-        nBS[1][2][0] = val_h0;
-        nBS[1][2][1] = val_h0;
-
-        let val_h1 = BS_EDGE(i8x8NnzTab[1] | i8x8NnzTab[3], &iRefs, pMv, 10, 2);
-        nBS[1][2][2] = val_h1;
-        nBS[1][2][3] = val_h1;
+        let br = MARGINAL_B_REF8[EDGE][h];
+        let bnr = MARGINAL_BN_REF8[EDGE][h];
+        let mode = b_ref_mode(rp0_arr[br], rq0_arr[bnr], rp1_arr[br], rq1_arr[bnr]);
+        if mode == 0 {
+            return (if nza != 0 { 2 } else { 1 }, if nzb != 0 { 2 } else { 1 });
+        }
+        let (ca, cb, na, nb) = (ca & 15, cb & 15, na & 15, nb & 15);
+        let ba = if nza != 0 {
+            2
+        } else {
+            b_mv_bs_mode(mode, mv0_c[ca], mv0_n[na], mv1_c[ca], mv1_n[na])
+        };
+        let bb = if nzb != 0 {
+            2
+        } else {
+            b_mv_bs_mode(mode, mv0_c[cb], mv0_n[nb], mv1_c[cb], mv1_n[nb])
+        };
+        (ba, bb)
+    };
+    let (c0, c1, c2, c3) = if is_8x8_curr {
+        (
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+        )
     } else {
-        let mut iRefs: [Option<PicId>; MB_BLOCK4x4_NUM] = [None; MB_BLOCK4x4_NUM];
-        for i in 0..MB_BLOCK4x4_NUM {
-            if iRefIdx[i] > REF_NOT_IN_LIST {
-                iRefs[i] = ref_ids0[iRefIdx[i] as usize];
-            }
-        }
-        let mut uiBsx4 = [0u8; 4];
+        (
+            MARGINAL_B_IDX[EDGE][0],
+            MARGINAL_B_IDX[EDGE][1],
+            MARGINAL_B_IDX[EDGE][2],
+            MARGINAL_B_IDX[EDGE][3],
+        )
+    };
+    let (n0, n1, n2, n3) = if is_8x8_neigh {
+        (
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+        )
+    } else {
+        (
+            MARGINAL_BN_IDX[EDGE][0],
+            MARGINAL_BN_IDX[EDGE][1],
+            MARGINAL_BN_IDX[EDGE][2],
+            MARGINAL_BN_IDX[EDGE][3],
+        )
+    };
+    let (b0, b1) = eval_half(0, nz0, nz1, c0, c1, n0, n1);
+    let (b2, b3) = eval_half(1, nz2, nz3, c2, c3, n2, n3);
+    pack_bs4(b0, b1, b2, b3)
+}
 
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[i] as u8) | (pNnzTab[i + 1] as u8);
+#[inline(always)]
+fn bs_inside_16x16_u32(n: &[i8; 24], is_8x8: bool) -> ([u32; 3], [u32; 3]) {
+    if is_8x8 {
+        let b0 = nzc4_or(n, [0, 1, 4, 5]);
+        let b1 = nzc4_or(n, [2, 3, 6, 7]);
+        let b2 = nzc4_or(n, [8, 9, 12, 13]);
+        let b3 = nzc4_or(n, [10, 11, 14, 15]);
+        let v0 = (b0 | b1) << 1;
+        let v1 = (b2 | b3) << 1;
+        let h0 = (b0 | b2) << 1;
+        let h1 = (b1 | b3) << 1;
+        ([0, pack_bs4(v0, v0, v1, v1), 0], [0, pack_bs4(h0, h0, h1, h1), 0])
+    } else {
+        let r0 = u32::from_ne_bytes([n[0] as u8, n[1] as u8, n[2] as u8, n[3] as u8]);
+        let r1 = u32::from_ne_bytes([n[4] as u8, n[5] as u8, n[6] as u8, n[7] as u8]);
+        let r2 = u32::from_ne_bytes([n[8] as u8, n[9] as u8, n[10] as u8, n[11] as u8]);
+        let r3 = u32::from_ne_bytes([n[12] as u8, n[13] as u8, n[14] as u8, n[15] as u8]);
+        if (r0 | r1 | r2 | r3) == 0 {
+            return ([0; 3], [0; 3]);
         }
-        nBS[0][1][0] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 1, 0);
-        nBS[0][2][0] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 2, 1);
-        nBS[0][3][0] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 3, 2);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[4 + i] as u8) | (pNnzTab[4 + i + 1] as u8);
-        }
-        nBS[0][1][1] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 5, 4);
-        nBS[0][2][1] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 6, 5);
-        nBS[0][3][1] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 7, 6);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[8 + i] as u8) | (pNnzTab[8 + i + 1] as u8);
-        }
-        nBS[0][1][2] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 9, 8);
-        nBS[0][2][2] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 10, 9);
-        nBS[0][3][2] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 11, 10);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[12 + i] as u8) | (pNnzTab[12 + i + 1] as u8);
-        }
-        nBS[0][1][3] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 13, 12);
-        nBS[0][2][3] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 14, 13);
-        nBS[0][3][3] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 15, 14);
-
-        // horizontal
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[i] as u8) | (pNnzTab[4 + i] as u8);
-        }
-        nBS[1][1][0] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 4, 0);
-        nBS[1][1][1] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 5, 1);
-        nBS[1][1][2] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 6, 2);
-        nBS[1][1][3] = BS_EDGE(uiBsx4[3], &iRefs, pMv, 7, 3);
-
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[4 + i] as u8) | (pNnzTab[8 + i] as u8);
-        }
-        nBS[1][2][0] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 8, 4);
-        nBS[1][2][1] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 9, 5);
-        nBS[1][2][2] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 10, 6);
-        nBS[1][2][3] = BS_EDGE(uiBsx4[3], &iRefs, pMv, 11, 7);
-
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[8 + i] as u8) | (pNnzTab[12 + i] as u8);
-        }
-        nBS[1][3][0] = BS_EDGE(uiBsx4[0], &iRefs, pMv, 12, 8);
-        nBS[1][3][1] = BS_EDGE(uiBsx4[1], &iRefs, pMv, 13, 9);
-        nBS[1][3][2] = BS_EDGE(uiBsx4[2], &iRefs, pMv, 14, 10);
-        nBS[1][3][3] = BS_EDGE(uiBsx4[3], &iRefs, pMv, 15, 11);
+        let h1 = ((r0 | r1) & 0x7F7F_7F7F) << 1;
+        let h2 = ((r1 | r2) & 0x7F7F_7F7F) << 1;
+        let h3 = ((r2 | r3) & 0x7F7F_7F7F) << 1;
+        let c0 = pack_bs4(n[0] as u8, n[4] as u8, n[8] as u8, n[12] as u8);
+        let c1 = pack_bs4(n[1] as u8, n[5] as u8, n[9] as u8, n[13] as u8);
+        let c2 = pack_bs4(n[2] as u8, n[6] as u8, n[10] as u8, n[14] as u8);
+        let c3 = pack_bs4(n[3] as u8, n[7] as u8, n[11] as u8, n[15] as u8);
+        let v1 = ((c0 | c1) & 0x7F7F_7F7F) << 1;
+        let v2 = ((c1 | c2) & 0x7F7F_7F7F) << 1;
+        let v3 = ((c2 | c3) & 0x7F7F_7F7F) << 1;
+        ([v1, v2, v3], [h1, h2, h3])
     }
 }
 
 #[inline(always)]
-pub fn DeblockingBSliceBSInsideMBNormal(
-    pFilter: &mut SDeblockingFilter,
+fn resolve_ref4(
+    pFilter: &SDeblockingFilter,
+    pDec: &SPicture,
+    list: usize,
+    mb_xy: usize,
+    use_recorded: bool,
+) -> [Option<PicId>; 4] {
+    if use_recorded {
+        return *pDec.pRefPicture[list].get(mb_xy);
+    }
+    let idx = pDec.pRefIndex[list].get(mb_xy);
+    let list_ids = &pFilter.ref_ids[list];
+    let mut out = [None; 4];
+    for (slot, &i) in [0usize, 2, 8, 10].iter().enumerate() {
+        let r = idx[i];
+        if r > REF_NOT_IN_LIST {
+            out[slot] = list_ids[r as usize];
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn bs_inside_normal_p_u32(
+    pFilter: &SDeblockingFilter,
     pCurDqLayer: &DqLayerState,
     pDec: &SPicture,
-    nBS: &mut [[[u8; 4]; 4]; 2],
-    pNnzTab: &[i8; 24],
-    iMbXy: i32,
-) {
-    let pMv = [
-        pDec.pMv[LIST_0].get(iMbXy as usize),
-        pDec.pMv[LIST_1].get(iMbXy as usize),
-    ];
-    let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy as usize);
-
+    n: &[i8; 24],
+    mb_xy: usize,
+    use_recorded: bool,
+) -> ([u32; 3], [u32; 3]) {
+    let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(mb_xy);
+    let mv = pDec.pMv[LIST_0].get(mb_xy);
+    let r = resolve_ref4(pFilter, pDec, LIST_0, mb_xy, use_recorded);
+    let e_diff = |nz: u8, same_ref: bool, a: usize, b: usize| -> u8 {
+        if nz != 0 {
+            2
+        } else if !same_ref {
+            1
+        } else {
+            mv_diff_ge4(mv[a], mv[b]) as u8
+        }
+    };
     if is_8x8 {
-        let mut iRefs: [[Option<PicId>; MB_BLOCK4x4_NUM]; LIST_A] =
-            [[None; MB_BLOCK4x4_NUM]; LIST_A];
-        for l in 0..LIST_A {
-            let iRefIdx = *pDec.pRefIndex[l].get(iMbXy as usize);
-            let ref_ids = &pFilter.ref_ids[l];
-            for &idx in &[0usize, 2, 8, 10] {
-                if iRefIdx[idx] > REF_NOT_IN_LIST {
-                    iRefs[l][idx] = ref_ids[iRefIdx[idx] as usize];
-                }
-            }
-        }
-        let i8x8NnzTab = [
-            (pNnzTab[0] | pNnzTab[1] | pNnzTab[4] | pNnzTab[5]) as u8,
-            (pNnzTab[2] | pNnzTab[3] | pNnzTab[6] | pNnzTab[7]) as u8,
-            (pNnzTab[8] | pNnzTab[9] | pNnzTab[12] | pNnzTab[13]) as u8,
-            (pNnzTab[10] | pNnzTab[11] | pNnzTab[14] | pNnzTab[15]) as u8,
-        ];
-
-        let val_v0 = IN_BS_EDGE(i8x8NnzTab[0] | i8x8NnzTab[1], &iRefs, &pMv, 2, 0);
-        nBS[0][2][0] = val_v0;
-        nBS[0][2][1] = val_v0;
-
-        let val_v1 = IN_BS_EDGE(i8x8NnzTab[2] | i8x8NnzTab[3], &iRefs, &pMv, 10, 8);
-        nBS[0][2][2] = val_v1;
-        nBS[0][2][3] = val_v1;
-
-        let val_h0 = IN_BS_EDGE(i8x8NnzTab[0] | i8x8NnzTab[2], &iRefs, &pMv, 8, 0);
-        nBS[1][2][0] = val_h0;
-        nBS[1][2][1] = val_h0;
-
-        let val_h1 = IN_BS_EDGE(i8x8NnzTab[1] | i8x8NnzTab[3], &iRefs, &pMv, 10, 2);
-        nBS[1][2][2] = val_h1;
-        nBS[1][2][3] = val_h1;
+        let b0 = nzc4_or(n, [0, 1, 4, 5]);
+        let b1 = nzc4_or(n, [2, 3, 6, 7]);
+        let b2 = nzc4_or(n, [8, 9, 12, 13]);
+        let b3 = nzc4_or(n, [10, 11, 14, 15]);
+        let v0 = e_diff(b0 | b1, r[1] == r[0], 2, 0);
+        let v1 = e_diff(b2 | b3, r[3] == r[2], 10, 8);
+        let h0 = e_diff(b0 | b2, r[2] == r[0], 8, 0);
+        let h1 = e_diff(b1 | b3, r[3] == r[1], 10, 2);
+        ([0, pack_bs4(v0, v0, v1, v1), 0], [0, pack_bs4(h0, h0, h1, h1), 0])
     } else {
-        let mut iRefs: [[Option<PicId>; MB_BLOCK4x4_NUM]; LIST_A] =
-            [[None; MB_BLOCK4x4_NUM]; LIST_A];
-        for l in 0..LIST_A {
-            let iRefIdx = *pDec.pRefIndex[l].get(iMbXy as usize);
-            let ref_ids = &pFilter.ref_ids[l];
-            for i in 0..MB_BLOCK4x4_NUM {
-                if iRefIdx[i] > REF_NOT_IN_LIST {
-                    iRefs[l][i] = ref_ids[iRefIdx[i] as usize];
-                }
+        let e_same = |a: usize, b: usize| -> u8 {
+            if ((n[a] | n[b]) as u8) != 0 {
+                2
+            } else {
+                mv_diff_ge4(mv[a], mv[b]) as u8
             }
-        }
-        let mut uiBsx4 = [0u8; 4];
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[i] as u8) | (pNnzTab[i + 1] as u8);
-        }
-        nBS[0][1][0] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 1, 0);
-        nBS[0][2][0] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 2, 1);
-        nBS[0][3][0] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 3, 2);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[4 + i] as u8) | (pNnzTab[4 + i + 1] as u8);
-        }
-        nBS[0][1][1] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 5, 4);
-        nBS[0][2][1] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 6, 5);
-        nBS[0][3][1] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 7, 6);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[8 + i] as u8) | (pNnzTab[8 + i + 1] as u8);
-        }
-        nBS[0][1][2] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 9, 8);
-        nBS[0][2][2] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 10, 9);
-        nBS[0][3][2] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 11, 10);
-
-        for i in 0..3 {
-            uiBsx4[i] = (pNnzTab[12 + i] as u8) | (pNnzTab[12 + i + 1] as u8);
-        }
-        nBS[0][1][3] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 13, 12);
-        nBS[0][2][3] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 14, 13);
-        nBS[0][3][3] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 15, 14);
-
-        // horizontal
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[i] as u8) | (pNnzTab[4 + i] as u8);
-        }
-        nBS[1][1][0] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 4, 0);
-        nBS[1][1][1] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 5, 1);
-        nBS[1][1][2] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 6, 2);
-        nBS[1][1][3] = IN_BS_EDGE(uiBsx4[3], &iRefs, &pMv, 7, 3);
-
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[4 + i] as u8) | (pNnzTab[8 + i] as u8);
-        }
-        nBS[1][2][0] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 8, 4);
-        nBS[1][2][1] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 9, 5);
-        nBS[1][2][2] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 10, 6);
-        nBS[1][2][3] = IN_BS_EDGE(uiBsx4[3], &iRefs, &pMv, 11, 7);
-
-        for i in 0..4 {
-            uiBsx4[i] = (pNnzTab[8 + i] as u8) | (pNnzTab[12 + i] as u8);
-        }
-        nBS[1][3][0] = IN_BS_EDGE(uiBsx4[0], &iRefs, &pMv, 12, 8);
-        nBS[1][3][1] = IN_BS_EDGE(uiBsx4[1], &iRefs, &pMv, 13, 9);
-        nBS[1][3][2] = IN_BS_EDGE(uiBsx4[2], &iRefs, &pMv, 14, 10);
-        nBS[1][3][3] = IN_BS_EDGE(uiBsx4[3], &iRefs, &pMv, 15, 11);
+        };
+        let r01 = r[1] == r[0];
+        let r23 = r[3] == r[2];
+        let r02 = r[2] == r[0];
+        let r13 = r[3] == r[1];
+        let v1 = pack_bs4(e_same(1, 0), e_same(5, 4), e_same(9, 8), e_same(13, 12));
+        let v2 = pack_bs4(
+            e_diff((n[2] | n[1]) as u8, r01, 2, 1),
+            e_diff((n[6] | n[5]) as u8, r01, 6, 5),
+            e_diff((n[10] | n[9]) as u8, r23, 10, 9),
+            e_diff((n[14] | n[13]) as u8, r23, 14, 13),
+        );
+        let v3 = pack_bs4(e_same(3, 2), e_same(7, 6), e_same(11, 10), e_same(15, 14));
+        let h1 = pack_bs4(e_same(4, 0), e_same(5, 1), e_same(6, 2), e_same(7, 3));
+        let h2 = pack_bs4(
+            e_diff((n[8] | n[4]) as u8, r02, 8, 4),
+            e_diff((n[9] | n[5]) as u8, r02, 9, 5),
+            e_diff((n[10] | n[6]) as u8, r13, 10, 6),
+            e_diff((n[11] | n[7]) as u8, r13, 11, 7),
+        );
+        let h3 = pack_bs4(e_same(12, 8), e_same(13, 9), e_same(14, 10), e_same(15, 11));
+        ([v1, v2, v3], [h1, h2, h3])
     }
 }
 
-// Marginal Boundary Strength Calculation Routines
-
-/// The 8x8 block a 4x4 block belongs to, from its 4x4 raster index (0..15) — `MB_BLOCK8x8_IDX`
-/// in `deblocking.cpp`. Row is `r / 4` and column `r % 4`, so the 8x8 is
-/// `(row / 2) * 2 + column / 2`. Indexes [`SPicture::pRefPicture`].
-#[inline]
-fn MB_BLOCK8x8_IDX(r: usize) -> usize {
-    ((r >> 3) << 1) + ((r & 3) >> 1)
-}
-
-/// `deblocking.cpp` — the bS at a macroblock edge, from the reference pictures the picture
-/// records for each side rather than from indices resolved through one slice's lists.
-pub fn DeblockingBsMarginalMBAvcbase(
-    pCurDqLayer: &mut DqLayerState,
+#[inline(never)]
+fn bs_inside_normal_b_u32(
+    pFilter: &SDeblockingFilter,
+    pCurDqLayer: &DqLayerState,
     pDec: &SPicture,
-    iEdge: i32,
-    iNeighMb: i32,
-    iMbXy: i32,
-) -> u32 {
-    let mut pBS = [0u8; 4];
-
-    let pBIdx = &g_kuiTableBIdx[iEdge as usize][0..4];
-    let pBnIdx = &g_kuiTableBIdx[iEdge as usize][4..8];
-    let pB8x8Idx = &g_kuiTableB8x8Idx[iEdge as usize][0..8];
-    let pBn8x8Idx = &g_kuiTableB8x8Idx[iEdge as usize][8..16];
-
-    // This edge can separate two slices, and 8.7.2.1 compares the reference *pictures* the two
-    // blocks use, without regard to which list an index came from or its position in that list.
-    // Both sides come from the record `WelsRecordRefPicturesSlice` wrote for each slice.
-    let pRefPicture = &pDec.pRefPicture[LIST_0];
-    let ref_curr = pRefPicture.get(iMbXy as usize);
-    let ref_neigh = pRefPicture.get(iNeighMb as usize);
-
-    let is_8x8_curr = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy as usize);
-    let is_8x8_neigh = *pCurDqLayer
-        .grid
-        .transform_size8x8_flag
-        .get(iNeighMb as usize);
-
-    let pMvArr = &pDec.pMv[LIST_0];
-
-    let pNzcCurr = GetPNzc(pCurDqLayer, iMbXy);
-    let pNzcNeigh = GetPNzc(pCurDqLayer, iNeighMb);
-
-    if is_8x8_curr && is_8x8_neigh {
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                if uiNzc == 0 {
-                    uiNzc |= (pNzcCurr[pB8x8Idx[i * 4 + j] as usize] as u8)
-                        | (pNzcNeigh[pBn8x8Idx[i * 4 + j] as usize] as u8);
-                }
-            }
-            if uiNzc != 0 {
-                pBS[i << 1] = 2;
-                pBS[1 + (i << 1)] = 2;
-            } else {
-                let idx_curr = pB8x8Idx[i * 4] as usize;
-                let idx_neigh = pBn8x8Idx[i * 4] as usize;
-                let ref0 = ref_curr[MB_BLOCK8x8_IDX(idx_curr)];
-                let ref1 = ref_neigh[MB_BLOCK8x8_IDX(idx_neigh)];
-
-                let val = MB_BS_MV(
-                    ref0,
-                    ref1,
-                    pMvArr,
-                    iMbXy as usize,
-                    iNeighMb as usize,
-                    idx_curr,
-                    idx_neigh,
-                );
-                pBS[i << 1] = val;
-                pBS[1 + (i << 1)] = val;
-            }
+    n: &[i8; 24],
+    mb_xy: usize,
+    use_recorded: bool,
+) -> ([u32; 3], [u32; 3]) {
+    let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(mb_xy);
+    let mv0 = pDec.pMv[LIST_0].get(mb_xy);
+    let mv1 = pDec.pMv[LIST_1].get(mb_xy);
+    let r0 = resolve_ref4(pFilter, pDec, LIST_0, mb_xy, use_recorded);
+    let r1 = resolve_ref4(pFilter, pDec, LIST_1, mb_xy, use_recorded);
+    let edge = |nz: u8, mode: u8, a: usize, b: usize| -> u8 {
+        if nz != 0 {
+            2
+        } else if mode == 0 {
+            1
+        } else {
+            b_mv_bs_mode(mode, mv0[a], mv0[b], mv1[a], mv1[b])
         }
-    } else if is_8x8_curr {
-        let mut bn_idx_pos = 0usize;
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                uiNzc |= pNzcCurr[pB8x8Idx[i * 4 + j] as usize] as u8;
-            }
-            for j in 0..2 {
-                let bn_idx = pBnIdx[bn_idx_pos] as usize;
-                if (uiNzc | (pNzcNeigh[bn_idx] as u8)) != 0 {
-                    pBS[j + (i << 1)] = 2;
-                } else {
-                    let b_idx = pB8x8Idx[i * 4] as usize;
-                    let ref0 = ref_curr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref1 = ref_neigh[MB_BLOCK8x8_IDX(bn_idx)];
-
-                    pBS[j + (i << 1)] = MB_BS_MV(
-                        ref0,
-                        ref1,
-                        pMvArr,
-                        iMbXy as usize,
-                        iNeighMb as usize,
-                        b_idx,
-                        bn_idx,
-                    );
-                }
-                bn_idx_pos += 1;
-            }
-        }
-    } else if is_8x8_neigh {
-        let mut b_idx_pos = 0usize;
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                uiNzc |= pNzcNeigh[pBn8x8Idx[i * 4 + j] as usize] as u8;
-            }
-            for j in 0..2 {
-                let b_idx = pBIdx[b_idx_pos] as usize;
-                if (uiNzc | (pNzcCurr[b_idx] as u8)) != 0 {
-                    pBS[j + (i << 1)] = 2;
-                } else {
-                    let bn_idx = pBn8x8Idx[i * 4] as usize;
-                    let ref0 = ref_curr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref1 = ref_neigh[MB_BLOCK8x8_IDX(bn_idx)];
-
-                    pBS[j + (i << 1)] = MB_BS_MV(
-                        ref0,
-                        ref1,
-                        pMvArr,
-                        iMbXy as usize,
-                        iNeighMb as usize,
-                        b_idx,
-                        bn_idx,
-                    );
-                }
-                b_idx_pos += 1;
-            }
-        }
+    };
+    let m10 = b_ref_mode(r0[1], r0[0], r1[1], r1[0]);
+    let m32 = b_ref_mode(r0[3], r0[2], r1[3], r1[2]);
+    let m20 = b_ref_mode(r0[2], r0[0], r1[2], r1[0]);
+    let m31 = b_ref_mode(r0[3], r0[1], r1[3], r1[1]);
+    if is_8x8 {
+        let b0 = nzc4_or(n, [0, 1, 4, 5]);
+        let b1 = nzc4_or(n, [2, 3, 6, 7]);
+        let b2 = nzc4_or(n, [8, 9, 12, 13]);
+        let b3 = nzc4_or(n, [10, 11, 14, 15]);
+        let v0 = edge(b0 | b1, m10, 2, 0);
+        let v1 = edge(b2 | b3, m32, 10, 8);
+        let h0 = edge(b0 | b2, m20, 8, 0);
+        let h1 = edge(b1 | b3, m31, 10, 2);
+        ([0, pack_bs4(v0, v0, v1, v1), 0], [0, pack_bs4(h0, h0, h1, h1), 0])
     } else {
-        // only 4x4 transform
-        for i in 0..4 {
-            let b_idx = pBIdx[i] as usize;
-            let bn_idx = pBnIdx[i] as usize;
-            if ((pNzcCurr[b_idx] as u8) | (pNzcNeigh[bn_idx] as u8)) != 0 {
-                pBS[i] = 2;
-            } else {
-                let ref0 = ref_curr[MB_BLOCK8x8_IDX(b_idx)];
-                let ref1 = ref_neigh[MB_BLOCK8x8_IDX(bn_idx)];
-
-                pBS[i] = MB_BS_MV(
-                    ref0,
-                    ref1,
-                    pMvArr,
-                    iMbXy as usize,
-                    iNeighMb as usize,
-                    b_idx,
-                    bn_idx,
-                );
-            }
-        }
+        let ms = |q: usize| if r0[q] == r1[q] { 3u8 } else { 1u8 };
+        let (s0, s1, s2, s3) = (ms(0), ms(1), ms(2), ms(3));
+        let e = |mode: u8, a: usize, b: usize| edge((n[a] | n[b]) as u8, mode, a, b);
+        let v1 = pack_bs4(e(s0, 1, 0), e(s0, 5, 4), e(s2, 9, 8), e(s2, 13, 12));
+        let v2 = pack_bs4(e(m10, 2, 1), e(m10, 6, 5), e(m32, 10, 9), e(m32, 14, 13));
+        let v3 = pack_bs4(e(s1, 3, 2), e(s1, 7, 6), e(s3, 11, 10), e(s3, 15, 14));
+        let h1 = pack_bs4(e(s0, 4, 0), e(s0, 5, 1), e(s1, 6, 2), e(s1, 7, 3));
+        let h2 = pack_bs4(e(m20, 8, 4), e(m20, 9, 5), e(m31, 10, 6), e(m31, 11, 7));
+        let h3 = pack_bs4(e(s2, 12, 8), e(s2, 13, 9), e(s3, 14, 10), e(s3, 15, 11));
+        ([v1, v2, v3], [h1, h2, h3])
     }
-
-    u32::from_ne_bytes(pBS)
 }
 
-pub fn DeblockingBSliceBsMarginalMBAvcbase(
-    pCurDqLayer: &mut DqLayerState,
-    pDec: &SPicture,
-    iEdge: i32,
-    iNeighMb: i32,
-    iMbXy: i32,
-) -> u32 {
-    let mut pBS = [0u8; 4];
 
-    let pBIdx = &g_kuiTableBIdx[iEdge as usize][0..4];
-    let pBnIdx = &g_kuiTableBIdx[iEdge as usize][4..8];
-    let pB8x8Idx = &g_kuiTableB8x8Idx[iEdge as usize][0..8];
-    let pBn8x8Idx = &g_kuiTableB8x8Idx[iEdge as usize][8..16];
-
-    // As in `DeblockingBsMarginalMBAvcbase` above, both macroblocks' reference pictures come from
-    // the per-slice record rather than from resolving their indices through the current slice's
-    // two lists (8.7.2.1).
-    let ref_p0_arr = pDec.pRefPicture[LIST_0].get(iMbXy as usize);
-    let ref_q0_arr = pDec.pRefPicture[LIST_0].get(iNeighMb as usize);
-    let ref_p1_arr = pDec.pRefPicture[LIST_1].get(iMbXy as usize);
-    let ref_q1_arr = pDec.pRefPicture[LIST_1].get(iNeighMb as usize);
-
-    let pNzcCurr = GetPNzc(pCurDqLayer, iMbXy);
-    let pNzcNeigh = GetPNzc(pCurDqLayer, iNeighMb);
-
-    let is_8x8_curr = *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy as usize);
-    let is_8x8_neigh = *pCurDqLayer
-        .grid
-        .transform_size8x8_flag
-        .get(iNeighMb as usize);
-
-    if is_8x8_curr && is_8x8_neigh {
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                if uiNzc == 0 {
-                    uiNzc |= (pNzcCurr[pB8x8Idx[i * 4 + j] as usize] as u8)
-                        | (pNzcNeigh[pBn8x8Idx[i * 4 + j] as usize] as u8);
-                }
-            }
-            if uiNzc != 0 {
-                pBS[i << 1] = 2;
-                pBS[1 + (i << 1)] = 2;
-            } else {
-                pBS[i << 1] = 1;
-                pBS[1 + (i << 1)] = 1;
-
-                let b_idx = pB8x8Idx[i * 4] as usize;
-                let bn_idx = pBn8x8Idx[i * 4] as usize;
-
-                let ref_p0 = ref_p0_arr[MB_BLOCK8x8_IDX(b_idx)];
-                let ref_q0 = ref_q0_arr[MB_BLOCK8x8_IDX(bn_idx)];
-                let ref_p1 = ref_p1_arr[MB_BLOCK8x8_IDX(b_idx)];
-                let ref_q1 = ref_q1_arr[MB_BLOCK8x8_IDX(bn_idx)];
-
-                if ((ref_p0 == ref_q0) && (ref_p1 == ref_q1))
-                    || ((ref_p0 == ref_q1) && (ref_p1 == ref_q0))
-                {
-                    let pMv0 = &pDec.pMv[LIST_0];
-                    let pMv1 = &pDec.pMv[LIST_1];
-                    let val = ON_MB_BS(
-                        ref_p0,
-                        ref_q0,
-                        ref_p1,
-                        ref_q1,
-                        pMv0,
-                        pMv1,
-                        iMbXy as usize,
-                        iNeighMb as usize,
-                        b_idx,
-                        bn_idx,
-                    );
-                    pBS[i << 1] = val;
-                    pBS[1 + (i << 1)] = val;
-                }
-            }
-        }
-    } else if is_8x8_curr {
-        let mut bn_idx_pos = 0usize;
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                uiNzc |= pNzcCurr[pB8x8Idx[i * 4 + j] as usize] as u8;
-            }
-            for j in 0..2 {
-                let bn_idx = pBnIdx[bn_idx_pos] as usize;
-                if (uiNzc | (pNzcNeigh[bn_idx] as u8)) != 0 {
-                    pBS[j + (i << 1)] = 2;
-                } else {
-                    pBS[j + (i << 1)] = 1;
-                    let b_idx = pB8x8Idx[i * 4] as usize;
-
-                    let ref_p0 = ref_p0_arr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref_q0 = ref_q0_arr[MB_BLOCK8x8_IDX(bn_idx)];
-                    let ref_p1 = ref_p1_arr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref_q1 = ref_q1_arr[MB_BLOCK8x8_IDX(bn_idx)];
-
-                    if ((ref_p0 == ref_q0) && (ref_p1 == ref_q1))
-                        || ((ref_p0 == ref_q1) && (ref_p1 == ref_q0))
-                    {
-                        let pMv0 = &pDec.pMv[LIST_0];
-                        let pMv1 = &pDec.pMv[LIST_1];
-                        pBS[j + (i << 1)] = ON_MB_BS(
-                            ref_p0,
-                            ref_q0,
-                            ref_p1,
-                            ref_q1,
-                            pMv0,
-                            pMv1,
-                            iMbXy as usize,
-                            iNeighMb as usize,
-                            b_idx,
-                            bn_idx,
-                        );
-                    }
-                }
-                bn_idx_pos += 1;
-            }
-        }
-    } else if is_8x8_neigh {
-        let mut b_idx_pos = 0usize;
-        for i in 0..2 {
-            let mut uiNzc = 0u8;
-            for j in 0..4 {
-                uiNzc |= pNzcNeigh[pBn8x8Idx[i * 4 + j] as usize] as u8;
-            }
-            for j in 0..2 {
-                let b_idx = pBIdx[b_idx_pos] as usize;
-                if (uiNzc | (pNzcCurr[b_idx] as u8)) != 0 {
-                    pBS[j + (i << 1)] = 2;
-                } else {
-                    pBS[j + (i << 1)] = 1;
-                    let bn_idx = pBn8x8Idx[i * 4] as usize;
-
-                    let ref_p0 = ref_p0_arr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref_q0 = ref_q0_arr[MB_BLOCK8x8_IDX(bn_idx)];
-                    let ref_p1 = ref_p1_arr[MB_BLOCK8x8_IDX(b_idx)];
-                    let ref_q1 = ref_q1_arr[MB_BLOCK8x8_IDX(bn_idx)];
-
-                    if ((ref_p0 == ref_q0) && (ref_p1 == ref_q1))
-                        || ((ref_p0 == ref_q1) && (ref_p1 == ref_q0))
-                    {
-                        let pMv0 = &pDec.pMv[LIST_0];
-                        let pMv1 = &pDec.pMv[LIST_1];
-                        pBS[j + (i << 1)] = ON_MB_BS(
-                            ref_p0,
-                            ref_q0,
-                            ref_p1,
-                            ref_q1,
-                            pMv0,
-                            pMv1,
-                            iMbXy as usize,
-                            iNeighMb as usize,
-                            b_idx,
-                            bn_idx,
-                        );
-                    }
-                }
-                b_idx_pos += 1;
-            }
-        }
-    } else {
-        // 4x4 transform
-        for i in 0..4 {
-            let b_idx = pBIdx[i] as usize;
-            let bn_idx = pBnIdx[i] as usize;
-            if ((pNzcCurr[b_idx] as u8) | (pNzcNeigh[bn_idx] as u8)) != 0 {
-                pBS[i] = 2;
-            } else {
-                pBS[i] = 1;
-
-                let ref_p0 = ref_p0_arr[MB_BLOCK8x8_IDX(b_idx)];
-                let ref_q0 = ref_q0_arr[MB_BLOCK8x8_IDX(bn_idx)];
-                let ref_p1 = ref_p1_arr[MB_BLOCK8x8_IDX(b_idx)];
-                let ref_q1 = ref_q1_arr[MB_BLOCK8x8_IDX(bn_idx)];
-
-                if ((ref_p0 == ref_q0) && (ref_p1 == ref_q1))
-                    || ((ref_p0 == ref_q1) && (ref_p1 == ref_q0))
-                {
-                    let pMv0 = &pDec.pMv[LIST_0];
-                    let pMv1 = &pDec.pMv[LIST_1];
-                    pBS[i] = ON_MB_BS(
-                        ref_p0,
-                        ref_q0,
-                        ref_p1,
-                        ref_q1,
-                        pMv0,
-                        pMv1,
-                        iMbXy as usize,
-                        iNeighMb as usize,
-                        b_idx,
-                        bn_idx,
-                    );
-                }
-            }
-        }
-    }
-
-    u32::from_ne_bytes(pBS)
-}
 
 // Macroblock Availability
 
@@ -998,59 +703,7 @@ pub fn DeblockingAvailableNoInterlayer(pCurDqLayer: &DqLayerState, iFilterIdc: i
 
 // Edge Filtering Dispatch Subroutines
 
-#[inline]
-pub fn FilteringEdgeLumaH(
-    pFilter: &mut SDeblockingFilter,
-    pPix: &mut PlaneCursorMut<'_>,
-    iStride: i32,
-    pBS: &[u8; 4],
-) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-    let mut tc = [0i8; 4];
 
-    GET_ALPHA_BETA_FROM_QP(
-        pFilter.iLumaQP as i32,
-        pFilter.iSliceAlphaC0Offset as i32,
-        pFilter.iSliceBetaOffset as i32,
-        &mut iIndexA,
-        &mut iAlpha,
-        &mut iBeta,
-    );
-
-    if (iAlpha | iBeta) != 0 {
-        TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 0);
-        deblock_luma_lt4(pPix, iStride as isize, 1, iAlpha, iBeta, &tc);
-    }
-}
-
-#[inline]
-pub fn FilteringEdgeLumaV(
-    pFilter: &mut SDeblockingFilter,
-    pPix: &mut PlaneCursorMut<'_>,
-    iStride: i32,
-    pBS: &[u8; 4],
-) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-    let mut tc = [0i8; 4];
-
-    GET_ALPHA_BETA_FROM_QP(
-        pFilter.iLumaQP as i32,
-        pFilter.iSliceAlphaC0Offset as i32,
-        pFilter.iSliceBetaOffset as i32,
-        &mut iIndexA,
-        &mut iAlpha,
-        &mut iBeta,
-    );
-
-    if (iAlpha | iBeta) != 0 {
-        TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 0);
-        deblock_luma_lt4(pPix, 1, iStride as isize, iAlpha, iBeta, &tc);
-    }
-}
 
 #[inline]
 pub fn FilteringEdgeLumaIntraH(
@@ -1071,8 +724,8 @@ pub fn FilteringEdgeLumaIntraH(
         &mut iBeta,
     );
 
-    if (iAlpha | iBeta) != 0 {
-        deblock_luma_eq4(pPix, iStride as isize, 1, iAlpha, iBeta);
+    if iAlpha > 0 && iBeta > 0 {
+        deblock_luma_eq4_h_fast(pPix, iStride as isize, iAlpha, iBeta);
     }
 }
 
@@ -1095,235 +748,179 @@ pub fn FilteringEdgeLumaIntraV(
         &mut iBeta,
     );
 
-    if (iAlpha | iBeta) != 0 {
-        deblock_luma_eq4(pPix, 1, iStride as isize, iAlpha, iBeta);
+    if iAlpha > 0 && iBeta > 0 {
+        deblock_luma_eq4_v_fast(pPix, iStride as isize, iAlpha, iBeta);
     }
 }
 
-pub fn FilteringEdgeChromaH<'a>(
-    pFilter: &mut SDeblockingFilter,
+
+
+#[cold]
+#[inline(never)]
+fn filtering_edge_chroma_split_lt4<'a>(
+    qp: [i8; 2],
+    alpha_off: i32,
+    beta_off: i32,
     pPixCb: &mut PlaneCursorMut<'a>,
     pPixCr: &mut PlaneCursorMut<'a>,
     iStride: i32,
-    pBS: &[u8; 4],
+    bs_w: u32,
+    horiz: bool,
 ) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
+    let pBS = bs_w.to_ne_bytes();
     let mut tc = [0i8; 4];
-
-    if pFilter.iChromaQP[0] == pFilter.iChromaQP[1] {
-        GET_ALPHA_BETA_FROM_QP(
-            pFilter.iChromaQP[0] as i32,
-            pFilter.iSliceAlphaC0Offset as i32,
-            pFilter.iSliceBetaOffset as i32,
-            &mut iIndexA,
-            &mut iAlpha,
-            &mut iBeta,
-        );
-        if (iAlpha | iBeta) != 0 {
-            TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 1);
-            deblock_chroma_lt4(pPixCb, pPixCr, iStride as isize, 1, iAlpha, iBeta, &tc);
-        }
+    let (sx, sy) = if horiz {
+        (iStride as isize, 1)
     } else {
-        for i in 0..2 {
-            GET_ALPHA_BETA_FROM_QP(
-                pFilter.iChromaQP[i] as i32,
-                pFilter.iSliceAlphaC0Offset as i32,
-                pFilter.iSliceBetaOffset as i32,
-                &mut iIndexA,
-                &mut iAlpha,
-                &mut iBeta,
-            );
-            if (iAlpha | iBeta) != 0 {
-                let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
-                TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 1);
-                deblock_chroma_lt42(pPixCbCr, iStride as isize, 1, iAlpha, iBeta, &tc);
-            }
+        (1, iStride as isize)
+    };
+    for i in 0..2 {
+        let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+        GET_ALPHA_BETA_FROM_QP(qp[i] as i32, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+        if iAlpha > 0 && iBeta > 0 {
+            let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
+            TC0_TBL_LOOKUP(&mut tc, iIndexA, &pBS, 1);
+            deblock_chroma_lt42(pPixCbCr, sx, sy, iAlpha, iBeta, &tc);
         }
     }
 }
 
-pub fn FilteringEdgeChromaV<'a>(
-    pFilter: &mut SDeblockingFilter,
+#[cold]
+#[inline(never)]
+fn filtering_edge_chroma_split_eq4<'a>(
+    qp: [i8; 2],
+    alpha_off: i32,
+    beta_off: i32,
     pPixCb: &mut PlaneCursorMut<'a>,
     pPixCr: &mut PlaneCursorMut<'a>,
     iStride: i32,
-    pBS: &[u8; 4],
+    horiz: bool,
 ) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-    let mut tc = [0i8; 4];
-
-    if pFilter.iChromaQP[0] == pFilter.iChromaQP[1] {
-        GET_ALPHA_BETA_FROM_QP(
-            pFilter.iChromaQP[0] as i32,
-            pFilter.iSliceAlphaC0Offset as i32,
-            pFilter.iSliceBetaOffset as i32,
-            &mut iIndexA,
-            &mut iAlpha,
-            &mut iBeta,
-        );
-        if (iAlpha | iBeta) != 0 {
-            TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 1);
-            deblock_chroma_lt4(pPixCb, pPixCr, 1, iStride as isize, iAlpha, iBeta, &tc);
-        }
+    let (sx, sy) = if horiz {
+        (iStride as isize, 1)
     } else {
-        for i in 0..2 {
-            GET_ALPHA_BETA_FROM_QP(
-                pFilter.iChromaQP[i] as i32,
-                pFilter.iSliceAlphaC0Offset as i32,
-                pFilter.iSliceBetaOffset as i32,
-                &mut iIndexA,
-                &mut iAlpha,
-                &mut iBeta,
-            );
-            if (iAlpha | iBeta) != 0 {
-                let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
-                TC0_TBL_LOOKUP(&mut tc, iIndexA, pBS, 1);
-                deblock_chroma_lt42(pPixCbCr, 1, iStride as isize, iAlpha, iBeta, &tc);
-            }
+        (1, iStride as isize)
+    };
+    for i in 0..2 {
+        let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+        GET_ALPHA_BETA_FROM_QP(qp[i] as i32, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+        if iAlpha > 0 && iBeta > 0 {
+            let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
+            deblock_chroma_eq42(pPixCbCr, sx, sy, iAlpha, iBeta);
         }
     }
 }
 
+#[inline(always)]
+fn filtering_edge_luma_u32(
+    qp: i32,
+    alpha_off: i32,
+    beta_off: i32,
+    pPix: &mut PlaneCursorMut<'_>,
+    iStride: i32,
+    bs_w: u32,
+    horiz: bool,
+) {
+    let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+    GET_ALPHA_BETA_FROM_QP(qp, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+    if iAlpha > 0 && iBeta > 0 {
+        let tc_w = tc0_pack_u32(iIndexA, bs_w, 0);
+        if horiz {
+            deblock_luma_lt4_h_packed(pPix, iStride as isize, iAlpha, iBeta, tc_w);
+        } else {
+            deblock_luma_lt4_v_packed(pPix, iStride as isize, iAlpha, iBeta, tc_w);
+        }
+    }
+}
+
+#[inline(always)]
+fn filtering_edge_chroma_u32<'a>(
+    qp: [i8; 2],
+    alpha_off: i32,
+    beta_off: i32,
+    pPixCb: &mut PlaneCursorMut<'a>,
+    pPixCr: &mut PlaneCursorMut<'a>,
+    iStride: i32,
+    bs_w: u32,
+    horiz: bool,
+) {
+    if qp[0] == qp[1] {
+        let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+        GET_ALPHA_BETA_FROM_QP(qp[0] as i32, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+        if iAlpha > 0 && iBeta > 0 {
+            let tc_w = tc0_pack_u32(iIndexA, bs_w, 1);
+            if horiz {
+                deblock_chroma_lt4_h_packed(pPixCb, pPixCr, iStride as isize, iAlpha, iBeta, tc_w);
+            } else {
+                deblock_chroma_lt4_v_packed(pPixCb, pPixCr, iStride as isize, iAlpha, iBeta, tc_w);
+            }
+        }
+    } else {
+        filtering_edge_chroma_split_lt4(qp, alpha_off, beta_off, pPixCb, pPixCr, iStride, bs_w, horiz);
+    }
+}
+
+#[inline]
 pub fn FilteringEdgeChromaIntraH<'a>(
     pFilter: &mut SDeblockingFilter,
     pPixCb: &mut PlaneCursorMut<'a>,
     pPixCr: &mut PlaneCursorMut<'a>,
     iStride: i32,
 ) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-
+    let alpha_off = pFilter.iSliceAlphaC0Offset as i32;
+    let beta_off = pFilter.iSliceBetaOffset as i32;
     if pFilter.iChromaQP[0] == pFilter.iChromaQP[1] {
-        GET_ALPHA_BETA_FROM_QP(
-            pFilter.iChromaQP[0] as i32,
-            pFilter.iSliceAlphaC0Offset as i32,
-            pFilter.iSliceBetaOffset as i32,
-            &mut iIndexA,
-            &mut iAlpha,
-            &mut iBeta,
-        );
-        if (iAlpha | iBeta) != 0 {
-            deblock_chroma_eq4(pPixCb, pPixCr, iStride as isize, 1, iAlpha, iBeta);
+        let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+        GET_ALPHA_BETA_FROM_QP(pFilter.iChromaQP[0] as i32, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+        if iAlpha > 0 && iBeta > 0 {
+            deblock_chroma_eq4_h_fast(pPixCb, pPixCr, iStride as isize, iAlpha, iBeta);
         }
     } else {
-        for i in 0..2 {
-            GET_ALPHA_BETA_FROM_QP(
-                pFilter.iChromaQP[i] as i32,
-                pFilter.iSliceAlphaC0Offset as i32,
-                pFilter.iSliceBetaOffset as i32,
-                &mut iIndexA,
-                &mut iAlpha,
-                &mut iBeta,
-            );
-            if (iAlpha | iBeta) != 0 {
-                let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
-                deblock_chroma_eq42(pPixCbCr, iStride as isize, 1, iAlpha, iBeta);
-            }
-        }
+        filtering_edge_chroma_split_eq4(pFilter.iChromaQP, alpha_off, beta_off, pPixCb, pPixCr, iStride, true);
     }
 }
 
+#[inline]
 pub fn FilteringEdgeChromaIntraV<'a>(
     pFilter: &mut SDeblockingFilter,
     pPixCb: &mut PlaneCursorMut<'a>,
     pPixCr: &mut PlaneCursorMut<'a>,
     iStride: i32,
 ) {
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-
+    let alpha_off = pFilter.iSliceAlphaC0Offset as i32;
+    let beta_off = pFilter.iSliceBetaOffset as i32;
     if pFilter.iChromaQP[0] == pFilter.iChromaQP[1] {
-        GET_ALPHA_BETA_FROM_QP(
-            pFilter.iChromaQP[0] as i32,
-            pFilter.iSliceAlphaC0Offset as i32,
-            pFilter.iSliceBetaOffset as i32,
-            &mut iIndexA,
-            &mut iAlpha,
-            &mut iBeta,
-        );
-        if (iAlpha | iBeta) != 0 {
-            deblock_chroma_eq4(pPixCb, pPixCr, 1, iStride as isize, iAlpha, iBeta);
+        let (mut iIndexA, mut iAlpha, mut iBeta) = (0, 0, 0);
+        GET_ALPHA_BETA_FROM_QP(pFilter.iChromaQP[0] as i32, alpha_off, beta_off, &mut iIndexA, &mut iAlpha, &mut iBeta);
+        if iAlpha > 0 && iBeta > 0 {
+            deblock_chroma_eq4_v_fast(pPixCb, pPixCr, iStride as isize, iAlpha, iBeta);
         }
     } else {
-        for i in 0..2 {
-            GET_ALPHA_BETA_FROM_QP(
-                pFilter.iChromaQP[i] as i32,
-                pFilter.iSliceAlphaC0Offset as i32,
-                pFilter.iSliceBetaOffset as i32,
-                &mut iIndexA,
-                &mut iAlpha,
-                &mut iBeta,
-            );
-            if (iAlpha | iBeta) != 0 {
-                let pPixCbCr = if i == 0 { &mut *pPixCb } else { &mut *pPixCr };
-                deblock_chroma_eq42(pPixCbCr, 1, iStride as isize, iAlpha, iBeta);
-            }
-        }
+        filtering_edge_chroma_split_eq4(pFilter.iChromaQP, alpha_off, beta_off, pPixCb, pPixCr, iStride, false);
     }
 }
 
 // Inter Macroblock Deblocking Sequence
 
-fn DeblockingInterMb(
+fn deblocking_inter_mb_u32(
     pCurDqLayer: &DqLayerState,
     pDec: &mut SPicture,
     pFilter: &mut SDeblockingFilter,
-    nBS: &[[[u8; 4]; 4]; 2],
-    iBoundryFlag: i32,
+    bs_v: [u32; 4],
+    bs_h: [u32; 4],
 ) {
-    let iMbXyIndex = pCurDqLayer.iMbXyIndex;
-    let is_8x8 = *pCurDqLayer
-        .grid
-        .transform_size8x8_flag
-        .get(iMbXyIndex as usize);
-
-    let bs_v0 = if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
-        u32::from_ne_bytes(nBS[0][0])
-    } else {
-        0
-    };
-    let bs_v1 = if is_8x8 {
-        0
-    } else {
-        u32::from_ne_bytes(nBS[0][1])
-    };
-    let bs_v2 = u32::from_ne_bytes(nBS[0][2]);
-    let bs_v3 = if is_8x8 {
-        0
-    } else {
-        u32::from_ne_bytes(nBS[0][3])
-    };
-
-    let bs_h0 = if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
-        u32::from_ne_bytes(nBS[1][0])
-    } else {
-        0
-    };
-    let bs_h1 = if is_8x8 {
-        0
-    } else {
-        u32::from_ne_bytes(nBS[1][1])
-    };
-    let bs_h2 = u32::from_ne_bytes(nBS[1][2]);
-    let bs_h3 = if is_8x8 {
-        0
-    } else {
-        u32::from_ne_bytes(nBS[1][3])
-    };
-
+    let [bs_v0, bs_v1, bs_v2, bs_v3] = bs_v;
+    let [bs_h0, bs_h1, bs_h2, bs_h3] = bs_h;
     let bs_inner = bs_v1 | bs_v2 | bs_v3 | bs_h1 | bs_h2 | bs_h3;
     if (bs_v0 | bs_h0 | bs_inner) == 0 {
         return;
     }
 
+    let iMbXyIndex = pCurDqLayer.iMbXyIndex;
     let iMbX = pCurDqLayer.iMbX;
     let iMbY = pCurDqLayer.iMbY;
+    let alpha_off = pFilter.iSliceAlphaC0Offset as i32;
+    let beta_off = pFilter.iSliceBetaOffset as i32;
 
     let iCurLumaQp = *pCurDqLayer.grid.luma_qp.get(iMbXyIndex as usize) as i32;
     let pCurChromaQp = *pCurDqLayer.grid.chroma_qp.get(iMbXyIndex as usize);
@@ -1340,151 +937,149 @@ fn DeblockingInterMb(
     // Vertical margin
     if bs_v0 != 0 {
         let iLeftXyIndex = (iMbXyIndex - 1) as usize;
-        pFilter.iLumaQP =
-            ((iCurLumaQp + *pCurDqLayer.grid.luma_qp.get(iLeftXyIndex) as i32 + 1) >> 1) as i8;
-        for i in 0..2 {
-            pFilter.iChromaQP[i] = ((pCurChromaQp[i] as i32
-                + pCurDqLayer.grid.chroma_qp.get(iLeftXyIndex)[i] as i32
-                + 1)
-                >> 1) as i8;
-        }
-
-        if nBS[0][0][0] == 0x04 {
+        let left_luma_qp = (iCurLumaQp + *pCurDqLayer.grid.luma_qp.get(iLeftXyIndex) as i32 + 1) >> 1;
+        let left_cq = pCurDqLayer.grid.chroma_qp.get(iLeftXyIndex);
+        let cqp = [
+            ((pCurChromaQp[0] as i32 + left_cq[0] as i32 + 1) >> 1) as i8,
+            ((pCurChromaQp[1] as i32 + left_cq[1] as i32 + 1) >> 1) as i8,
+        ];
+        if bs_v0.to_ne_bytes()[0] == 0x04 {
+            pFilter.iLumaQP = left_luma_qp as i8;
+            pFilter.iChromaQP = cqp;
             FilteringEdgeLumaIntraV(pFilter, &mut curY, iLineSize);
             FilteringEdgeChromaIntraV(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
         } else {
-            FilteringEdgeLumaV(pFilter, &mut curY, iLineSize, &nBS[0][0]);
-            FilteringEdgeChromaV(pFilter, &mut curCb, &mut curCr, iLineSizeUV, &nBS[0][0]);
+            filtering_edge_luma_u32(left_luma_qp, alpha_off, beta_off, &mut curY, iLineSize, bs_v0, false);
+            filtering_edge_chroma_u32(cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_v0, false);
         }
     }
 
-    let mut cur_index_a = 0i32;
-    let mut cur_alpha = 0i32;
-    let mut cur_beta = 0i32;
+    let (mut cur_index_a, mut cur_alpha, mut cur_beta) = (0i32, 0i32, 0i32);
     if bs_inner != 0 {
         GET_ALPHA_BETA_FROM_QP(
             iCurLumaQp,
-            pFilter.iSliceAlphaC0Offset as i32,
-            pFilter.iSliceBetaOffset as i32,
+            alpha_off,
+            beta_off,
             &mut cur_index_a,
             &mut cur_alpha,
             &mut cur_beta,
         );
     }
-    let luma_inner_active = (cur_alpha | cur_beta) != 0;
-    let mut tc = [0i8; 4];
+    let luma_inner_active = cur_alpha > 0 && cur_beta > 0;
+
+    let same_cur_cqp = pCurChromaQp[0] == pCurChromaQp[1];
+    let (mut cur_c_index_a, mut cur_c_alpha, mut cur_c_beta) = (0i32, 0i32, 0i32);
+    if (bs_v2 | bs_h2) != 0 && same_cur_cqp {
+        GET_ALPHA_BETA_FROM_QP(
+            pCurChromaQp[0] as i32,
+            alpha_off,
+            beta_off,
+            &mut cur_c_index_a,
+            &mut cur_c_alpha,
+            &mut cur_c_beta,
+        );
+    }
 
     if bs_v1 != 0 && luma_inner_active {
-        TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[0][1], 0);
-        deblock_luma_lt4(
-            &mut curY.reborrow(4, 0),
-            1,
-            iLineSize as isize,
-            cur_alpha,
-            cur_beta,
-            &tc,
-        );
+        let tc_w = tc0_pack_u32(cur_index_a, bs_v1, 0);
+        deblock_luma_lt4_v_packed(&mut curY.reborrow(4, 0), iLineSize as isize, cur_alpha, cur_beta, tc_w);
     }
 
     if bs_v2 != 0 {
         if luma_inner_active {
-            TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[0][2], 0);
-            deblock_luma_lt4(
-                &mut curY.reborrow(8, 0),
-                1,
-                iLineSize as isize,
-                cur_alpha,
-                cur_beta,
-                &tc,
+            let tc_w = tc0_pack_u32(cur_index_a, bs_v2, 0);
+            deblock_luma_lt4_v_packed(&mut curY.reborrow(8, 0), iLineSize as isize, cur_alpha, cur_beta, tc_w);
+        }
+        if same_cur_cqp {
+            if cur_c_alpha > 0 && cur_c_beta > 0 {
+                let tc_w = tc0_pack_u32(cur_c_index_a, bs_v2, 1);
+                deblock_chroma_lt4_v_packed(
+                    &mut curCb.reborrow(4, 0),
+                    &mut curCr.reborrow(4, 0),
+                    iLineSizeUV as isize,
+                    cur_c_alpha,
+                    cur_c_beta,
+                    tc_w,
+                );
+            }
+        } else {
+            filtering_edge_chroma_split_lt4(
+                pCurChromaQp,
+                alpha_off,
+                beta_off,
+                &mut curCb.reborrow(4, 0),
+                &mut curCr.reborrow(4, 0),
+                iLineSizeUV,
+                bs_v2,
+                false,
             );
         }
-        pFilter.iChromaQP = pCurChromaQp;
-        FilteringEdgeChromaV(
-            pFilter,
-            &mut curCb.reborrow(4, 0),
-            &mut curCr.reborrow(4, 0),
-            iLineSizeUV,
-            &nBS[0][2],
-        );
     }
 
     if bs_v3 != 0 && luma_inner_active {
-        TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[0][3], 0);
-        deblock_luma_lt4(
-            &mut curY.reborrow(12, 0),
-            1,
-            iLineSize as isize,
-            cur_alpha,
-            cur_beta,
-            &tc,
-        );
+        let tc_w = tc0_pack_u32(cur_index_a, bs_v3, 0);
+        deblock_luma_lt4_v_packed(&mut curY.reborrow(12, 0), iLineSize as isize, cur_alpha, cur_beta, tc_w);
     }
 
     // Horizontal margin
     if bs_h0 != 0 {
         let iTopXyIndex = (iMbXyIndex - pCurDqLayer.iMbWidth) as usize;
-        pFilter.iLumaQP =
-            ((iCurLumaQp + *pCurDqLayer.grid.luma_qp.get(iTopXyIndex) as i32 + 1) >> 1) as i8;
-        for i in 0..2 {
-            pFilter.iChromaQP[i] = ((pCurChromaQp[i] as i32
-                + pCurDqLayer.grid.chroma_qp.get(iTopXyIndex)[i] as i32
-                + 1)
-                >> 1) as i8;
-        }
-
-        if nBS[1][0][0] == 0x04 {
+        let top_luma_qp = (iCurLumaQp + *pCurDqLayer.grid.luma_qp.get(iTopXyIndex) as i32 + 1) >> 1;
+        let top_cq = pCurDqLayer.grid.chroma_qp.get(iTopXyIndex);
+        let cqp = [
+            ((pCurChromaQp[0] as i32 + top_cq[0] as i32 + 1) >> 1) as i8,
+            ((pCurChromaQp[1] as i32 + top_cq[1] as i32 + 1) >> 1) as i8,
+        ];
+        if bs_h0.to_ne_bytes()[0] == 0x04 {
+            pFilter.iLumaQP = top_luma_qp as i8;
+            pFilter.iChromaQP = cqp;
             FilteringEdgeLumaIntraH(pFilter, &mut curY, iLineSize);
             FilteringEdgeChromaIntraH(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
         } else {
-            FilteringEdgeLumaH(pFilter, &mut curY, iLineSize, &nBS[1][0]);
-            FilteringEdgeChromaH(pFilter, &mut curCb, &mut curCr, iLineSizeUV, &nBS[1][0]);
+            filtering_edge_luma_u32(top_luma_qp, alpha_off, beta_off, &mut curY, iLineSize, bs_h0, true);
+            filtering_edge_chroma_u32(cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_h0, true);
         }
     }
 
     if bs_h1 != 0 && luma_inner_active {
-        TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[1][1], 0);
-        deblock_luma_lt4(
-            &mut curY.reborrow(0, 4),
-            iLineSize as isize,
-            1,
-            cur_alpha,
-            cur_beta,
-            &tc,
-        );
+        let tc_w = tc0_pack_u32(cur_index_a, bs_h1, 0);
+        deblock_luma_lt4_h_packed(&mut curY.reborrow(0, 4), iLineSize as isize, cur_alpha, cur_beta, tc_w);
     }
 
     if bs_h2 != 0 {
         if luma_inner_active {
-            TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[1][2], 0);
-            deblock_luma_lt4(
-                &mut curY.reborrow(0, 8),
-                iLineSize as isize,
-                1,
-                cur_alpha,
-                cur_beta,
-                &tc,
+            let tc_w = tc0_pack_u32(cur_index_a, bs_h2, 0);
+            deblock_luma_lt4_h_packed(&mut curY.reborrow(0, 8), iLineSize as isize, cur_alpha, cur_beta, tc_w);
+        }
+        if same_cur_cqp {
+            if cur_c_alpha > 0 && cur_c_beta > 0 {
+                let tc_w = tc0_pack_u32(cur_c_index_a, bs_h2, 1);
+                deblock_chroma_lt4_h_packed(
+                    &mut curCb.reborrow(0, 4),
+                    &mut curCr.reborrow(0, 4),
+                    iLineSizeUV as isize,
+                    cur_c_alpha,
+                    cur_c_beta,
+                    tc_w,
+                );
+            }
+        } else {
+            filtering_edge_chroma_split_lt4(
+                pCurChromaQp,
+                alpha_off,
+                beta_off,
+                &mut curCb.reborrow(0, 4),
+                &mut curCr.reborrow(0, 4),
+                iLineSizeUV,
+                bs_h2,
+                true,
             );
         }
-        pFilter.iChromaQP = pCurChromaQp;
-        FilteringEdgeChromaH(
-            pFilter,
-            &mut curCb.reborrow(0, 4),
-            &mut curCr.reborrow(0, 4),
-            iLineSizeUV,
-            &nBS[1][2],
-        );
     }
 
     if bs_h3 != 0 && luma_inner_active {
-        TC0_TBL_LOOKUP(&mut tc, cur_index_a, &nBS[1][3], 0);
-        deblock_luma_lt4(
-            &mut curY.reborrow(0, 12),
-            iLineSize as isize,
-            1,
-            cur_alpha,
-            cur_beta,
-            &tc,
-        );
+        let tc_w = tc0_pack_u32(cur_index_a, bs_h3, 0);
+        deblock_luma_lt4_h_packed(&mut curY.reborrow(0, 12), iLineSize as isize, cur_alpha, cur_beta, tc_w);
     }
 
     pFilter.iLumaQP = iCurLumaQp as i8;
@@ -1493,6 +1088,7 @@ fn DeblockingInterMb(
 
 // Intra Macroblock Deblocking Pipelines
 
+#[inline(never)]
 pub fn FilteringEdgeLumaHV(
     pCurDqLayer: &DqLayerState,
     pDec: &mut SPicture,
@@ -1510,9 +1106,6 @@ pub fn FilteringEdgeLumaHV(
     let (xY, yY) = ((iMbX << 4) as isize, (iMbY << 4) as isize);
     let mut curY = planeY.cursor_mut(xY, yY);
     let iCurQp = *pCurDqLayer.grid.luma_qp.get(iMbXyIndex as usize) as i32;
-
-    let mut iTc = [0i8; 4];
-    let uiBSx4 = [3u8; 4];
 
     // Luma V
     if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
@@ -1541,37 +1134,36 @@ pub fn FilteringEdgeLumaHV(
         .transform_size8x8_flag
         .get(iMbXyIndex as usize);
 
-    if (iAlpha | iBeta) != 0 {
-        TC0_TBL_LOOKUP(&mut iTc, iIndexA, &uiBSx4, 0);
+    let mut tc_w = 0u32;
+
+    if iAlpha > 0 && iBeta > 0 {
+        tc_w = (tc0_table(iIndexA)[3] as u8 as u32).wrapping_mul(0x0101_0101);
 
         if !is_8x8 {
-            deblock_luma_lt4(
+            deblock_luma_lt4_v_packed(
                 &mut curY.reborrow(4, 0),
-                1,
                 iLineSize as isize,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
 
-        deblock_luma_lt4(
+        deblock_luma_lt4_v_packed(
             &mut curY.reborrow(8, 0),
-            1,
             iLineSize as isize,
             iAlpha,
             iBeta,
-            &iTc,
+            tc_w,
         );
 
         if !is_8x8 {
-            deblock_luma_lt4(
+            deblock_luma_lt4_v_packed(
                 &mut curY.reborrow(12, 0),
-                1,
                 iLineSize as isize,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
     }
@@ -1589,40 +1181,38 @@ pub fn FilteringEdgeLumaHV(
     }
 
     pFilter.iLumaQP = iCurQp as i8;
-    if (iAlpha | iBeta) != 0 {
+    if iAlpha > 0 && iBeta > 0 {
         if !is_8x8 {
-            deblock_luma_lt4(
+            deblock_luma_lt4_h_packed(
                 &mut curY.reborrow(0, 4),
                 iLineSize as isize,
-                1,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
 
-        deblock_luma_lt4(
+        deblock_luma_lt4_h_packed(
             &mut curY.reborrow(0, 8),
             iLineSize as isize,
-            1,
             iAlpha,
             iBeta,
-            &iTc,
+            tc_w,
         );
 
         if !is_8x8 {
-            deblock_luma_lt4(
+            deblock_luma_lt4_h_packed(
                 &mut curY.reborrow(0, 12),
                 iLineSize as isize,
-                1,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
     }
 }
 
+#[inline(never)]
 pub fn FilteringEdgeChromaHV(
     pCurDqLayer: &DqLayerState,
     pDec: &mut SPicture,
@@ -1662,6 +1252,8 @@ pub fn FilteringEdgeChromaHV(
     let mut iBeta = 0i32;
     let same_qp = pCurQp[0] == pCurQp[1];
 
+    let mut tc_w = 0u32;
+
     if same_qp {
         GET_ALPHA_BETA_FROM_QP(
             pCurQp[0] as i32,
@@ -1671,16 +1263,15 @@ pub fn FilteringEdgeChromaHV(
             &mut iAlpha,
             &mut iBeta,
         );
-        if (iAlpha | iBeta) != 0 {
-            TC0_TBL_LOOKUP(&mut iTc, iIndexA, &uiBSx4, 1);
-            deblock_chroma_lt4(
+        if iAlpha > 0 && iBeta > 0 {
+            tc_w = ((tc0_table(iIndexA)[3] + 1) as u8 as u32).wrapping_mul(0x0101_0101);
+            deblock_chroma_lt4_v_packed(
                 &mut curCb.reborrow(4, 0),
                 &mut curCr.reborrow(4, 0),
-                1,
                 iLineSize as isize,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
     } else {
@@ -1693,7 +1284,7 @@ pub fn FilteringEdgeChromaHV(
                 &mut iAlpha,
                 &mut iBeta,
             );
-            if (iAlpha | iBeta) != 0 {
+            if iAlpha > 0 && iBeta > 0 {
                 let mut pDestCbCr = if i == 0 {
                     curCb.reborrow(4, 0)
                 } else {
@@ -1722,15 +1313,14 @@ pub fn FilteringEdgeChromaHV(
     pFilter.iChromaQP = pCurQp;
 
     if same_qp {
-        if (iAlpha | iBeta) != 0 {
-            deblock_chroma_lt4(
+        if iAlpha > 0 && iBeta > 0 {
+            deblock_chroma_lt4_h_packed(
                 &mut curCb.reborrow(0, 4),
                 &mut curCr.reborrow(0, 4),
                 iLineSize as isize,
-                1,
                 iAlpha,
                 iBeta,
-                &iTc,
+                tc_w,
             );
         }
     } else {
@@ -1780,14 +1370,18 @@ fn MbUsesList1(pDec: &SPicture, iMbXy: i32) -> bool {
         .any(|r| r.is_some())
 }
 
-pub fn WelsDeblockingMb(
-    pCurDqLayer: &mut DqLayerState,
+#[inline(never)]
+fn wels_deblocking_mb_inner(
+    pCurDqLayer: &DqLayerState,
     pDec: &mut SPicture,
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
+    same_slice_p_base: i32,
+    use_recorded_refs: bool,
 ) {
     let iMbXyIndex = pCurDqLayer.iMbXyIndex;
-    let iCurMbType = *pDec.pMbType.get(iMbXyIndex as usize);
+    let mb_xy = iMbXyIndex as usize;
+    let iCurMbType = *pDec.pMbType.get(mb_xy);
 
     let pSliceHeader = &pCurDqLayer
         .sLayerInfo
@@ -1801,80 +1395,89 @@ pub fn WelsDeblockingMb(
             DeblockingIntraMb(pCurDqLayer, pDec, pFilter, iBoundryFlag);
         }
         _ => {
-            let mut nBS = [[[0u8; 4]; 4]; 2];
+            let uniform_curr = IS_INTER_16x16(iCurMbType) || (!bBSlice && IS_SKIP(iCurMbType));
 
-            if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
+            let bs_v0 = if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
                 let iMbNb = iMbXyIndex - 1;
                 let uiMbType = *pDec.pMbType.get(iMbNb as usize);
-
-                // The left neighbour can belong to another slice, and 8.7.2.1's two-list
-                // derivation is the one to use whenever *either* macroblock uses two lists: a B
-                // neighbour of a P macroblock goes through the B routine too, while a B neighbour
-                // that predicts from list 0 alone stays on the one-list routine.
-                let val = if IS_INTRA(uiMbType) {
-                    0x04040404u32
-                } else if bBSlice || MbUsesList1(pDec, iMbNb) {
-                    DeblockingBSliceBsMarginalMBAvcbase(pCurDqLayer, pDec, 0, iMbNb, iMbXyIndex)
+                if IS_INTRA(uiMbType) {
+                    0x0404_0404u32
                 } else {
-                    DeblockingBsMarginalMBAvcbase(pCurDqLayer, pDec, 0, iMbNb, iMbXyIndex)
-                };
-                nBS[0][0] = val.to_ne_bytes();
-            }
+                    let same_p = iMbNb >= same_slice_p_base;
+                    if !same_p && (bBSlice || MbUsesList1(pDec, iMbNb)) {
+                        let uniform_both = IS_INTER_16x16(iCurMbType) && IS_INTER_16x16(uiMbType);
+                        bs_marginal_b_inner::<0>(pCurDqLayer, pDec, iMbNb as usize, mb_xy, uniform_both)
+                    } else {
+                        let uniform_nb = IS_INTER_16x16(uiMbType) || (same_p && IS_SKIP(uiMbType));
+                        bs_marginal_p_inner::<0>(pCurDqLayer, pDec, iMbNb as usize, mb_xy, uniform_curr && uniform_nb)
+                    }
+                }
+            } else {
+                0
+            };
 
-            if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
+            let bs_h0 = if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
                 let iMbNb = iMbXyIndex - pCurDqLayer.iMbWidth;
                 let uiMbType = *pDec.pMbType.get(iMbNb as usize);
-
-                // As for the left edge above.
-                let val = if IS_INTRA(uiMbType) {
-                    0x04040404u32
-                } else if bBSlice || MbUsesList1(pDec, iMbNb) {
-                    DeblockingBSliceBsMarginalMBAvcbase(pCurDqLayer, pDec, 1, iMbNb, iMbXyIndex)
+                if IS_INTRA(uiMbType) {
+                    0x0404_0404u32
                 } else {
-                    DeblockingBsMarginalMBAvcbase(pCurDqLayer, pDec, 1, iMbNb, iMbXyIndex)
-                };
-                nBS[1][0] = val.to_ne_bytes();
-            }
-
-            // The skip short-cut (all internal edges bS = 0) holds for P_Skip, one 16x16
-            // partition with one motion vector, but not for B_Skip, whose four 8x8 quadrants
-            // inherit direct motion that can differ per 8x8 or per 4x4; 8.7.2.1 derives bS from
-            // that motion, so a B_Skip falls through to `DeblockingBSliceBSInsideMBNormal`.
-            if IS_SKIP(iCurMbType) && !bBSlice {
-                // Internal edges remain zero.
-            } else if IS_INTER_16x16(iCurMbType) {
-                let is_8x8 = *pCurDqLayer
-                    .grid
-                    .transform_size8x8_flag
-                    .get(pCurDqLayer.iMbXyIndex as usize);
-                if !is_8x8 {
-                    DeblockingBSInsideMBAvsbase(GetPNzc(pCurDqLayer, iMbXyIndex), &mut nBS, 1);
-                } else {
-                    DeblockingBSInsideMBAvsbase8x8(GetPNzc(pCurDqLayer, iMbXyIndex), &mut nBS, 1);
+                    let same_p = iMbNb >= same_slice_p_base;
+                    if !same_p && (bBSlice || MbUsesList1(pDec, iMbNb)) {
+                        let uniform_both = IS_INTER_16x16(iCurMbType) && IS_INTER_16x16(uiMbType);
+                        bs_marginal_b_inner::<1>(pCurDqLayer, pDec, iMbNb as usize, mb_xy, uniform_both)
+                    } else {
+                        let uniform_nb = IS_INTER_16x16(uiMbType) || (same_p && IS_SKIP(uiMbType));
+                        bs_marginal_p_inner::<1>(pCurDqLayer, pDec, iMbNb as usize, mb_xy, uniform_curr && uniform_nb)
+                    }
                 }
-            } else if bBSlice {
-                DeblockingBSliceBSInsideMBNormal(
-                    pFilter,
-                    pCurDqLayer,
-                    pDec,
-                    &mut nBS,
-                    GetPNzc(pCurDqLayer, iMbXyIndex),
-                    iMbXyIndex,
-                );
             } else {
-                DeblockingBSInsideMBNormal(
+                0
+            };
+
+            let ([bs_v1, bs_v2, bs_v3], [bs_h1, bs_h2, bs_h3]) = if IS_SKIP(iCurMbType) && !bBSlice {
+                ([0; 3], [0; 3])
+            } else if IS_INTER_16x16(iCurMbType) {
+                let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(mb_xy);
+                bs_inside_16x16_u32(pCurDqLayer.grid.nzc.get(mb_xy), is_8x8)
+            } else if bBSlice {
+                bs_inside_normal_b_u32(
                     pFilter,
                     pCurDqLayer,
                     pDec,
-                    &mut nBS,
-                    GetPNzc(pCurDqLayer, iMbXyIndex),
-                    iMbXyIndex,
-                );
-            }
+                    pCurDqLayer.grid.nzc.get(mb_xy),
+                    mb_xy,
+                    use_recorded_refs,
+                )
+            } else {
+                bs_inside_normal_p_u32(
+                    pFilter,
+                    pCurDqLayer,
+                    pDec,
+                    pCurDqLayer.grid.nzc.get(mb_xy),
+                    mb_xy,
+                    use_recorded_refs,
+                )
+            };
 
-            DeblockingInterMb(pCurDqLayer, pDec, pFilter, &nBS, iBoundryFlag);
+            deblocking_inter_mb_u32(
+                pCurDqLayer,
+                pDec,
+                pFilter,
+                [bs_v0, bs_v1, bs_v2, bs_v3],
+                [bs_h0, bs_h1, bs_h2, bs_h3],
+            );
         }
     }
+}
+
+pub fn WelsDeblockingMb(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pFilter: &mut SDeblockingFilter,
+    iBoundryFlag: i32,
+) {
+    wels_deblocking_mb_inner(pCurDqLayer, pDec, pFilter, iBoundryFlag, i32::MAX, false);
 }
 
 // Slice-Level In-Loop Deblocking Filter Pipelines
@@ -2010,6 +1613,14 @@ pub fn WelsDeblockingFilterSlice(
 
     if iFilterIdc == 0 || iFilterIdc == 2 {
         iNextMbXyIndex = pSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
+        let b_slice = pSliceHeaderExt.sSliceHeader.eSliceType == EWelsSliceType::B_SLICE;
+        let same_slice_p_base = if !use_fmo && !b_slice {
+            iNextMbXyIndex
+        } else {
+            i32::MAX
+        };
+        let is_default_mb = pDeblockMb
+            .is_some_and(|f| std::ptr::fn_addr_eq(f, WelsDeblockingMb as PDeblockingFilterMbFunc));
         pCurDqLayer.iMbX = iNextMbXyIndex % iMbWidth;
         pCurDqLayer.iMbY = iNextMbXyIndex / iMbWidth;
         pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
@@ -2017,7 +1628,16 @@ pub fn WelsDeblockingFilterSlice(
         loop {
             iBoundryFlag = DeblockingAvailableNoInterlayer(pCurDqLayer, iFilterIdc);
 
-            if let Some(func) = pDeblockMb {
+            if is_default_mb {
+                wels_deblocking_mb_inner(
+                    pCurDqLayer,
+                    pDec,
+                    &mut pFilter,
+                    iBoundryFlag,
+                    same_slice_p_base,
+                    true,
+                );
+            } else if let Some(func) = pDeblockMb {
                 func(pCurDqLayer, pDec, &mut pFilter, iBoundryFlag);
             }
 

@@ -792,7 +792,7 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
         }
 
         if pCtx.pPicBuff.is_none() {
-            let Some(pool) = CreatePicBuff(
+            let Some(pool) = CreatePicBuffLazy(
                 crate::decoder::decoder_context::parse_only(&pCtx.pParam),
                 iPicBufSize,
                 iPicWidth,
@@ -825,14 +825,25 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
                     let Some(pool) = pCtx.pPicBuff.as_deref_mut() else {
                         return ERR_INFO_INVALID_PARAM;
                     };
-                    IncreasePicBuff(
-                        pool,
-                        parse_only,
-                        capacity,
-                        iPicWidth,
-                        iPicHeight,
-                        iPicBufSize,
-                    )
+                    if pool.is_lazy() {
+                        IncreasePicBuffLazy(
+                            pool,
+                            parse_only,
+                            capacity,
+                            iPicWidth,
+                            iPicHeight,
+                            iPicBufSize,
+                        )
+                    } else {
+                        IncreasePicBuff(
+                            pool,
+                            parse_only,
+                            capacity,
+                            iPicWidth,
+                            iPicHeight,
+                            iPicBufSize,
+                        )
+                    }
                 } else {
                     DecreasePicBuff(pCtx, capacity, iPicWidth, iPicHeight, iPicBufSize)
                 };
@@ -915,7 +926,11 @@ use crate::decoder::nalu::{
     CheckAccessUnitBoundaryExt, IS_PARAM_SETS_NALS, ParseNonVclNal, ResetFmoList,
 };
 use crate::decoder::parse_mb_syn_cavlc::InitVlcTable;
-use crate::decoder::pic_queue::{CreatePicBuff, DecreasePicBuff, IncreasePicBuff};
+use crate::decoder::pic_queue::{
+    CreatePicBuffLazy, DecreasePicBuff, IncreasePicBuff, IncreasePicBuffLazy,
+};
+#[cfg(test)]
+use crate::decoder::pic_queue::CreatePicBuff;
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither. The
 /// kernels share their names with the scalars in this module, so the module qualifier

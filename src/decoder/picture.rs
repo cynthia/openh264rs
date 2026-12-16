@@ -128,6 +128,14 @@ pub struct SPicture {
     /// to fill a `frame_num` gap (ITU-T H.264 8.2.5.2).
     pub bIsNonExisting: bool,
 
+    /// `true` when every macroblock slot in `pRefIndex[LIST_1]` holds `REF_NOT_IN_LIST`
+    /// and every slot in `pMv[LIST_1]` holds `[0; MV_A]`, so P-slices can skip clearing it.
+    pub bList1Clean: bool,
+
+    /// `true` once a B-slice has begun writing into this picture since it was last leased
+    /// from the pool, preventing a later P-slice in the same picture from bulk-clearing L1.
+    pub bList1WrittenCurPic: bool,
+
     // =========================================================================
     // Scalable Video Coding (SVC) & Identification Tags
     // =========================================================================
@@ -237,6 +245,8 @@ impl Default for SPicture {
             pSetUnRef: None,
             bIsComplete: false,
             bIsNonExisting: false,
+            bList1Clean: false,
+            bList1WrittenCurPic: true,
             uiTemporalId: 0,
             uiSpatialId: 0,
             uiQualityId: 0,
@@ -285,6 +295,7 @@ impl SPicture {
             ],
             // `pic_queue.cpp:128-131`.
             pRefPicture: [MbArray::new(dims, [None; 4]), MbArray::new(dims, [None; 4])],
+            bList1WrittenCurPic: false,
             ..Default::default()
         }
     }

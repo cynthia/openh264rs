@@ -7,8 +7,13 @@
 
 use super::lanes::{ld8_i16, ld16, st8_i16, st16};
 use super::sse2_token;
-use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples, SampleCursor};
-use crate::simd::{simd_entry, tokens::Sse2Token};
+use crate::safe::plane::{
+    BlockRows, PlaneCursor, PlaneCursorMut, PlaneSpanMut, RefSamples, SampleCursor,
+};
+use crate::simd::{
+    simd_entry,
+    tokens::{Avx2Token, Sse2Token},
+};
 use core::arch::x86_64::*;
 
 // ============================================================================
@@ -193,6 +198,286 @@ fn idct_col_butterfly_i32(
     (res0, res1, res2, res3)
 }
 
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_quad_masked_avx2(rs: &[i16; 64], mask: u8) -> (__m256i, __m256i, __m256i, __m256i) {
+    let mv = _mm256_set1_epi32(mask as i32);
+    let bl_bits = _mm256_setr_epi32(1, 1, 1, 1, 4, 4, 4, 4);
+    let br_bits = _mm256_setr_epi32(2, 2, 2, 2, 8, 8, 8, 8);
+    let ml = _mm256_cmpeq_epi32(_mm256_and_si256(mv, bl_bits), bl_bits);
+    let mr = _mm256_cmpeq_epi32(_mm256_and_si256(mv, br_bits), br_bits);
+    let l01 = _mm256_and_si256(
+        _mm256_set_m128i(ld8_i16(&rs[32..40]), ld8_i16(&rs[0..8])),
+        ml,
+    );
+    let l23 = _mm256_and_si256(
+        _mm256_set_m128i(ld8_i16(&rs[40..48]), ld8_i16(&rs[8..16])),
+        ml,
+    );
+    let r01 = _mm256_and_si256(
+        _mm256_set_m128i(ld8_i16(&rs[48..56]), ld8_i16(&rs[16..24])),
+        mr,
+    );
+    let r23 = _mm256_and_si256(
+        _mm256_set_m128i(ld8_i16(&rs[56..64]), ld8_i16(&rs[24..32])),
+        mr,
+    );
+    (l01, l23, r01, r23)
+}
+
+/// 8-column vertical 4-point IDCT pass in 256-bit `i32` lanes (required to avoid 16-bit wrap
+/// before rounding and `>> 6`, matching `idct_res_add_pred_c`). Adds `+32` once to `s0`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_col_butterfly_i32_avx2(g0: __m128i, g1: __m128i, g2: __m128i, g3: __m128i) -> [__m128i; 4] {
+    let s0 = _mm256_add_epi32(_mm256_cvtepi16_epi32(g0), _mm256_set1_epi32(32));
+    let s4 = _mm256_cvtepi16_epi32(g1);
+    let s8 = _mm256_cvtepi16_epi32(g2);
+    let s12 = _mm256_cvtepi16_epi32(g3);
+
+    let t1a = _mm256_add_epi32(s0, s8);
+    let t2a = _mm256_add_epi32(s4, _mm256_srai_epi32::<1>(s12));
+    let r0 = _mm256_srai_epi32::<6>(_mm256_add_epi32(t1a, t2a));
+    let r3 = _mm256_srai_epi32::<6>(_mm256_sub_epi32(t1a, t2a));
+
+    let t1b = _mm256_sub_epi32(s0, s8);
+    let t2b = _mm256_sub_epi32(_mm256_srai_epi32::<1>(s4), s12);
+    let r1 = _mm256_srai_epi32::<6>(_mm256_add_epi32(t1b, t2b));
+    let r2 = _mm256_srai_epi32::<6>(_mm256_sub_epi32(t1b, t2b));
+
+    let pack =
+        |v: __m256i| _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    [pack(r0), pack(r1), pack(r2), pack(r3)]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn add_res_4x8_avx2(s: &mut PlaneSpanMut<'_>, rows: [__m128i; 4]) {
+    let r0 = s.row_mut::<8>(0, 0);
+    let s0 = _mm_add_epi16(
+        _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_ne_bytes(*r0))),
+        rows[0],
+    );
+    *r0 = _mm_cvtsi128_si64(_mm_packus_epi16(s0, s0)).to_ne_bytes();
+
+    let r1 = s.row_mut::<8>(1, 0);
+    let s1 = _mm_add_epi16(
+        _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_ne_bytes(*r1))),
+        rows[1],
+    );
+    *r1 = _mm_cvtsi128_si64(_mm_packus_epi16(s1, s1)).to_ne_bytes();
+
+    let r2 = s.row_mut::<8>(2, 0);
+    let s2 = _mm_add_epi16(
+        _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_ne_bytes(*r2))),
+        rows[2],
+    );
+    *r2 = _mm_cvtsi128_si64(_mm_packus_epi16(s2, s2)).to_ne_bytes();
+
+    let r3 = s.row_mut::<8>(3, 0);
+    let s3 = _mm_add_epi16(
+        _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_ne_bytes(*r3))),
+        rows[3],
+    );
+    *r3 = _mm_cvtsi128_si64(_mm_packus_epi16(s3, s3)).to_ne_bytes();
+}
+
+/// Branchless 4-block AVX2 body of `idct_four_res_add_pred` (caller guarantees `stride >= 8`).
+/// Runs all four 4x4 horizontal passes concurrently (top pair in low 128-bit lane, bottom pair
+/// in high 128-bit lane) with inactive sub-blocks masked to zero so adding residuals leaves
+/// inactive prediction samples unchanged with zero per-block branch mispredictions.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_four_active_avx2_impl(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], mask: u8) {
+    let (l01, l23, r01, r23) = load_quad_masked_avx2(rs, mask);
+
+    // Transpose each 4x4 block in-lane into columns `c0..c3` (12 unpacks instead of 16).
+    let la0 = _mm256_unpacklo_epi16(l01, l23);
+    let la1 = _mm256_unpackhi_epi16(l01, l23);
+    let lc01 = _mm256_unpacklo_epi16(la0, la1);
+    let lc23 = _mm256_unpackhi_epi16(la0, la1);
+
+    let ra0 = _mm256_unpacklo_epi16(r01, r23);
+    let ra1 = _mm256_unpackhi_epi16(r01, r23);
+    let rc01 = _mm256_unpacklo_epi16(ra0, ra1);
+    let rc23 = _mm256_unpackhi_epi16(ra0, ra1);
+
+    let c0 = _mm256_unpacklo_epi64(lc01, rc01);
+    let c1 = _mm256_unpackhi_epi64(lc01, rc01);
+    let c2 = _mm256_unpacklo_epi64(lc23, rc23);
+    let c3 = _mm256_unpackhi_epi64(lc23, rc23);
+
+    // Horizontal 1D IDCT butterfly (wrapping i16, matching `idct_res_add_pred_c`).
+    let t0 = _mm256_add_epi16(c0, c2);
+    let t1 = _mm256_sub_epi16(c0, c2);
+    let t2 = _mm256_sub_epi16(_mm256_srai_epi16::<1>(c1), c3);
+    let t3 = _mm256_add_epi16(c1, _mm256_srai_epi16::<1>(c3));
+
+    let s0 = _mm256_add_epi16(t0, t3);
+    let s1 = _mm256_add_epi16(t1, t2);
+    let s2 = _mm256_sub_epi16(t1, t2);
+    let s3 = _mm256_sub_epi16(t0, t3);
+
+    // Transpose back in-lane so `g0..g3` hold rows 0..3 as `[left 4 | right 4]`.
+    let p0 = _mm256_unpacklo_epi16(s0, s1);
+    let p1 = _mm256_unpackhi_epi16(s0, s1);
+    let p2 = _mm256_unpacklo_epi16(s2, s3);
+    let p3 = _mm256_unpackhi_epi16(s2, s3);
+
+    let q0 = _mm256_unpacklo_epi32(p0, p2);
+    let q1 = _mm256_unpackhi_epi32(p0, p2);
+    let q2 = _mm256_unpacklo_epi32(p1, p3);
+    let q3 = _mm256_unpackhi_epi32(p1, p3);
+
+    let g0 = _mm256_unpacklo_epi64(q0, q2);
+    let g1 = _mm256_unpackhi_epi64(q0, q2);
+    let g2 = _mm256_unpacklo_epi64(q1, q3);
+    let g3 = _mm256_unpackhi_epi64(q1, q3);
+
+    let mut span = pred.span_mut::<8, 8>(0, 0);
+    let top_rows = idct_col_butterfly_i32_avx2(
+        _mm256_castsi256_si128(g0),
+        _mm256_castsi256_si128(g1),
+        _mm256_castsi256_si128(g2),
+        _mm256_castsi256_si128(g3),
+    );
+    let mut top = span.window_mut::<8>(0, 4);
+    add_res_4x8_avx2(&mut top, top_rows);
+
+    let bot_rows = idct_col_butterfly_i32_avx2(
+        _mm256_extracti128_si256::<1>(g0),
+        _mm256_extracti128_si256::<1>(g1),
+        _mm256_extracti128_si256::<1>(g2),
+        _mm256_extracti128_si256::<1>(g3),
+    );
+    let mut bot = span.window_mut::<8>(4, 4);
+    add_res_4x8_avx2(&mut bot, bot_rows);
+}
+
+/// Branchless DC-only AVX2 fast path when all four `nzc` entries are zero (chroma `cbp == 1`
+/// or I16x16 DC-only). Verifies active AC lanes are zero with `vptest` so stale AC bytes in
+/// synthetic inputs fall back bit-exactly to `idct_four_active_avx2`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_four_dc_only_avx2_impl(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 64],
+    mask: u8,
+    token: Avx2Token,
+) {
+    let (l01, l23, r01, r23) = load_quad_masked_avx2(rs, mask);
+    let ac_or = _mm256_or_si256(
+        _mm256_or_si256(_mm256_srli_si256::<2>(l01), l23),
+        _mm256_or_si256(_mm256_srli_si256::<2>(r01), r23),
+    );
+    if _mm256_testz_si256(ac_or, ac_or) == 0 {
+        idct_four_active_avx2(pred, rs, mask, token);
+        return;
+    }
+    // Every `nzc` entry is zero, so inactive sub-blocks already have `rs[k << 4] == 0`.
+    let d0 = ((rs[0] as i32 + 32) >> 6) as i16;
+    let d1 = ((rs[16] as i32 + 32) >> 6) as i16;
+    let d2 = ((rs[32] as i32 + 32) >> 6) as i16;
+    let d3 = ((rs[48] as i32 + 32) >> 6) as i16;
+    let top_dc = _mm_set_epi16(d1, d1, d1, d1, d0, d0, d0, d0);
+    let bot_dc = _mm_set_epi16(d3, d3, d3, d3, d2, d2, d2, d2);
+    let mut span = pred.span_mut::<8, 8>(0, 0);
+    let mut top = span.window_mut::<8>(0, 4);
+    add_res_4x8_avx2(&mut top, [top_dc; 4]);
+    let mut bot = span.window_mut::<8>(4, 4);
+    add_res_4x8_avx2(&mut bot, [bot_dc; 4]);
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn compute_idct_residuals_pair_masked_sse2(
+    pair: &[i16; 32],
+    pair_mask: u8,
+) -> [__m128i; 4] {
+    let m = pair_mask as i32;
+    let ml = _mm_set1_epi32(-(m & 1));
+    let mr = _mm_set1_epi32(-((m >> 1) & 1));
+    let l01 = _mm_and_si128(ld8_i16(&pair[0..8]), ml);
+    let l23 = _mm_and_si128(ld8_i16(&pair[8..16]), ml);
+    let r01 = _mm_and_si128(ld8_i16(&pair[16..24]), mr);
+    let r23 = _mm_and_si128(ld8_i16(&pair[24..32]), mr);
+
+    let la0 = _mm_unpacklo_epi16(l01, l23);
+    let la1 = _mm_unpackhi_epi16(l01, l23);
+    let lc01 = _mm_unpacklo_epi16(la0, la1);
+    let lc23 = _mm_unpackhi_epi16(la0, la1);
+    let ra0 = _mm_unpacklo_epi16(r01, r23);
+    let ra1 = _mm_unpackhi_epi16(r01, r23);
+    let rc01 = _mm_unpacklo_epi16(ra0, ra1);
+    let rc23 = _mm_unpackhi_epi16(ra0, ra1);
+
+    let c0 = _mm_unpacklo_epi64(lc01, rc01);
+    let c1 = _mm_unpackhi_epi64(lc01, rc01);
+    let c2 = _mm_unpacklo_epi64(lc23, rc23);
+    let c3 = _mm_unpackhi_epi64(lc23, rc23);
+
+    let t0 = _mm_add_epi16(c0, c2);
+    let t1 = _mm_sub_epi16(c0, c2);
+    let t2 = _mm_sub_epi16(_mm_srai_epi16::<1>(c1), c3);
+    let t3 = _mm_add_epi16(c1, _mm_srai_epi16::<1>(c3));
+
+    let s0 = _mm_add_epi16(t0, t3);
+    let s1 = _mm_add_epi16(t1, t2);
+    let s2 = _mm_sub_epi16(t1, t2);
+    let s3 = _mm_sub_epi16(t0, t3);
+
+    let (g0, g1, g2, g3) = transpose8(s0, s1, s2, s3);
+
+    let (l_res0, l_res1, l_res2, l_res3) = idct_col_butterfly_i32(
+        _mm_srai_epi32::<16>(_mm_unpacklo_epi16(g0, g0)),
+        _mm_srai_epi32::<16>(_mm_unpacklo_epi16(g1, g1)),
+        _mm_srai_epi32::<16>(_mm_unpacklo_epi16(g2, g2)),
+        _mm_srai_epi32::<16>(_mm_unpacklo_epi16(g3, g3)),
+    );
+    let (r_res0, r_res1, r_res2, r_res3) = idct_col_butterfly_i32(
+        _mm_srai_epi32::<16>(_mm_unpackhi_epi16(g0, g0)),
+        _mm_srai_epi32::<16>(_mm_unpackhi_epi16(g1, g1)),
+        _mm_srai_epi32::<16>(_mm_unpackhi_epi16(g2, g2)),
+        _mm_srai_epi32::<16>(_mm_unpackhi_epi16(g3, g3)),
+    );
+
+    [
+        _mm_packs_epi32(l_res0, r_res0),
+        _mm_packs_epi32(l_res1, r_res1),
+        _mm_packs_epi32(l_res2, r_res2),
+        _mm_packs_epi32(l_res3, r_res3),
+    ]
+}
+
+#[cold]
+#[inline(never)]
+fn idct_four_res_add_pred_narrow(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 64],
+    nzc: &[i8; 6],
+) {
+    crate::decoder::decode_mb_aux::idct_four_res_add_pred_c(pred, rs, nzc);
+}
+
+#[cold]
+#[inline(never)]
+fn idct_four_res_add_pred_fallback(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 64],
+    mask: u8,
+    all_nzc_zero: bool,
+) {
+    if let Some(token) = Avx2Token::try_new_enabled() {
+        if all_nzc_zero {
+            idct_four_dc_only_avx2(pred, rs, mask, token);
+        } else {
+            idct_four_active_avx2(pred, rs, mask, token);
+        }
+    } else {
+        idct_four_active_sse2(pred, rs, mask, sse2_token());
+    }
+}
+
 /// Computes the 4x4 IDCT residual vectors for 4 rows using baseline SSE2.
 macro_rules! compute_idct_residuals {
     ($dct:expr) => {{
@@ -287,6 +572,92 @@ macro_rules! compute_idct_residuals_two {
     }};
 }
 
+#[target_feature(enable = "sse2")]
+#[inline]
+fn transpose8x8_i16(r: [__m128i; 8]) -> [__m128i; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = r;
+    let t0 = _mm_unpacklo_epi16(r0, r1);
+    let t4 = _mm_unpackhi_epi16(r0, r1);
+    let t1 = _mm_unpacklo_epi16(r2, r3);
+    let t5 = _mm_unpackhi_epi16(r2, r3);
+    let u0 = _mm_unpacklo_epi32(t0, t1);
+    let u1 = _mm_unpackhi_epi32(t0, t1);
+    let u4 = _mm_unpacklo_epi32(t4, t5);
+    let u5 = _mm_unpackhi_epi32(t4, t5);
+
+    let t2 = _mm_unpacklo_epi16(r4, r5);
+    let t6 = _mm_unpackhi_epi16(r4, r5);
+    let t3 = _mm_unpacklo_epi16(r6, r7);
+    let t7 = _mm_unpackhi_epi16(r6, r7);
+    let u2 = _mm_unpacklo_epi32(t2, t3);
+    let u3 = _mm_unpackhi_epi32(t2, t3);
+    let u6 = _mm_unpacklo_epi32(t6, t7);
+    let u7 = _mm_unpackhi_epi32(t6, t7);
+
+    [
+        _mm_unpacklo_epi64(u0, u2),
+        _mm_unpackhi_epi64(u0, u2),
+        _mm_unpacklo_epi64(u1, u3),
+        _mm_unpackhi_epi64(u1, u3),
+        _mm_unpacklo_epi64(u4, u6),
+        _mm_unpackhi_epi64(u4, u6),
+        _mm_unpacklo_epi64(u5, u7),
+        _mm_unpackhi_epi64(u5, u7),
+    ]
+}
+
+/// 8-point 1D H.264 inverse integer DCT butterfly across 8 parallel `i16` lanes.
+/// Every intermediate sum/difference wraps modulo `2^16` and every shift acts on an
+/// already-narrowed `i16`, matching `idct_res_add_pred8x8_c` bit-for-bit.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn idct8_1d_i16(p: [__m128i; 8]) -> [__m128i; 8] {
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = p;
+
+    let e0 = _mm_add_epi16(p0, p4);
+    let e1 = _mm_sub_epi16(p0, p4);
+    let e2 = _mm_sub_epi16(p6, _mm_srai_epi16::<1>(p2));
+    let e3 = _mm_add_epi16(p2, _mm_srai_epi16::<1>(p6));
+
+    let b0 = _mm_add_epi16(e0, e3);
+    let b6 = _mm_sub_epi16(e0, e3);
+    let b2 = _mm_sub_epi16(e1, e2);
+    let b4 = _mm_add_epi16(e1, e2);
+
+    let a0 = _mm_sub_epi16(
+        _mm_sub_epi16(p5, p3),
+        _mm_add_epi16(p7, _mm_srai_epi16::<1>(p7)),
+    );
+    let a1 = _mm_sub_epi16(
+        _mm_add_epi16(p1, p7),
+        _mm_add_epi16(p3, _mm_srai_epi16::<1>(p3)),
+    );
+    let a2 = _mm_add_epi16(
+        _mm_sub_epi16(p7, p1),
+        _mm_add_epi16(p5, _mm_srai_epi16::<1>(p5)),
+    );
+    let a3 = _mm_add_epi16(
+        _mm_add_epi16(p3, p5),
+        _mm_add_epi16(p1, _mm_srai_epi16::<1>(p1)),
+    );
+
+    let b1 = _mm_add_epi16(a0, _mm_srai_epi16::<2>(a3));
+    let b7 = _mm_sub_epi16(a3, _mm_srai_epi16::<2>(a0));
+    let b3 = _mm_add_epi16(a1, _mm_srai_epi16::<2>(a2));
+    let b5 = _mm_sub_epi16(a2, _mm_srai_epi16::<2>(a1));
+
+    [
+        _mm_add_epi16(b0, b7),
+        _mm_sub_epi16(b2, b5),
+        _mm_add_epi16(b4, b3),
+        _mm_add_epi16(b6, b1),
+        _mm_sub_epi16(b6, b1),
+        _mm_sub_epi16(b4, b3),
+        _mm_add_epi16(b2, b5),
+        _mm_sub_epi16(b0, b7),
+    ]
+}
+
 simd_entry! {
     #[target_feature(enable = "sse2")]
     fn dct_4x4_sse2<A: SampleCursor, B: SampleCursor>(
@@ -372,6 +743,84 @@ simd_entry! {
         for (dy, res) in [res0, res1, res2, res3].into_iter().enumerate() {
             let row = s.row_mut::<4>(dy, 0);
             *row = add_res_and_clip(*row, res);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn idct_four_active_avx2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        mask: u8,
+        _token: Avx2Token,
+    ) {
+        idct_four_active_avx2_impl(pred, rs, mask);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn idct_four_dc_only_avx2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        mask: u8,
+        token: Avx2Token,
+    ) {
+        idct_four_dc_only_avx2_impl(pred, rs, mask, token);
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn idct_four_active_sse2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        mask: u8,
+        _token: Sse2Token,
+    ) {
+        let mut span = pred.span_mut::<8, 8>(0, 0);
+        if (mask & 3) != 0 {
+            let pair: &[i16; 32] = rs[0..32].first_chunk::<32>().unwrap();
+            let rows = compute_idct_residuals_pair_masked_sse2(pair, mask & 3);
+            let mut top = span.window_mut::<8>(0, 4);
+            for (dy, res) in rows.into_iter().enumerate() {
+                let row = top.row_mut::<8>(dy, 0);
+                *row = add_res_and_clip8(*row, res);
+            }
+        }
+        if (mask >> 2) != 0 {
+            let pair: &[i16; 32] = rs[32..64].first_chunk::<32>().unwrap();
+            let rows = compute_idct_residuals_pair_masked_sse2(pair, mask >> 2);
+            let mut bot = span.window_mut::<8>(4, 4);
+            for (dy, res) in rows.into_iter().enumerate() {
+                let row = bot.row_mut::<8>(dy, 0);
+                *row = add_res_and_clip8(*row, res);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn idct_res_add_pred8x8_sse2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        _token: Sse2Token,
+    ) {
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+        let rows = [
+            ld8_i16(&rs[0..8]),
+            ld8_i16(&rs[8..16]),
+            ld8_i16(&rs[16..24]),
+            ld8_i16(&rs[24..32]),
+            ld8_i16(&rs[32..40]),
+            ld8_i16(&rs[40..48]),
+            ld8_i16(&rs[48..56]),
+            ld8_i16(&rs[56..64]),
+        ];
+        let tmp_t = idct8_1d_i16(transpose8x8_i16(rows));
+        let out = idct8_1d_i16(transpose8x8_i16(tmp_t));
+
+        // Saturating `+32` matches `(32 + v as i32) >> 6` after clamping to `[0, 255]`:
+        // `32736..=32767` saturate to `32767 >> 6 = 511`, which still clips to `255`.
+        let round32 = _mm_set1_epi16(32);
+        for (y, v) in out.into_iter().enumerate() {
+            let res = _mm_srai_epi16::<6>(_mm_adds_epi16(v, round32));
+            let row = s.row_mut::<8>(y, 0);
+            *row = add_res_and_clip8(*row, res);
         }
     }
 
@@ -486,6 +935,49 @@ pub fn dct_four_4x4<A: SampleCursor, B: SampleCursor>(dct: &mut [i16; 64], pix1:
 #[inline(always)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     idct_res_add_pred_sse2(pred, rs, sse2_token());
+}
+
+/// Four 4x4 inverse integer DCTs forming an 8x8 quadrant, skipped per `nzc`/DC, using
+/// branchless AVX2 with an SSE2 fallback.
+///
+/// C++: `IdctFourResAddPred_sse2`.
+#[inline(always)]
+pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    let n0 = nzc[0];
+    let mut n_or = n0;
+    let mut mask = ((n0 as u8 as u16 | rs[0] as u16) != 0) as u8;
+    let n1 = nzc[1];
+    n_or |= n1;
+    mask |= (((n1 as u8 as u16 | rs[16] as u16) != 0) as u8) << 1;
+    let n4 = nzc[4];
+    n_or |= n4;
+    mask |= (((n4 as u8 as u16 | rs[32] as u16) != 0) as u8) << 2;
+    let n5 = nzc[5];
+    n_or |= n5;
+    mask |= (((n5 as u8 as u16 | rs[48] as u16) != 0) as u8) << 3;
+    if mask == 0 {
+        return;
+    }
+    if pred.stride() < 8 {
+        idct_four_res_add_pred_narrow(pred, rs, nzc);
+        return;
+    }
+    let all_nzc_zero = n_or == 0;
+    if let Some(token) = Avx2Token::try_fast_enabled() {
+        if all_nzc_zero {
+            idct_four_dc_only_avx2(pred, rs, mask, token);
+        } else {
+            idct_four_active_avx2(pred, rs, mask, token);
+        }
+    } else {
+        idct_four_res_add_pred_fallback(pred, rs, mask, all_nzc_zero);
+    }
+}
+
+/// 8x8 inverse integer DCT of `rs`, added to `pred` and saturated to `[0, 255]` in place.
+#[inline(always)]
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    idct_res_add_pred8x8_sse2(pred, rs, sse2_token());
 }
 
 /// 4x4 IDCT with separate source prediction cursor.
@@ -836,5 +1328,44 @@ mod tests {
         idct_t4_rec_on_mb_in_place(&mut pb.cursor_mut(4, 6), &dct);
 
         assert_eq!(pa.as_slice(), pb.as_slice());
+    }
+
+    #[test]
+    fn test_idct_four_active_sse2_parity() {
+        let mut seed = 0x55ee_2200_1234_5678u64;
+        for mask in 1u8..16 {
+            for &stride in &[8usize, 13, 64] {
+                let mut rs = [0i16; 64];
+                for c in &mut rs {
+                    *c = lcg_i16(&mut seed);
+                }
+                let mut nzc = [0i8; 6];
+                for (k, &idx) in [0usize, 1, 4, 5].iter().enumerate() {
+                    if (mask & (1 << k)) != 0 {
+                        nzc[idx] = 1;
+                    } else {
+                        rs[k << 4] = 0; // keep stale AC in rs[k*16+1..]
+                    }
+                }
+                let mut want = vec![0u8; 64 * 16];
+                for b in &mut want {
+                    *b = lcg(&mut seed);
+                }
+                let mut got = want.clone();
+                let center = 2 * stride + 3;
+                crate::decoder::decode_mb_aux::idct_four_res_add_pred_c(
+                    &mut PlaneCursorMut::new(&mut want, center, stride),
+                    &rs,
+                    &nzc,
+                );
+                idct_four_active_sse2(
+                    &mut PlaneCursorMut::new(&mut got, center, stride),
+                    &rs,
+                    mask,
+                    sse2_token(),
+                );
+                assert_eq!(want, got, "sse2 fallback mismatch mask={mask:#x} stride={stride}");
+            }
+        }
     }
 }

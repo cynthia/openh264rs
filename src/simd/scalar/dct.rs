@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 //! Scalar forwards for the `dct` kernels.
 
-use crate::decoder::decode_mb_aux::idct_res_add_pred_c;
+use crate::decoder::decode_mb_aux::{
+    idct_four_res_add_pred_c, idct_res_add_pred_c, idct_res_add_pred8x8_c,
+};
 use crate::encoder::decode_mb_aux::{
     idct_four_t4_rec_c, idct_four_t4_rec_in_place_c, idct_rec_i16x16_dc_c, idct_t4_rec_c,
     idct_t4_rec_on_mb_in_place_c,
@@ -25,6 +27,16 @@ pub fn dct_four_4x4<A: SampleCursor, B: SampleCursor>(dct: &mut [i16; 64], pix1:
 #[inline(always)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     idct_res_add_pred_c(pred, rs)
+}
+
+#[inline(always)]
+pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    idct_four_res_add_pred_c(pred, rs, nzc)
+}
+
+#[inline(always)]
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    idct_res_add_pred8x8_c(pred, rs)
 }
 
 #[inline(always)]

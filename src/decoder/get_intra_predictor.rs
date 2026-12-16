@@ -37,7 +37,7 @@
  * intra prediction algorithms according to ITU-T H.264 / ISO/IEC 14496-10.
  */
 
-use crate::safe::plane::{PlaneCursorMut, RefSamples};
+use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples};
 
 pub use crate::common::macros::WelsClip1;
 
@@ -64,48 +64,149 @@ fn top8(pred: &PlaneCursorMut<'_>) -> [u8; 8] {
     pred.row_n(-1, 0)
 }
 
+/// Walks `H` destination rows (`4`, `8`, or `16`) of a `W`-wide block via one
+/// `span_mut` cut and binary 4-row `window_mut` splits so LLVM folds away every
+/// per-row bounds check.
+macro_rules! walk_dst {
+    ($pred:expr, $W:expr, $H:expr, |$y:ident, $out:ident| $body:block) => {{
+        let mut d = $pred.span_mut::<$W, $H>(0, 0);
+        if $H == 16 {
+            {
+                let mut h0 = d.window_mut::<$W>(0, 8);
+                {
+                    let mut q = h0.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h0.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 4 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+            {
+                let mut h1 = d.window_mut::<$W>(8, 8);
+                {
+                    let mut q = h1.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = 8 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h1.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 12 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+        } else if $H == 8 {
+            {
+                let mut q = d.window_mut::<$W>(0, 4);
+                for i in 0..4 {
+                    let $y: usize = i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+            {
+                let mut q = d.window_mut::<$W>(4, 4);
+                for i in 0..4 {
+                    let $y: usize = 4 + i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+        } else {
+            for i in 0..$H {
+                let $y: usize = i;
+                let $out: &mut [u8; $W] = d.row_mut::<$W>(i, 0);
+                $body
+            }
+        }
+    }};
+}
+
+/// Reads `H` single-sample rows at `(dx0, dy0)` using one span check and binary
+/// 4-row `window` splits so LLVM emits zero `panic_fmt` stack frames.
+#[inline(always)]
+fn read_col1<const H: usize>(pred: &PlaneCursorMut<'_>, dy0: isize, dx0: isize) -> [u8; H] {
+    let span = pred.span::<1, H>(dy0, dx0);
+    let mut out = [0u8; H];
+    if H == 16 {
+        let h0 = span.window::<1>(0, 8);
+        let q0 = h0.window::<1>(0, 4);
+        let q1 = h0.window::<1>(4, 4);
+        let h1 = span.window::<1>(8, 8);
+        let q2 = h1.window::<1>(0, 4);
+        let q3 = h1.window::<1>(4, 4);
+        for i in 0..4 {
+            out[i] = q0.row::<1>(i, 0)[0];
+            out[4 + i] = q1.row::<1>(i, 0)[0];
+            out[8 + i] = q2.row::<1>(i, 0)[0];
+            out[12 + i] = q3.row::<1>(i, 0)[0];
+        }
+    } else if H == 8 {
+        let q0 = span.window::<1>(0, 4);
+        let q1 = span.window::<1>(4, 4);
+        for i in 0..4 {
+            out[i] = q0.row::<1>(i, 0)[0];
+            out[4 + i] = q1.row::<1>(i, 0)[0];
+        }
+    } else {
+        for (y, dst) in out.iter_mut().enumerate() {
+            *dst = span.row::<1>(y, 0)[0];
+        }
+    }
+    out
+}
+
 /// The four samples of the column left of a 4x4 block, `dy` in `0..4`.
-#[inline]
+#[inline(always)]
 fn left4(pred: &PlaneCursorMut<'_>) -> [u8; 4] {
-    [
-        pred.at(-1, 0),
-        pred.at(-1, 1),
-        pred.at(-1, 2),
-        pred.at(-1, 3),
-    ]
+    read_col1::<4>(pred, 0, -1)
 }
 
 /// Writes `rows[k]` of a 4x4 block from `list[off[k] .. off[k] + 4]`.
-#[inline]
+#[inline(always)]
 fn write4x4_windows(pred: &mut PlaneCursorMut<'_>, list: &[u8], off: [usize; 4]) {
+    let mut d = pred.span_mut::<4, 4>(0, 0);
     for (dy, &o) in off.iter().enumerate() {
-        pred.row_mut(dy as isize, 0, 4)
-            .copy_from_slice(&list[o..o + 4]);
+        d.row_mut::<4>(dy, 0).copy_from_slice(&list[o..o + 4]);
     }
 }
 
 /// Fills all four rows of a 4x4 block with `v`.
-#[inline]
+#[inline(always)]
 fn fill4x4(pred: &mut PlaneCursorMut<'_>, v: u8) {
-    for dy in 0..4 {
-        pred.row_mut(dy, 0, 4).fill(v);
-    }
+    walk_dst!(pred, 4, 4, |_y, out| {
+        *out = [v; 4];
+    });
 }
 
 /// C++: `WelsI4x4LumaPredV_c`, `codec/decoder/core/src/get_intra_predictor.cpp`.
 pub fn i4x4_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
     let top = top4(pred);
-    for dy in 0..4 {
-        pred.row_mut(dy, 0, 4).copy_from_slice(&top);
-    }
+    walk_dst!(pred, 4, 4, |_y, out| {
+        *out = top;
+    });
 }
 
 /// C++: `WelsI4x4LumaPredH_c`.
 pub fn i4x4_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
     let left = left4(pred);
-    for (dy, &v) in left.iter().enumerate() {
-        pred.row_mut(dy as isize, 0, 4).fill(v);
-    }
+    walk_dst!(pred, 4, 4, |y, out| {
+        *out = [left[y]; 4];
+    });
 }
 
 /// C++: `WelsI4x4LumaPredDc_c`.
@@ -367,53 +468,68 @@ fn tap2(a: u8, b: u8) -> u8 {
     ((a as u32 + b as u32 + 1) >> 1) as u8
 }
 
+/// Filters an 8-sample row `t` with optional top-left and top-right neighbours.
+#[inline(always)]
+fn filter_line8(s: &[u8; 8], prev: Option<u8>, next: Option<u8>) -> [u8; 8] {
+    [
+        match prev {
+            Some(p) => tap3(p, s[0], s[1]),
+            None => tap3_edge(s[0], s[1]),
+        },
+        tap3(s[0], s[1], s[2]),
+        tap3(s[1], s[2], s[3]),
+        tap3(s[2], s[3], s[4]),
+        tap3(s[3], s[4], s[5]),
+        tap3(s[4], s[5], s[6]),
+        tap3(s[5], s[6], s[7]),
+        match next {
+            Some(n) => tap3(s[6], s[7], n),
+            None => tap3_edge(s[7], s[6]),
+        },
+    ]
+}
+
 /// The eight filtered samples of the row above an 8x8 block.
 ///
 /// `tl_avail` decides whether the first sample may use the top-left corner;
 /// `tr_avail` whether the last may use `T8`, which is read only when `tr_avail`.
+#[inline]
 fn i8x8_filter_top8(pred: &PlaneCursorMut<'_>, tl_avail: bool, tr_avail: bool) -> [u8; 8] {
     let t: [u8; 8] = pred.row_n(-1, 0);
-    let mut f = [0u8; 8];
-    f[0] = if tl_avail {
-        tap3(pred.at(-1, -1), t[0], t[1])
-    } else {
-        tap3_edge(t[0], t[1])
-    };
-    for i in 1..7 {
-        f[i] = tap3(t[i - 1], t[i], t[i + 1]);
-    }
-    f[7] = if tr_avail {
-        tap3(t[6], t[7], pred.at(8, -1))
-    } else {
-        tap3_edge(t[7], t[6])
-    };
-    f
+    let prev = tl_avail.then(|| pred.at(-1, -1));
+    let next = tr_avail.then(|| pred.at(8, -1));
+    filter_line8(&t, prev, next)
 }
 
 /// The eight filtered samples of the column left of an 8x8 block.
+#[inline]
 fn i8x8_filter_left8(pred: &PlaneCursorMut<'_>, tl_avail: bool) -> [u8; 8] {
-    let l: [u8; 8] = std::array::from_fn(|i| pred.at(-1, i as isize));
-    let mut f = [0u8; 8];
-    f[0] = if tl_avail {
-        tap3(pred.at(-1, -1), l[0], l[1])
-    } else {
-        tap3_edge(l[0], l[1])
-    };
-    for i in 1..7 {
-        f[i] = tap3(l[i - 1], l[i], l[i + 1]);
-    }
-    f[7] = tap3_edge(l[7], l[6]);
-    f
+    let l = read_col1::<8>(pred, 0, -1);
+    let prev = tl_avail.then(|| pred.at(-1, -1));
+    filter_line8(&l, prev, None)
 }
 
-/// The filtered top-left corner sample — `tap3(L0, TL, T0)`, used by DDR, VR and HD.
+/// Filtered `(tl, left8, top8)` when `tl` is available (DDR, VR, HD), avoiding
+/// redundant neighbour reads.
 #[inline]
-fn i8x8_filter_tl(pred: &PlaneCursorMut<'_>) -> u8 {
-    tap3(pred.at(-1, 0), pred.at(-1, -1), pred.at(0, -1))
+fn i8x8_filter_tl_left_top(pred: &PlaneCursorMut<'_>, tr_avail: bool) -> (u8, [u8; 8], [u8; 8]) {
+    let top9: [u8; 9] = pred.row_n(-1, -1);
+    let tl = top9[0];
+    let t: [u8; 8] = [
+        top9[1], top9[2], top9[3], top9[4], top9[5], top9[6], top9[7], top9[8],
+    ];
+    let l = read_col1::<8>(pred, 0, -1);
+    let next = tr_avail.then(|| pred.at(8, -1));
+    (
+        tap3(l[0], tl, t[0]),
+        filter_line8(&l, Some(tl), None),
+        filter_line8(&t, Some(tl), next),
+    )
 }
 
 /// Sixteen filtered samples of the row above an 8x8 block — DDL and VL predict from
 /// samples up to eight columns past the block's right edge.
+#[inline]
 fn i8x8_filter_top16(pred: &PlaneCursorMut<'_>, tl_avail: bool) -> [u8; 16] {
     let t: [u8; 16] = pred.row_n(-1, 0);
     let mut f = [0u8; 16];
@@ -432,52 +548,47 @@ fn i8x8_filter_top16(pred: &PlaneCursorMut<'_>, tl_avail: bool) -> [u8; 16] {
 /// Sixteen filtered samples for the `*Top` variants, where the block to the top-right
 /// is unavailable: only eight real samples exist and `T7`, unfiltered, stands in for
 /// the other eight.
+#[inline]
 fn i8x8_filter_top16_edge(pred: &PlaneCursorMut<'_>, tl_avail: bool) -> [u8; 16] {
     let t: [u8; 8] = pred.row_n(-1, 0);
-    let mut f = [0u8; 16];
-    f[0] = if tl_avail {
-        tap3(pred.at(-1, -1), t[0], t[1])
-    } else {
-        tap3_edge(t[0], t[1])
-    };
-    for i in 1..7 {
-        f[i] = tap3(t[i - 1], t[i], t[i + 1]);
-    }
-    f[7] = tap3_edge(t[7], t[6]);
-    for slot in f[8..].iter_mut() {
-        *slot = t[7];
-    }
+    let head = filter_line8(&t, tl_avail.then(|| pred.at(-1, -1)), None);
+    let mut f = [t[7]; 16];
+    f[..8].copy_from_slice(&head);
     f
 }
 
 /// Fills all eight rows of an 8x8 block with `v`.
-#[inline]
+#[inline(always)]
 fn fill8x8(pred: &mut PlaneCursorMut<'_>, v: u8) {
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).fill(v);
-    }
+    walk_dst!(pred, 8, 8, |_y, out| {
+        *out = [v; 8];
+    });
 }
 
 /// C++: `WelsI8x8LumaPredV_c`.
 pub fn i8x8_luma_pred_v(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, tr_avail: bool) {
     let f = i8x8_filter_top8(pred, tl_avail, tr_avail);
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).copy_from_slice(&f);
-    }
+    walk_dst!(pred, 8, 8, |_y, out| {
+        *out = f;
+    });
 }
 
 /// C++: `WelsI8x8LumaPredH_c`.
 pub fn i8x8_luma_pred_h(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, _tr_avail: bool) {
     let f = i8x8_filter_left8(pred, tl_avail);
-    for (dy, &v) in f.iter().enumerate() {
-        pred.row_mut(dy as isize, 0, 8).fill(v);
-    }
+    walk_dst!(pred, 8, 8, |y, out| {
+        *out = [f[y]; 8];
+    });
 }
 
 /// C++: `WelsI8x8LumaPredDc_c`.
 pub fn i8x8_luma_pred_dc(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, tr_avail: bool) {
-    let fl = i8x8_filter_left8(pred, tl_avail);
-    let ft = i8x8_filter_top8(pred, tl_avail, tr_avail);
+    let l = read_col1::<8>(pred, 0, -1);
+    let t: [u8; 8] = pred.row_n(-1, 0);
+    let prev = tl_avail.then(|| pred.at(-1, -1));
+    let next = tr_avail.then(|| pred.at(8, -1));
+    let fl = filter_line8(&l, prev, None);
+    let ft = filter_line8(&t, prev, next);
     let total: u32 = fl.iter().chain(ft.iter()).map(|&v| v as u32).sum();
     fill8x8(pred, ((total + 8) >> 4) as u8);
 }
@@ -503,17 +614,28 @@ pub fn i8x8_luma_pred_dc_na(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, _tr_
 
 /// The shared body of `DDL` and `DDLTop`: both differ only in how their 16 filtered
 /// top samples were produced.
+#[inline]
 fn i8x8_pred_ddl_body(pred: &mut PlaneCursorMut<'_>, f: &[u8; 16]) {
-    for i in 0..8 {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..8 {
-            row[j] = if i == 7 && j == 7 {
-                tap3_edge(f[15], f[14])
-            } else {
-                tap3(f[i + j], f[i + j + 1], f[i + j + 2])
-            };
-        }
-    }
+    let buf: [u8; 15] = [
+        tap3(f[0], f[1], f[2]),
+        tap3(f[1], f[2], f[3]),
+        tap3(f[2], f[3], f[4]),
+        tap3(f[3], f[4], f[5]),
+        tap3(f[4], f[5], f[6]),
+        tap3(f[5], f[6], f[7]),
+        tap3(f[6], f[7], f[8]),
+        tap3(f[7], f[8], f[9]),
+        tap3(f[8], f[9], f[10]),
+        tap3(f[9], f[10], f[11]),
+        tap3(f[10], f[11], f[12]),
+        tap3(f[11], f[12], f[13]),
+        tap3(f[12], f[13], f[14]),
+        tap3(f[13], f[14], f[15]),
+        tap3_edge(f[15], f[14]),
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        out.copy_from_slice(&buf[y..y + 8]);
+    });
 }
 
 /// C++: `WelsI8x8LumaPredDDL_c`.
@@ -531,43 +653,64 @@ pub fn i8x8_luma_pred_ddl_top(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, _tr
 /// C++: `WelsI8x8LumaPredDDR_c`. `bTLAvail` is unused — the corner is filtered
 /// unconditionally — and the parameter is the function table's signature.
 pub fn i8x8_luma_pred_ddr(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, tr_avail: bool) {
-    let ftl = i8x8_filter_tl(pred);
-    let fl = i8x8_filter_left8(pred, true);
-    let ft = i8x8_filter_top8(pred, true, tr_avail);
-
-    for i in 0..8usize {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..i.saturating_sub(1) {
-            row[j] = tap3(fl[i - j - 2], fl[i - j - 1], fl[i - j]);
-        }
-        if i >= 1 {
-            row[i - 1] = tap3(ftl, fl[0], fl[1]);
-        }
-        row[i] = tap3(ft[0], ftl, fl[0]);
-        if i < 7 {
-            row[i + 1] = tap3(ftl, ft[0], ft[1]);
-        }
-        for j in (i + 2)..8 {
-            row[j] = tap3(ft[j - i - 2], ft[j - i - 1], ft[j - i]);
-        }
-    }
+    let (ftl, fl, ft) = i8x8_filter_tl_left_top(pred, tr_avail);
+    let buf: [u8; 15] = [
+        tap3(fl[7], fl[6], fl[5]),
+        tap3(fl[6], fl[5], fl[4]),
+        tap3(fl[5], fl[4], fl[3]),
+        tap3(fl[4], fl[3], fl[2]),
+        tap3(fl[3], fl[2], fl[1]),
+        tap3(fl[2], fl[1], fl[0]),
+        tap3(fl[1], fl[0], ftl),
+        tap3(fl[0], ftl, ft[0]),
+        tap3(ftl, ft[0], ft[1]),
+        tap3(ft[0], ft[1], ft[2]),
+        tap3(ft[1], ft[2], ft[3]),
+        tap3(ft[2], ft[3], ft[4]),
+        tap3(ft[3], ft[4], ft[5]),
+        tap3(ft[4], ft[5], ft[6]),
+        tap3(ft[5], ft[6], ft[7]),
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        let o = 7 - y;
+        out.copy_from_slice(&buf[o..o + 8]);
+    });
 }
 
 /// The shared body of `VL` and `VLTop`.
+#[inline]
 fn i8x8_pred_vl_body(pred: &mut PlaneCursorMut<'_>, f: &[u8; 16]) {
-    for i in 0..8 {
-        let base = i >> 1;
-        let row = pred.row_mut(i as isize, 0, 8);
-        if i & 0x01 == 0 {
-            for j in 0..8 {
-                row[j] = tap2(f[j + base], f[j + base + 1]);
-            }
-        } else {
-            for j in 0..8 {
-                row[j] = tap3(f[j + base], f[j + base + 1], f[j + base + 2]);
-            }
-        }
-    }
+    let even: [u8; 11] = [
+        tap2(f[0], f[1]),
+        tap2(f[1], f[2]),
+        tap2(f[2], f[3]),
+        tap2(f[3], f[4]),
+        tap2(f[4], f[5]),
+        tap2(f[5], f[6]),
+        tap2(f[6], f[7]),
+        tap2(f[7], f[8]),
+        tap2(f[8], f[9]),
+        tap2(f[9], f[10]),
+        tap2(f[10], f[11]),
+    ];
+    let odd: [u8; 11] = [
+        tap3(f[0], f[1], f[2]),
+        tap3(f[1], f[2], f[3]),
+        tap3(f[2], f[3], f[4]),
+        tap3(f[3], f[4], f[5]),
+        tap3(f[4], f[5], f[6]),
+        tap3(f[5], f[6], f[7]),
+        tap3(f[6], f[7], f[8]),
+        tap3(f[7], f[8], f[9]),
+        tap3(f[8], f[9], f[10]),
+        tap3(f[9], f[10], f[11]),
+        tap3(f[10], f[11], f[12]),
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        let o = y >> 1;
+        let src = if y & 1 == 0 { &even } else { &odd };
+        out.copy_from_slice(&src[o..o + 8]);
+    });
 }
 
 /// C++: `WelsI8x8LumaPredVL_c`.
@@ -584,110 +727,105 @@ pub fn i8x8_luma_pred_vl_top(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, _tr_
 
 /// C++: `WelsI8x8LumaPredVR_c`. As with DDR, `bTLAvail` is unused.
 pub fn i8x8_luma_pred_vr(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, tr_avail: bool) {
-    let ftl = i8x8_filter_tl(pred);
-    let fl = i8x8_filter_left8(pred, true);
-    let ft = i8x8_filter_top8(pred, true, tr_avail);
-
-    for i in 0..8i32 {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..8i32 {
-            let z = (j << 1) - i;
-            let zdiv = j - (i >> 1);
-            row[j as usize] = if z >= 0 {
-                if z & 0x01 == 0 {
-                    if zdiv > 0 {
-                        tap2(ft[(zdiv - 1) as usize], ft[zdiv as usize])
-                    } else {
-                        tap2(ftl, ft[0])
-                    }
-                } else if zdiv > 1 {
-                    tap3(
-                        ft[(zdiv - 2) as usize],
-                        ft[(zdiv - 1) as usize],
-                        ft[zdiv as usize],
-                    )
-                } else {
-                    tap3(ftl, ft[0], ft[1])
-                }
-            } else if z == -1 {
-                tap3(fl[0], ftl, ft[0])
-            } else if z < -2 {
-                tap3(
-                    fl[(-z - 1) as usize],
-                    fl[(-z - 2) as usize],
-                    fl[(-z - 3) as usize],
-                )
-            } else {
-                tap3(fl[1], fl[0], ftl)
-            };
-        }
-    }
+    let (ftl, fl, ft) = i8x8_filter_tl_left_top(pred, tr_avail);
+    let even: [u8; 11] = [
+        tap3(fl[5], fl[4], fl[3]),
+        tap3(fl[3], fl[2], fl[1]),
+        tap3(fl[1], fl[0], ftl),
+        tap2(ftl, ft[0]),
+        tap2(ft[0], ft[1]),
+        tap2(ft[1], ft[2]),
+        tap2(ft[2], ft[3]),
+        tap2(ft[3], ft[4]),
+        tap2(ft[4], ft[5]),
+        tap2(ft[5], ft[6]),
+        tap2(ft[6], ft[7]),
+    ];
+    let odd: [u8; 11] = [
+        tap3(fl[6], fl[5], fl[4]),
+        tap3(fl[4], fl[3], fl[2]),
+        tap3(fl[2], fl[1], fl[0]),
+        tap3(fl[0], ftl, ft[0]),
+        tap3(ftl, ft[0], ft[1]),
+        tap3(ft[0], ft[1], ft[2]),
+        tap3(ft[1], ft[2], ft[3]),
+        tap3(ft[2], ft[3], ft[4]),
+        tap3(ft[3], ft[4], ft[5]),
+        tap3(ft[4], ft[5], ft[6]),
+        tap3(ft[5], ft[6], ft[7]),
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        let o = 3 - (y >> 1);
+        let src = if y & 1 == 0 { &even } else { &odd };
+        out.copy_from_slice(&src[o..o + 8]);
+    });
 }
 
 /// C++: `WelsI8x8LumaPredHU_c`.
 pub fn i8x8_luma_pred_hu(pred: &mut PlaneCursorMut<'_>, tl_avail: bool, _tr_avail: bool) {
     let fl = i8x8_filter_left8(pred, tl_avail);
-
-    for i in 0..8i32 {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..8i32 {
-            let z = j + (i << 1);
-            row[j as usize] = if z < 13 {
-                let h = (z >> 1) as usize;
-                if z & 0x01 == 0 {
-                    tap2(fl[h], fl[h + 1])
-                } else {
-                    tap3(fl[h], fl[h + 1], fl[h + 2])
-                }
-            } else if z == 13 {
-                tap3_edge(fl[7], fl[6])
-            } else {
-                fl[7]
-            };
-        }
-    }
+    let last = fl[7];
+    let buf: [u8; 22] = [
+        tap2(fl[0], fl[1]),
+        tap3(fl[0], fl[1], fl[2]),
+        tap2(fl[1], fl[2]),
+        tap3(fl[1], fl[2], fl[3]),
+        tap2(fl[2], fl[3]),
+        tap3(fl[2], fl[3], fl[4]),
+        tap2(fl[3], fl[4]),
+        tap3(fl[3], fl[4], fl[5]),
+        tap2(fl[4], fl[5]),
+        tap3(fl[4], fl[5], fl[6]),
+        tap2(fl[5], fl[6]),
+        tap3(fl[5], fl[6], fl[7]),
+        tap2(fl[6], fl[7]),
+        tap3_edge(last, fl[6]),
+        last,
+        last,
+        last,
+        last,
+        last,
+        last,
+        last,
+        last,
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        let o = y * 2;
+        out.copy_from_slice(&buf[o..o + 8]);
+    });
 }
 
 /// C++: `WelsI8x8LumaPredHD_c`. As with DDR and VR, `bTLAvail` is unused.
 pub fn i8x8_luma_pred_hd(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, tr_avail: bool) {
-    let ftl = i8x8_filter_tl(pred);
-    let fl = i8x8_filter_left8(pred, true);
-    let ft = i8x8_filter_top8(pred, true, tr_avail);
-
-    for i in 0..8i32 {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..8i32 {
-            let z = (i << 1) - j;
-            let zdiv = i - (j >> 1);
-            row[j as usize] = if z >= 0 {
-                if z & 0x01 == 0 {
-                    if zdiv == 0 {
-                        tap2(ftl, fl[0])
-                    } else {
-                        tap2(fl[(zdiv - 1) as usize], fl[zdiv as usize])
-                    }
-                } else if zdiv == 1 {
-                    tap3(ftl, fl[0], fl[1])
-                } else {
-                    tap3(
-                        fl[(zdiv - 2) as usize],
-                        fl[(zdiv - 1) as usize],
-                        fl[zdiv as usize],
-                    )
-                }
-            } else if z == -1 {
-                tap3(fl[0], ftl, ft[0])
-            } else if z < -2 {
-                tap3(
-                    ft[(-z - 1) as usize],
-                    ft[(-z - 2) as usize],
-                    ft[(-z - 3) as usize],
-                )
-            } else {
-                tap3(ft[1], ft[0], ftl)
-            };
-        }
-    }
+    let (ftl, fl, ft) = i8x8_filter_tl_left_top(pred, tr_avail);
+    let buf: [u8; 22] = [
+        tap2(fl[6], fl[7]),
+        tap3(fl[5], fl[6], fl[7]),
+        tap2(fl[5], fl[6]),
+        tap3(fl[4], fl[5], fl[6]),
+        tap2(fl[4], fl[5]),
+        tap3(fl[3], fl[4], fl[5]),
+        tap2(fl[3], fl[4]),
+        tap3(fl[2], fl[3], fl[4]),
+        tap2(fl[2], fl[3]),
+        tap3(fl[1], fl[2], fl[3]),
+        tap2(fl[1], fl[2]),
+        tap3(fl[0], fl[1], fl[2]),
+        tap2(fl[0], fl[1]),
+        tap3(ftl, fl[0], fl[1]),
+        tap2(ftl, fl[0]),
+        tap3(fl[0], ftl, ft[0]),
+        tap3(ft[1], ft[0], ftl),
+        tap3(ft[2], ft[1], ft[0]),
+        tap3(ft[3], ft[2], ft[1]),
+        tap3(ft[4], ft[3], ft[2]),
+        tap3(ft[5], ft[4], ft[3]),
+        tap3(ft[6], ft[5], ft[4]),
+    ];
+    walk_dst!(pred, 8, 8, |y, out| {
+        let o = 14 - y * 2;
+        out.copy_from_slice(&buf[o..o + 8]);
+    });
 }
 
 // --- 8x8 chroma -------------------------------------------------------------
@@ -695,17 +833,17 @@ pub fn i8x8_luma_pred_hd(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, tr_avai
 /// C++: `WelsIChromaPredV_c`.
 pub fn chroma_pred_v(pred: &mut PlaneCursorMut<'_>) {
     let top: [u8; 8] = pred.row_n(-1, 0);
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).copy_from_slice(&top);
-    }
+    walk_dst!(pred, 8, 8, |_y, out| {
+        *out = top;
+    });
 }
 
 /// C++: `WelsIChromaPredH_c`.
 pub fn chroma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        let v = pred.at(-1, dy);
-        pred.row_mut(dy, 0, 8).fill(v);
-    }
+    let left = read_col1::<8>(pred, 0, -1);
+    walk_dst!(pred, 8, 8, |y, out| {
+        *out = [left[y]; 8];
+    });
 }
 
 /// C++: `WelsIChromaPredPlane_c`.
@@ -755,13 +893,13 @@ pub fn chroma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
 
 /// C++: `WelsIChromaPredDcLeft_c`.
 pub fn chroma_pred_dc_left(pred: &mut PlaneCursorMut<'_>) {
-    let left: [u8; 8] = std::array::from_fn(|i| pred.at(-1, i as isize));
+    let left = read_col1::<8>(pred, 0, -1);
     let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
-    let up = ((sum(&left[0..4]) + 2) >> 2) as u8;
-    let down = ((sum(&left[4..8]) + 2) >> 2) as u8;
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).fill(if dy < 4 { up } else { down });
-    }
+    let up = [((sum(&left[0..4]) + 2) >> 2) as u8; 8];
+    let down = [((sum(&left[4..8]) + 2) >> 2) as u8; 8];
+    walk_dst!(pred, 8, 8, |y, out| {
+        *out = if y < 4 { up } else { down };
+    });
 }
 
 /// C++: `WelsIChromaPredDcTop_c`.
@@ -771,32 +909,30 @@ pub fn chroma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
     let m1 = ((sum(&top[0..4]) + 2) >> 2) as u8;
     let m2 = ((sum(&top[4..8]) + 2) >> 2) as u8;
     let m = [m1, m1, m1, m1, m2, m2, m2, m2];
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).copy_from_slice(&m);
-    }
+    walk_dst!(pred, 8, 8, |_y, out| {
+        *out = m;
+    });
 }
 
 /// C++: `WelsIChromaPredDcNA_c`.
 pub fn chroma_pred_dc_na(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).fill(0x80);
-    }
+    fill8x8(pred, 0x80);
 }
 
 // --- 16x16 luma -------------------------------------------------------------
 
 /// Fills all sixteen rows of a 16x16 block with `v`.
-#[inline]
+#[inline(always)]
 fn fill16x16(pred: &mut PlaneCursorMut<'_>, v: u8) {
-    for dy in 0..16 {
-        pred.row_mut(dy, 0, 16).fill(v);
-    }
+    walk_dst!(pred, 16, 16, |_y, out| {
+        *out = [v; 16];
+    });
 }
 
 /// The sixteen samples of the column left of a 16x16 block.
-#[inline]
+#[inline(always)]
 fn left16(pred: &PlaneCursorMut<'_>) -> [u8; 16] {
-    std::array::from_fn(|i| pred.at(-1, i as isize))
+    read_col1::<16>(pred, 0, -1)
 }
 
 /// C++: `WelsI16x16LumaPredV_c`.

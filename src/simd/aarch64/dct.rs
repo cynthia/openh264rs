@@ -506,6 +506,18 @@ pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     idct_res_add_pred_neon(pred, rs, neon_token())
 }
 
+/// Four 4x4 inverse integer DCTs forming an 8x8 quadrant, forwarded to the shared helper on AArch64.
+#[inline]
+pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    crate::decoder::decode_mb_aux::idct_four_res_add_pred_c(pred, rs, nzc)
+}
+
+/// 8x8 inverse integer DCT (High Profile), forwarded to the scalar reference on AArch64.
+#[inline]
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    crate::decoder::decode_mb_aux::idct_res_add_pred8x8_c(pred, rs)
+}
+
 /// `WelsIDctT4Rec_AArch64_neon`, with the widths the header explains.
 #[inline]
 pub fn idct_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[i16; 16]) {

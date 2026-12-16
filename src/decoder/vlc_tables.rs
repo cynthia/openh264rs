@@ -34,7 +34,7 @@
 
 // Each entry is [value, bit-count].
 
-pub static g_kuiVlcChromaTable: [[u8; 2]; 256] = [
+pub const g_kuiVlcChromaTable: [[u8; 2]; 256] = [
     [13, 7],
     [13, 7],
     [12, 8],
@@ -293,7 +293,7 @@ pub static g_kuiVlcChromaTable: [[u8; 2]; 256] = [
     [2, 1],
 ];
 
-pub static g_kuiVlcTable_0: [[u8; 2]; 256] = [
+pub const g_kuiVlcTable_0: [[u8; 2]; 256] = [
     [0, 0],
     [0, 0],
     [0, 0],
@@ -552,7 +552,7 @@ pub static g_kuiVlcTable_0: [[u8; 2]; 256] = [
     [0, 1],
 ];
 
-pub static g_kuiVlcTable_0_0: [[u8; 2]; 256] = [
+pub const g_kuiVlcTable_0_0: [[u8; 2]; 256] = [
     [0, 0],
     [0, 0],
     [47, 7],
@@ -811,13 +811,13 @@ pub static g_kuiVlcTable_0_0: [[u8; 2]; 256] = [
     [14, 3],
 ];
 
-pub static g_kuiVlcTable_0_1: [[u8; 2]; 4] = [[29, 2], [20, 2], [15, 2], [10, 2]];
+pub const g_kuiVlcTable_0_1: [[u8; 2]; 4] = [[29, 2], [20, 2], [15, 2], [10, 2]];
 
-pub static g_kuiVlcTable_0_2: [[u8; 2]; 2] = [[25, 1], [16, 1]];
+pub const g_kuiVlcTable_0_2: [[u8; 2]; 2] = [[25, 1], [16, 1]];
 
-pub static g_kuiVlcTable_0_3: [[u8; 2]; 2] = [[11, 1], [6, 1]];
+pub const g_kuiVlcTable_0_3: [[u8; 2]; 2] = [[11, 1], [6, 1]];
 
-pub static g_kuiVlcTable_1: [[u8; 2]; 256] = [
+pub const g_kuiVlcTable_1: [[u8; 2]; 256] = [
     [0, 0],
     [0, 0],
     [0, 0],
@@ -1076,7 +1076,7 @@ pub static g_kuiVlcTable_1: [[u8; 2]; 256] = [
     [0, 2],
 ];
 
-pub static g_kuiVlcTable_1_0: [[u8; 2]; 64] = [
+pub const g_kuiVlcTable_1_0: [[u8; 2]; 64] = [
     [0, 0],
     [0, 0],
     [57, 5],
@@ -1143,7 +1143,7 @@ pub static g_kuiVlcTable_1_0: [[u8; 2]; 64] = [
     [30, 4],
 ];
 
-pub static g_kuiVlcTable_1_1: [[u8; 2]; 8] = [
+pub const g_kuiVlcTable_1_1: [[u8; 2]; 8] = [
     [41, 3],
     [32, 3],
     [31, 3],
@@ -1154,11 +1154,11 @@ pub static g_kuiVlcTable_1_1: [[u8; 2]; 8] = [
     [22, 3],
 ];
 
-pub static g_kuiVlcTable_1_2: [[u8; 2]; 2] = [[33, 1], [24, 1]];
+pub const g_kuiVlcTable_1_2: [[u8; 2]; 2] = [[33, 1], [24, 1]];
 
-pub static g_kuiVlcTable_1_3: [[u8; 2]; 2] = [[23, 1], [18, 1]];
+pub const g_kuiVlcTable_1_3: [[u8; 2]; 2] = [[23, 1], [18, 1]];
 
-pub static g_kuiVlcTable_2: [[u8; 2]; 256] = [
+pub const g_kuiVlcTable_2: [[u8; 2]; 256] = [
     [0, 0],
     [0, 0],
     [0, 0],
@@ -1417,23 +1417,23 @@ pub static g_kuiVlcTable_2: [[u8; 2]; 256] = [
     [0, 4],
 ];
 
-pub static g_kuiVlcTable_2_0: [[u8; 2]; 4] = [[0, 0], [58, 2], [61, 2], [60, 2]];
+pub const g_kuiVlcTable_2_0: [[u8; 2]; 4] = [[0, 0], [58, 2], [61, 2], [60, 2]];
 
-pub static g_kuiVlcTable_2_1: [[u8; 2]; 4] = [[59, 2], [54, 2], [57, 2], [56, 2]];
+pub const g_kuiVlcTable_2_1: [[u8; 2]; 4] = [[59, 2], [54, 2], [57, 2], [56, 2]];
 
-pub static g_kuiVlcTable_2_2: [[u8; 2]; 4] = [[55, 2], [50, 2], [53, 2], [52, 2]];
+pub const g_kuiVlcTable_2_2: [[u8; 2]; 4] = [[55, 2], [50, 2], [53, 2], [52, 2]];
 
-pub static g_kuiVlcTable_2_3: [[u8; 2]; 4] = [[51, 2], [46, 2], [47, 1], [47, 1]];
+pub const g_kuiVlcTable_2_3: [[u8; 2]; 4] = [[51, 2], [46, 2], [47, 1], [47, 1]];
 
-pub static g_kuiVlcTable_2_4: [[u8; 2]; 2] = [[42, 1], [48, 1]];
+pub const g_kuiVlcTable_2_4: [[u8; 2]; 2] = [[42, 1], [48, 1]];
 
-pub static g_kuiVlcTable_2_5: [[u8; 2]; 2] = [[43, 1], [38, 1]];
+pub const g_kuiVlcTable_2_5: [[u8; 2]; 2] = [[43, 1], [38, 1]];
 
-pub static g_kuiVlcTable_2_6: [[u8; 2]; 2] = [[49, 1], [44, 1]];
+pub const g_kuiVlcTable_2_6: [[u8; 2]; 2] = [[49, 1], [44, 1]];
 
-pub static g_kuiVlcTable_2_7: [[u8; 2]; 2] = [[39, 1], [34, 1]];
+pub const g_kuiVlcTable_2_7: [[u8; 2]; 2] = [[39, 1], [34, 1]];
 
-pub static g_kuiVlcTable_3: [[u8; 2]; 64] = [
+pub const g_kuiVlcTable_3: [[u8; 2]; 64] = [
     [1, 6],
     [2, 6],
     [0, 0],
@@ -1500,7 +1500,7 @@ pub static g_kuiVlcTable_3: [[u8; 2]; 64] = [
     [61, 6],
 ];
 
-pub static g_kuiTotalZerosTable0: [[u8; 2]; 512] = [
+pub const g_kuiTotalZerosTable0: [[u8; 2]; 512] = [
     [0, 0],
     [15, 9],
     [14, 9],
@@ -2015,7 +2015,7 @@ pub static g_kuiTotalZerosTable0: [[u8; 2]; 512] = [
     [0, 1],
 ];
 
-pub static g_kuiTotalZerosTable1: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable1: [[u8; 2]; 64] = [
     [14, 6],
     [13, 6],
     [12, 6],
@@ -2082,7 +2082,7 @@ pub static g_kuiTotalZerosTable1: [[u8; 2]; 64] = [
     [0, 3],
 ];
 
-pub static g_kuiTotalZerosTable2: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable2: [[u8; 2]; 64] = [
     [13, 6],
     [11, 6],
     [12, 5],
@@ -2149,7 +2149,7 @@ pub static g_kuiTotalZerosTable2: [[u8; 2]; 64] = [
     [1, 3],
 ];
 
-pub static g_kuiTotalZerosTable3: [[u8; 2]; 32] = [
+pub const g_kuiTotalZerosTable3: [[u8; 2]; 32] = [
     [12, 5],
     [11, 5],
     [10, 5],
@@ -2184,7 +2184,7 @@ pub static g_kuiTotalZerosTable3: [[u8; 2]; 32] = [
     [1, 3],
 ];
 
-pub static g_kuiTotalZerosTable4: [[u8; 2]; 32] = [
+pub const g_kuiTotalZerosTable4: [[u8; 2]; 32] = [
     [11, 5],
     [9, 5],
     [10, 4],
@@ -2219,7 +2219,7 @@ pub static g_kuiTotalZerosTable4: [[u8; 2]; 32] = [
     [3, 3],
 ];
 
-pub static g_kuiTotalZerosTable5: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable5: [[u8; 2]; 64] = [
     [10, 6],
     [0, 6],
     [1, 5],
@@ -2286,7 +2286,7 @@ pub static g_kuiTotalZerosTable5: [[u8; 2]; 64] = [
     [2, 3],
 ];
 
-pub static g_kuiTotalZerosTable6: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable6: [[u8; 2]; 64] = [
     [9, 6],
     [0, 6],
     [1, 5],
@@ -2353,7 +2353,7 @@ pub static g_kuiTotalZerosTable6: [[u8; 2]; 64] = [
     [5, 2],
 ];
 
-pub static g_kuiTotalZerosTable7: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable7: [[u8; 2]; 64] = [
     [8, 6],
     [0, 6],
     [2, 5],
@@ -2420,7 +2420,7 @@ pub static g_kuiTotalZerosTable7: [[u8; 2]; 64] = [
     [4, 2],
 ];
 
-pub static g_kuiTotalZerosTable8: [[u8; 2]; 64] = [
+pub const g_kuiTotalZerosTable8: [[u8; 2]; 64] = [
     [1, 6],
     [0, 6],
     [7, 5],
@@ -2487,7 +2487,7 @@ pub static g_kuiTotalZerosTable8: [[u8; 2]; 64] = [
     [3, 2],
 ];
 
-pub static g_kuiTotalZerosTable9: [[u8; 2]; 32] = [
+pub const g_kuiTotalZerosTable9: [[u8; 2]; 32] = [
     [1, 5],
     [0, 5],
     [6, 4],
@@ -2522,7 +2522,7 @@ pub static g_kuiTotalZerosTable9: [[u8; 2]; 32] = [
     [3, 2],
 ];
 
-pub static g_kuiTotalZerosTable10: [[u8; 2]; 16] = [
+pub const g_kuiTotalZerosTable10: [[u8; 2]; 16] = [
     [0, 4],
     [1, 4],
     [2, 3],
@@ -2541,7 +2541,7 @@ pub static g_kuiTotalZerosTable10: [[u8; 2]; 16] = [
     [4, 1],
 ];
 
-pub static g_kuiTotalZerosTable11: [[u8; 2]; 16] = [
+pub const g_kuiTotalZerosTable11: [[u8; 2]; 16] = [
     [0, 4],
     [1, 4],
     [4, 3],
@@ -2560,7 +2560,7 @@ pub static g_kuiTotalZerosTable11: [[u8; 2]; 16] = [
     [3, 1],
 ];
 
-pub static g_kuiTotalZerosTable12: [[u8; 2]; 8] = [
+pub const g_kuiTotalZerosTable12: [[u8; 2]; 8] = [
     [0, 3],
     [1, 3],
     [3, 2],
@@ -2571,11 +2571,11 @@ pub static g_kuiTotalZerosTable12: [[u8; 2]; 8] = [
     [2, 1],
 ];
 
-pub static g_kuiTotalZerosTable13: [[u8; 2]; 4] = [[0, 2], [1, 2], [2, 1], [2, 1]];
+pub const g_kuiTotalZerosTable13: [[u8; 2]; 4] = [[0, 2], [1, 2], [2, 1], [2, 1]];
 
-pub static g_kuiTotalZerosTable14: [[u8; 2]; 2] = [[0, 1], [1, 1]];
+pub const g_kuiTotalZerosTable14: [[u8; 2]; 2] = [[0, 1], [1, 1]];
 
-pub static g_kuiTotalZerosChromaTable0: [[u8; 2]; 8] = [
+pub const g_kuiTotalZerosChromaTable0: [[u8; 2]; 8] = [
     [3, 3],
     [2, 3],
     [1, 2],
@@ -2586,17 +2586,17 @@ pub static g_kuiTotalZerosChromaTable0: [[u8; 2]; 8] = [
     [0, 1],
 ];
 
-pub static g_kuiTotalZerosChromaTable1: [[u8; 2]; 4] = [[2, 2], [1, 2], [0, 1], [0, 1]];
+pub const g_kuiTotalZerosChromaTable1: [[u8; 2]; 4] = [[2, 2], [1, 2], [0, 1], [0, 1]];
 
-pub static g_kuiTotalZerosChromaTable2: [[u8; 2]; 2] = [[1, 1], [0, 1]];
+pub const g_kuiTotalZerosChromaTable2: [[u8; 2]; 2] = [[1, 1], [0, 1]];
 
-pub static g_kuiZeroLeftTable0: [[u8; 2]; 2] = [[1, 1], [0, 1]];
+pub const g_kuiZeroLeftTable0: [[u8; 2]; 2] = [[1, 1], [0, 1]];
 
-pub static g_kuiZeroLeftTable1: [[u8; 2]; 4] = [[2, 2], [1, 2], [0, 1], [0, 1]];
+pub const g_kuiZeroLeftTable1: [[u8; 2]; 4] = [[2, 2], [1, 2], [0, 1], [0, 1]];
 
-pub static g_kuiZeroLeftTable2: [[u8; 2]; 4] = [[3, 2], [2, 2], [1, 2], [0, 2]];
+pub const g_kuiZeroLeftTable2: [[u8; 2]; 4] = [[3, 2], [2, 2], [1, 2], [0, 2]];
 
-pub static g_kuiZeroLeftTable3: [[u8; 2]; 8] = [
+pub const g_kuiZeroLeftTable3: [[u8; 2]; 8] = [
     [4, 3],
     [3, 3],
     [2, 2],
@@ -2607,7 +2607,7 @@ pub static g_kuiZeroLeftTable3: [[u8; 2]; 8] = [
     [0, 2],
 ];
 
-pub static g_kuiZeroLeftTable4: [[u8; 2]; 8] = [
+pub const g_kuiZeroLeftTable4: [[u8; 2]; 8] = [
     [5, 3],
     [4, 3],
     [3, 3],
@@ -2618,7 +2618,7 @@ pub static g_kuiZeroLeftTable4: [[u8; 2]; 8] = [
     [0, 2],
 ];
 
-pub static g_kuiZeroLeftTable5: [[u8; 2]; 8] = [
+pub const g_kuiZeroLeftTable5: [[u8; 2]; 8] = [
     [1, 3],
     [2, 3],
     [4, 3],
@@ -2629,7 +2629,7 @@ pub static g_kuiZeroLeftTable5: [[u8; 2]; 8] = [
     [0, 2],
 ];
 
-pub static g_kuiZeroLeftTable6: [[u8; 2]; 8] = [
+pub const g_kuiZeroLeftTable6: [[u8; 2]; 8] = [
     [7, 3],
     [6, 3],
     [5, 3],

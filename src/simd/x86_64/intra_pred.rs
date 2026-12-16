@@ -66,6 +66,124 @@ impl PredOut for PlaneCursorMut<'_> {
     }
 }
 
+/// Walks `H` destination rows (`4`, `8`, or `16`) of a `W`-wide [`PlaneCursorMut`]
+/// via one `span_mut` cut and binary 4-row `window_mut` splits so LLVM folds away
+/// every per-row bounds check without outlining a closure.
+macro_rules! walk_pred_rows {
+    ($pred:expr, $W:expr, $H:expr, |$y:ident, $out:ident| $body:block) => {{
+        let mut d = $pred.span_mut::<$W, $H>(0, 0);
+        if $H == 16 {
+            {
+                let mut h0 = d.window_mut::<$W>(0, 8);
+                {
+                    let mut q = h0.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h0.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 4 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+            {
+                let mut h1 = d.window_mut::<$W>(8, 8);
+                {
+                    let mut q = h1.window_mut::<$W>(0, 4);
+                    for i in 0..4 {
+                        let $y: usize = 8 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+                {
+                    let mut q = h1.window_mut::<$W>(4, 4);
+                    for i in 0..4 {
+                        let $y: usize = 12 + i;
+                        let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                        $body
+                    }
+                }
+            }
+        } else if $H == 8 {
+            {
+                let mut q = d.window_mut::<$W>(0, 4);
+                for i in 0..4 {
+                    let $y: usize = i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+            {
+                let mut q = d.window_mut::<$W>(4, 4);
+                for i in 0..4 {
+                    let $y: usize = 4 + i;
+                    let $out: &mut [u8; $W] = q.row_mut::<$W>(i, 0);
+                    $body
+                }
+            }
+        } else {
+            for i in 0..$H {
+                let $y: usize = i;
+                let $out: &mut [u8; $W] = d.row_mut::<$W>(i, 0);
+                $body
+            }
+        }
+    }};
+}
+
+/// Fills each row of a `W`x`H` block (`H` in `4, 8, 16`) with its own left
+/// neighbour using a single `(W + 1)`x`H` span anchored at `(0, -1)`.
+#[inline(always)]
+fn fill_span_h<const SW: usize, const H: usize>(pred: &mut PlaneCursorMut<'_>) {
+    let mut d = pred.span_mut::<SW, H>(0, -1);
+    macro_rules! fill_quad {
+        ($q:expr) => {{
+            let mut q = $q;
+            for i in 0..4 {
+                let r = q.row_mut::<SW>(i, 0);
+                let v = r[0];
+                r[1..SW].fill(v);
+            }
+        }};
+    }
+    if H == 16 {
+        {
+            let mut h0 = d.window_mut::<SW>(0, 8);
+            fill_quad!(h0.window_mut::<SW>(0, 4));
+            fill_quad!(h0.window_mut::<SW>(4, 4));
+        }
+        {
+            let mut h1 = d.window_mut::<SW>(8, 8);
+            fill_quad!(h1.window_mut::<SW>(0, 4));
+            fill_quad!(h1.window_mut::<SW>(4, 4));
+        }
+    } else if H == 8 {
+        fill_quad!(d.window_mut::<SW>(0, 4));
+        fill_quad!(d.window_mut::<SW>(4, 4));
+    } else {
+        for i in 0..H {
+            let r = d.row_mut::<SW>(i, 0);
+            let v = r[0];
+            r[1..SW].fill(v);
+        }
+    }
+}
+
+/// Fills an `N`x`H` block in a decoder cursor with `row` using a single span check.
+#[inline(always)]
+fn fill_span_rows<const N: usize, const H: usize>(pred: &mut PlaneCursorMut<'_>, row: &[u8; N]) {
+    walk_pred_rows!(pred, N, H, |_y, out| {
+        *out = *row;
+    });
+}
+
 /// Fills `rows` rows of `N` bytes with one value — V, H, DC and the DC variants all
 /// reduce to this once their mean or their source row is known.
 #[inline(always)]
@@ -75,36 +193,32 @@ fn fill_rows<const N: usize, O: PredOut>(out: &mut O, rows: usize, row: &[u8; N]
     }
 }
 
-/// Reads `H` single-sample rows at `(dx0, dy0)` without per-row bounds checks or stack spills.
+/// Reads `H` single-sample rows at `(dx0, dy0)` using one span check and binary
+/// 4-row `window` splits so LLVM emits zero `panic_fmt` stack frames or extra checks.
 #[inline(always)]
 fn read_col1<const H: usize, S: RefSamples>(src: &S, dy0: isize, dx0: isize) -> [u8; H] {
     let span = src.span::<1, H>(dy0, dx0);
     let mut out = [0u8; H];
     if H == 16 {
-        let (qs, st) = span.all_4_quads::<1>();
-        for (i, q) in qs.into_iter().enumerate() {
-            let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-            out[i * 4] = a0[0];
-            out[i * 4 + 1] = a1[0];
-            out[i * 4 + 2] = a2[0];
-            out[i * 4 + 3] = a3[0];
+        let h0 = span.window::<1>(0, 8);
+        let q0 = h0.window::<1>(0, 4);
+        let q1 = h0.window::<1>(4, 4);
+        let h1 = span.window::<1>(8, 8);
+        let q2 = h1.window::<1>(0, 4);
+        let q3 = h1.window::<1>(4, 4);
+        for i in 0..4 {
+            out[i] = q0.row::<1>(i, 0)[0];
+            out[4 + i] = q1.row::<1>(i, 0)[0];
+            out[8 + i] = q2.row::<1>(i, 0)[0];
+            out[12 + i] = q3.row::<1>(i, 0)[0];
         }
     } else if H == 8 {
-        let (qs, st) = span.all_2_quads::<1>();
-        for (i, q) in qs.into_iter().enumerate() {
-            let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-            out[i * 4] = a0[0];
-            out[i * 4 + 1] = a1[0];
-            out[i * 4 + 2] = a2[0];
-            out[i * 4 + 3] = a3[0];
+        let q0 = span.window::<1>(0, 4);
+        let q1 = span.window::<1>(4, 4);
+        for i in 0..4 {
+            out[i] = q0.row::<1>(i, 0)[0];
+            out[4 + i] = q1.row::<1>(i, 0)[0];
         }
-    } else if H == 4 {
-        let (q, st) = span.all_1_quad::<1>();
-        let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-        out[0] = a0[0];
-        out[1] = a1[0];
-        out[2] = a2[0];
-        out[3] = a3[0];
     } else {
         for (y, dst) in out.iter_mut().enumerate() {
             *dst = span.row::<1>(y, 0)[0];
@@ -159,6 +273,32 @@ simd_entry! {
             out.put(dy, &row);
             s_vec = _mm_add_epi16(s_vec, c_vec);
         }
+    }
+
+    /// The 16x16 plane fill directly into a decoder cursor with a single span check.
+    #[target_feature(enable = "sse2")]
+    fn i16x16_plane_fill_dec(
+        pred: &mut PlaneCursorMut<'_>,
+        top_shift: i32,
+        left_shift: i32,
+        lt_shift: i32,
+        _token: Sse2Token,
+    ) {
+        let inc_minus = _mm_setr_epi16(-7, -6, -5, -4, -3, -2, -1, 0);
+        let inc = _mm_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8);
+        let b_vec = _mm_set1_epi16(top_shift as i16);
+        let c_vec = _mm_set1_epi16(left_shift as i16);
+        let mut s_vec = _mm_set1_epi16((lt_shift + 16 - 7 * left_shift) as i16);
+
+        let term_lo = _mm_mullo_epi16(b_vec, inc_minus);
+        let term_hi = _mm_mullo_epi16(b_vec, inc);
+
+        walk_pred_rows!(pred, 16, 16, |_y, out| {
+            let row_lo = _mm_srai_epi16(_mm_add_epi16(term_lo, s_vec), 5);
+            let row_hi = _mm_srai_epi16(_mm_add_epi16(term_hi, s_vec), 5);
+            *out = to16(_mm_packus_epi16(row_lo, row_hi));
+            s_vec = _mm_add_epi16(s_vec, c_vec);
+        });
     }
 
     /// The 16x16 DC mean over whichever of the two neighbour edges the variant uses.
@@ -262,6 +402,29 @@ simd_entry! {
             s_vec = _mm_add_epi16(s_vec, c_vec);
         }
     }
+
+    /// The 8x8 chroma plane fill directly into a decoder cursor with a single span check.
+    #[target_feature(enable = "sse2")]
+    fn chroma_plane_fill_dec(
+        pred: &mut PlaneCursorMut<'_>,
+        top_shift: i32,
+        left_shift: i32,
+        lt_shift: i32,
+        _token: Sse2Token,
+    ) {
+        let mul_b = _mm_setr_epi16(-3, -2, -1, 0, 1, 2, 3, 4);
+        let b_vec = _mm_set1_epi16(top_shift as i16);
+        let c_vec = _mm_set1_epi16(left_shift as i16);
+        let mut s_vec = _mm_set1_epi16((lt_shift + 16 - 3 * left_shift) as i16);
+        let term = _mm_mullo_epi16(b_vec, mul_b);
+
+        walk_pred_rows!(pred, 8, 8, |_y, out| {
+            let row_w = _mm_srai_epi16(_mm_add_epi16(term, s_vec), 5);
+            let row_b = _mm_packus_epi16(row_w, row_w);
+            *out = to8(row_b);
+            s_vec = _mm_add_epi16(s_vec, c_vec);
+        });
+    }
 }
 
 /// Fills every row with the neighbour row above — the V predictors, at either width.
@@ -289,7 +452,7 @@ pub fn enc_i16x16_luma_pred_v(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_i16x16_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
     let top = pred.row_n::<16>(-1, 0);
-    fill_rows(pred, 16, &top)
+    fill_span_rows::<16, 16>(pred, &top)
 }
 
 /// Horizontal 16x16 predictor for packed candidate buffer (encoder).
@@ -301,10 +464,7 @@ pub fn enc_i16x16_luma_pred_h(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 /// Horizontal 16x16 predictor in place (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..16 {
-        let v = pred.at(-1, dy as isize);
-        pred.put(dy, &[v; 16]);
-    }
+    fill_span_h::<17, 16>(pred);
 }
 
 /// DC 16x16 predictor for packed candidate buffer (encoder).
@@ -318,27 +478,27 @@ pub fn enc_i16x16_luma_pred_dc(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_i16x16_luma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
     let mean = i16x16_dc_mean::<_, true, true>(pred, sse2_token());
-    fill_rows(pred, 16, &[mean; 16])
+    fill_span_rows::<16, 16>(pred, &[mean; 16])
 }
 
 /// DC Top 16x16 predictor (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
     let mean = i16x16_dc_mean::<_, true, false>(pred, sse2_token());
-    fill_rows(pred, 16, &[mean; 16])
+    fill_span_rows::<16, 16>(pred, &[mean; 16])
 }
 
 /// DC Left 16x16 predictor (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_dc_left(pred: &mut PlaneCursorMut<'_>) {
     let mean = i16x16_dc_mean::<_, false, true>(pred, sse2_token());
-    fill_rows(pred, 16, &[mean; 16])
+    fill_span_rows::<16, 16>(pred, &[mean; 16])
 }
 
 /// DC NA 16x16 predictor (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_dc_na(pred: &mut PlaneCursorMut<'_>) {
-    fill_rows(pred, 16, &[0x80u8; 16])
+    fill_span_rows::<16, 16>(pred, &[0x80u8; 16])
 }
 
 /// Plane 16x16 predictor for packed candidate buffer (encoder).
@@ -358,7 +518,7 @@ pub fn enc_i16x16_luma_pred_plane(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_i16x16_luma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
     let (top_shift, left_shift, lt_shift) = i16x16_plane_coeffs(pred);
-    i16x16_plane_fill(pred, top_shift, left_shift, lt_shift, sse2_token())
+    i16x16_plane_fill_dec(pred, top_shift, left_shift, lt_shift, sse2_token())
 }
 
 // ============================================================================
@@ -375,7 +535,7 @@ pub fn enc_chroma_pred_v(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_chroma_pred_v(pred: &mut PlaneCursorMut<'_>) {
     let top = pred.row_n::<8>(-1, 0);
-    fill_rows(pred, 8, &top)
+    fill_span_rows::<8, 8>(pred, &top)
 }
 
 /// Horizontal Chroma 8x8 predictor for packed candidate buffer (encoder).
@@ -387,10 +547,7 @@ pub fn enc_chroma_pred_h(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 /// Horizontal Chroma 8x8 predictor in place (decoder).
 #[inline]
 pub fn dec_chroma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        let v = pred.at(-1, dy as isize);
-        pred.put(dy, &[v; 8]);
-    }
+    fill_span_h::<9, 8>(pred);
 }
 
 /// DC Chroma 8x8 predictor for packed candidate buffer (encoder).
@@ -410,12 +567,9 @@ pub fn enc_chroma_pred_dc(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_chroma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
     let (top, bot) = chroma_dc_rows(pred);
-    for dy in 0..4 {
-        pred.put(dy, &top);
-    }
-    for dy in 4..8 {
-        pred.put(dy, &bot);
-    }
+    walk_pred_rows!(pred, 8, 8, |y, out| {
+        *out = if y < 4 { top } else { bot };
+    });
 }
 
 simd_entry! {
@@ -444,7 +598,7 @@ simd_entry! {
 #[inline]
 pub fn dec_chroma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
     let row = chroma_dc_top_row(pred, sse2_token());
-    fill_rows(pred, 8, &row)
+    fill_span_rows::<8, 8>(pred, &row)
 }
 
 /// Plane Chroma 8x8 predictor for packed candidate buffer (encoder).
@@ -464,7 +618,7 @@ pub fn enc_chroma_pred_plane(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 #[inline]
 pub fn dec_chroma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
     let (top_shift, left_shift, lt_shift) = chroma_plane_coeffs(pred);
-    chroma_plane_fill(pred, top_shift, left_shift, lt_shift, sse2_token())
+    chroma_plane_fill_dec(pred, top_shift, left_shift, lt_shift, sse2_token())
 }
 
 // ============================================================================
@@ -504,12 +658,8 @@ pub fn enc_i4x4_luma_pred_v(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 /// Vertical 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 4] = pred.row(-1, 0, 4).try_into().unwrap();
-    let t_u32 = u32::from_ne_bytes(top);
-    for dy in 0..4 {
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = t_u32.to_ne_bytes();
-    }
+    let top = pred.row_n::<4>(-1, 0);
+    fill_span_rows::<4, 4>(pred, &top);
 }
 
 /// Horizontal 4x4 predictor for packed candidate buffer (encoder).
@@ -525,11 +675,7 @@ pub fn enc_i4x4_luma_pred_h(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 /// Horizontal 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..4 {
-        let val = pred.at(-1, dy);
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = [val; 4];
-    }
+    fill_span_h::<5, 4>(pred);
 }
 
 /// DC 4x4 predictor for packed candidate buffer (encoder).
@@ -548,28 +694,24 @@ pub fn enc_i4x4_luma_pred_dc(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 /// DC 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 4] = pred.row(-1, 0, 4).try_into().unwrap();
+    let top = pred.row_n::<4>(-1, 0);
+    let left = read_col1::<4, _>(pred, 0, -1);
     let mut sum = 4i32;
     for y in 0..4 {
-        sum += pred.at(-1, y as isize) as i32;
-        sum += top[y] as i32;
+        sum += left[y] as i32 + top[y] as i32;
     }
     let mean = (sum >> 3) as u8;
-    for dy in 0..4 {
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = [mean; 4];
-    }
+    fill_span_rows::<4, 4>(pred, &[mean; 4]);
 }
 
-/// Four packed rows of four samples into a destination — the 4x4 predictors compute
-/// their whole block as one 16-byte vector, which the encoder stores in one go and the
-/// decoder writes back a row at a time.
+/// Writes four packed 4-byte rows into a decoder cursor using a single span check.
 #[inline(always)]
-fn put4<O: PredOut>(out: &mut O, rows: &[u8; 16]) {
-    for dy in 0..4 {
-        let row: &[u8; 4] = rows[dy * 4..][..4].try_into().expect("row");
-        out.put(dy, row);
-    }
+fn put4(pred: &mut PlaneCursorMut<'_>, rows: &[u8; 16]) {
+    let mut d = pred.span_mut::<4, 4>(0, 0);
+    *d.row_mut::<4>(0, 0) = [rows[0], rows[1], rows[2], rows[3]];
+    *d.row_mut::<4>(1, 0) = [rows[4], rows[5], rows[6], rows[7]];
+    *d.row_mut::<4>(2, 0) = [rows[8], rows[9], rows[10], rows[11]];
+    *d.row_mut::<4>(3, 0) = [rows[12], rows[13], rows[14], rows[15]];
 }
 
 /// Diagonal Down-Left (DDL) 4x4 block, row-major.
@@ -598,13 +740,16 @@ fn i4x4_ddl<S: RefSamples>(src: &S) -> [u8; 16] {
 /// C++: `WelsI4x4LumaPredDDR_c` / `WelsDecoderI4x4LumaPredDDR_mmx`.
 #[inline]
 fn i4x4_ddr<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
+    let top = src.row_n::<5>(-1, -1);
+    let left = read_col1::<4, _>(src, 0, -1);
+    let lt = top[0] as i32;
+    let (l0, l1, l2, l3) = (
+        left[0] as i32,
+        left[1] as i32,
+        left[2] as i32,
+        left[3] as i32,
+    );
+    let (t0, t1, t2, t3) = (top[1] as i32, top[2] as i32, top[3] as i32, top[4] as i32);
     let tl0 = 1 + lt + l0;
     let lt0 = 1 + lt + t0;
     let t01 = 1 + t0 + t1;
@@ -632,12 +777,11 @@ fn i4x4_ddr<S: RefSamples>(src: &S) -> [u8; 16] {
 /// C++: `WelsI4x4LumaPredVR_c` / `WelsDecoderI4x4LumaPredVR_mmx`.
 #[inline]
 fn i4x4_vr<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
+    let top = src.row_n::<5>(-1, -1);
+    let left = read_col1::<4, _>(src, 0, -1);
+    let lt = top[0] as i32;
+    let (l0, l1, l2) = (left[0] as i32, left[1] as i32, left[2] as i32);
+    let (t0, t1, t2, t3) = (top[1] as i32, top[2] as i32, top[3] as i32, top[4] as i32);
     let vr0 = ((1 + lt + t0) >> 1) as u8;
     let vr1 = ((1 + t0 + t1) >> 1) as u8;
     let vr2 = ((1 + t1 + t2) >> 1) as u8;
@@ -659,13 +803,16 @@ fn i4x4_vr<S: RefSamples>(src: &S) -> [u8; 16] {
 /// C++: `WelsI4x4LumaPredHD_c` / `WelsDecoderI4x4LumaPredHD_mmx`.
 #[inline]
 fn i4x4_hd<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2) = (top[0] as i32, top[1] as i32, top[2] as i32);
+    let top = src.row_n::<5>(-1, -1);
+    let left = read_col1::<4, _>(src, 0, -1);
+    let lt = top[0] as i32;
+    let (l0, l1, l2, l3) = (
+        left[0] as i32,
+        left[1] as i32,
+        left[2] as i32,
+        left[3] as i32,
+    );
+    let (t0, t1, t2) = (top[1] as i32, top[2] as i32, top[3] as i32);
     let hd0 = ((1 + lt + l0) >> 1) as u8;
     let hd1 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
     let hd2 = ((1 + l0 + l1) >> 1) as u8;
@@ -710,10 +857,13 @@ fn i4x4_vl<S: RefSamples>(src: &S) -> [u8; 16] {
 /// C++: `WelsI4x4LumaPredHU_c` / `WelsDecoderI4x4LumaPredHU_mmx`.
 #[inline]
 fn i4x4_hu<S: RefSamples>(src: &S) -> [u8; 16] {
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
+    let left = read_col1::<4, _>(src, 0, -1);
+    let (l0, l1, l2, l3) = (
+        left[0] as i32,
+        left[1] as i32,
+        left[2] as i32,
+        left[3] as i32,
+    );
     let l01 = 1 + l0 + l1;
     let l12 = 1 + l1 + l2;
     let l23 = 1 + l2 + l3;

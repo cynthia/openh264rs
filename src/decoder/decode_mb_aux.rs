@@ -107,10 +107,18 @@ pub fn idct_res_add_pred_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
 }
 
 /// 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to the prediction
-/// block at `pred` and saturated to `[0, 255]` in place.
+/// block at `pred` and saturated to `[0, 255]` in place, dispatched via
+/// [`kernels::dct::idct_res_add_pred8x8`].
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    kernels::dct::idct_res_add_pred8x8(pred, rs)
+}
+
+/// Scalar 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to `pred`
+/// and saturated to `[0, 255]` in place.
 ///
 /// C++: `IdctResAddPred8x8_c`, `codec/decoder/core/src/decode_mb_aux.cpp`.
-pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+#[allow(dead_code)]
+pub fn idct_res_add_pred8x8_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
     let mut p = [0i32; 8];
     let mut b = [0i32; 8];
     let mut a = [0i32; 4];
@@ -208,6 +216,11 @@ pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
 /// `nzc[4]` and `nzc[5]`. A block also needs the transform when only its DC
 /// coefficient is non-zero (the I16x16 luma DC case).
 pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    kernels::dct::idct_four_res_add_pred(pred, rs, nzc)
+}
+
+/// Scalar/fallback body of [`idct_four_res_add_pred`] (`IdctFourResAddPred_c`).
+pub fn idct_four_res_add_pred_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
     const SUBS: [(isize, isize, usize); 4] = [(0, 0, 0), (4, 0, 1), (0, 4, 4), (4, 4, 5)];
 
     for (k, &(dx, dy, n)) in SUBS.iter().enumerate() {
@@ -295,5 +308,173 @@ mod tests {
         let mut pred_max = [128u8; 64];
         let rs_max = [i16::MAX; 64];
         idct_res_add_pred8x8(&mut PlaneCursorMut::new(&mut pred_max, 0, 8), &rs_max);
+    }
+
+    #[test]
+    fn test_idct_res_add_pred8x8_parity_full_range() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for v in i16::MIN..=i16::MAX {
+            let sat_r = (v.saturating_add(32) >> 6) as i32;
+            let exact_r = (32 + v as i32) >> 6;
+            for p in [0u8, 1, 128, 254, 255] {
+                assert_eq!(WelsClip1(sat_r + p as i32), WelsClip1(exact_r + p as i32));
+            }
+        }
+
+        let mut cases: Vec<([i16; 64], usize)> = vec![
+            ([0; 64], 8),
+            ([i16::MIN; 64], 8),
+            ([i16::MAX; 64], 8),
+            ([32736; 64], 16),
+            ([-1; 64], 1),
+            ([1; 64], 4),
+            ([20000; 64], 7),
+        ];
+        for i in 0..2000 {
+            let mut rs = [0i16; 64];
+            for c in &mut rs {
+                *c = (next() >> 32) as u16 as i16;
+            }
+            let stride = match i % 5 {
+                0 => 8,
+                1 => 16,
+                2 => 1,
+                3 => 7,
+                _ => 64,
+            };
+            cases.push((rs, stride));
+        }
+
+        for (rs, stride) in cases {
+            let mut want = vec![0u8; 64 * 16];
+            for b in &mut want {
+                *b = (next() >> 40) as u8;
+            }
+            let mut got = want.clone();
+            let center = 3 * stride + 5;
+            idct_res_add_pred8x8_c(&mut PlaneCursorMut::new(&mut want, center, stride), &rs);
+            idct_res_add_pred8x8(&mut PlaneCursorMut::new(&mut got, center, stride), &rs);
+            assert_eq!(want, got, "idct8x8 mismatch at stride={stride}");
+        }
+    }
+
+    #[test]
+    fn test_idct_four_res_add_pred_parity() {
+        let mut seed = 0xfeed_face_cafe_babeu64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let ref_scalar = |pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]| {
+            const SUBS: [(isize, isize, usize); 4] = [(0, 0, 0), (4, 0, 1), (0, 4, 4), (4, 4, 5)];
+            for (k, &(dx, dy, n)) in SUBS.iter().enumerate() {
+                if nzc[n] != 0 || rs[k << 4] != 0 {
+                    let blk: &[i16; 16] = rs[k << 4..(k + 1) << 4].try_into().unwrap();
+                    idct_res_add_pred_c(&mut pred.reborrow(dx, dy), blk);
+                }
+            }
+        };
+
+        for stride in [1usize, 4, 7, 8, 9, 16, 64] {
+            for mask in 0u8..16 {
+                for mode in 0u8..6 {
+                    let mut nzc = [127i8; 6];
+                    nzc[0] = if (mask & 1) != 0 { 1 } else { 0 };
+                    nzc[1] = if (mask & 2) != 0 { -1 } else { 0 };
+                    nzc[4] = if (mask & 4) != 0 { 16 } else { 0 };
+                    nzc[5] = if (mask & 8) != 0 { 2 } else { 0 };
+                    let mut rs = [0i16; 64];
+                    match mode {
+                        0 => {
+                            // Full-range random (including stale AC when nzc == 0).
+                            for c in &mut rs {
+                                *c = (next() >> 32) as u16 as i16;
+                            }
+                        }
+                        1 => {
+                            // DC-only with random extreme/small DC values.
+                            for k in 0..4 {
+                                rs[k << 4] = match (next() >> 60) % 6 {
+                                    0 => 0,
+                                    1 => i16::MIN,
+                                    2 => i16::MAX,
+                                    3 => -33,
+                                    4 => 31,
+                                    _ => (next() >> 48) as u16 as i16,
+                                };
+                            }
+                        }
+                        2 => {
+                            // Mixed DC-only and full-range AC across sub-blocks.
+                            for k in 0..4 {
+                                if (next() >> 63) == 0 {
+                                    rs[k << 4] = (next() >> 48) as u16 as i16;
+                                } else {
+                                    for c in &mut rs[k << 4..(k + 1) << 4] {
+                                        *c = (next() >> 32) as u16 as i16;
+                                    }
+                                }
+                            }
+                        }
+                        3 => {
+                            // Extreme saturation inputs.
+                            let v = if (mask & 1) == 0 { i16::MIN } else { i16::MAX };
+                            rs.fill(v);
+                        }
+                        4 => {
+                            // Inactive blocks carry stale AC with DC == 0; active blocks carry single AC.
+                            for k in 0..4 {
+                                rs[(k << 4) + ((next() as usize) % 15) + 1] =
+                                    (next() >> 48) as u16 as i16;
+                            }
+                        }
+                        _ => {
+                            // DC-only with nzc forced to 0 (exercises DC-only fast path & stale AC fallback).
+                            nzc = [0; 6];
+                            for k in 0..4 {
+                                if (mask & (1 << k)) != 0 {
+                                    rs[k << 4] = (next() >> 48) as u16 as i16;
+                                } else {
+                                    // Stale AC in inactive block must not leak or force mismatch.
+                                    rs[(k << 4) + 7] = 12345;
+                                }
+                            }
+                            if stride == 9 {
+                                // Also exercise stale AC inside an active nzc==0 block.
+                                rs[3] = 20000;
+                                rs[0] = 64;
+                            }
+                        }
+                    }
+
+                    let mut want = vec![0u8; 64 * 16];
+                    for b in &mut want {
+                        *b = (next() >> 40) as u8;
+                    }
+                    let mut got = want.clone();
+                    let center = 2 * stride + 3;
+                    ref_scalar(&mut PlaneCursorMut::new(&mut want, center, stride), &rs, &nzc);
+                    idct_four_res_add_pred(
+                        &mut PlaneCursorMut::new(&mut got, center, stride),
+                        &rs,
+                        &nzc,
+                    );
+                    assert_eq!(
+                        want, got,
+                        "idct_four mismatch stride={stride} mask={mask:#x} mode={mode}"
+                    );
+                }
+            }
+        }
     }
 }
