@@ -6033,7 +6033,7 @@ fn finish_slice_pass3(
     skipped_nzc_mbs: &[i32],
 ) {
     use crate::decoder::deblocking::{
-        DeblockingAvailableNoInterlayer, LEFT_FLAG_BIT, TOP_FLAG_BIT, wels_deblocking_mb_inner,
+        DeblockingAvailableNoInterlayer, deblock_slice_row_filter0, wels_deblocking_mb_inner,
     };
 
     let is_i_slice = slice_type == EWelsSliceType::I_SLICE;
@@ -6123,21 +6123,20 @@ fn finish_slice_pass3(
             dq.iMbY = fy;
             let mut fx = rx0;
             if filter_idc == 0 {
-                let top_flag = ((fy > 0) as i32) << TOP_FLAG_BIT;
-                for mb in row_start..row_end {
-                    dq.iMbXyIndex = mb;
-                    dq.iMbX = fx;
-                    let boundary_flag = top_flag | (((fx > 0) as i32) << LEFT_FLAG_BIT);
-                    wels_deblocking_mb_inner(
-                        dq,
-                        pDec,
-                        filter,
-                        boundary_flag,
-                        same_slice_p_base,
-                        true,
-                    );
-                    fx += 1;
-                }
+                deblock_slice_row_filter0(
+                    dq,
+                    pDec,
+                    filter,
+                    row_start,
+                    row_end,
+                    rx0,
+                    fy,
+                    first_mb,
+                    same_slice_p_base,
+                    is_i_slice,
+                    is_b_slice,
+                    has_skipped,
+                );
             } else {
                 for mb in row_start..row_end {
                     dq.iMbXyIndex = mb;

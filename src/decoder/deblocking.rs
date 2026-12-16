@@ -1630,6 +1630,235 @@ pub fn WelsDeblockingMb(
     wels_deblocking_mb_inner(pCurDqLayer, pDec, pFilter, iBoundryFlag, i32::MAX, false);
 }
 
+#[inline(always)]
+fn bs_uniform_zero_nzc<const IS_B: bool>(pDec: &SPicture, nb: usize, mb_xy: usize) -> u32 {
+    let (rq0, rp0) = slice_pair_lt(pDec.pRefPicture[LIST_0].as_slice(), nb, mb_xy);
+    if !IS_B {
+        if rp0[0] != rq0[0] {
+            return 0x0101_0101;
+        }
+        let (mn, mc) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), nb, mb_xy);
+        if mv_diff_ge4(mc[0], mn[0]) { 0x0101_0101 } else { 0 }
+    } else {
+        let (rq1, rp1) = slice_pair_lt(pDec.pRefPicture[LIST_1].as_slice(), nb, mb_xy);
+        let mode = b_ref_mode(rp0[0], rq0[0], rp1[0], rq1[0]);
+        if mode == 0 {
+            return 0x0101_0101;
+        }
+        let (mv0_n, mv0_c) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), nb, mb_xy);
+        let (mv1_n, mv1_c) = slice_pair_lt(pDec.pMv[LIST_1].as_slice(), nb, mb_xy);
+        if b_mv_bs_mode(mode, mv0_c[0], mv0_n[0], mv1_c[0], mv1_n[0]) != 0 {
+            0x0101_0101
+        } else {
+            0
+        }
+    }
+}
+
+#[inline(always)]
+fn is_exact_intra_type(mb_type: u32) -> bool {
+    matches!(
+        mb_type,
+        MB_TYPE_INTRA4x4 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn deblock_inter_row_filter0<const IS_B: bool>(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pFilter: &mut SDeblockingFilter,
+    row_start: i32,
+    row_end: i32,
+    rx0: i32,
+    fy: i32,
+) {
+    let mb_w = pCurDqLayer.iMbWidth as usize;
+    let has_top = fy > 0;
+    let top_flag = (has_top as i32) << TOP_FLAG_BIT;
+    let (mut prev_type, mut prev_luma_zero) = if rx0 > 0 {
+        let p = (row_start - 1) as usize;
+        (
+            pDec.pMbType.as_slice()[p],
+            (pCurDqLayer.grid.cbp.as_slice()[p] & 0x0f) == 0,
+        )
+    } else {
+        (0u32, false)
+    };
+    let mut fx = rx0;
+    for mb in row_start..row_end {
+        let mb_xy = mb as usize;
+        let cur_type = pDec.pMbType.as_slice()[mb_xy];
+        let cur_luma_zero = (pCurDqLayer.grid.cbp.as_slice()[mb_xy] & 0x0f) == 0;
+        if is_exact_intra_type(cur_type) {
+            pCurDqLayer.iMbXyIndex = mb;
+            pCurDqLayer.iMbX = fx;
+            DeblockingIntraMb(
+                pCurDqLayer,
+                pDec,
+                pFilter,
+                top_flag | (((fx > 0) as i32) << LEFT_FLAG_BIT),
+            );
+        } else {
+            let cur_16x16 = IS_INTER_16x16(cur_type);
+            let uniform_curr = if IS_B {
+                cur_16x16
+            } else {
+                cur_16x16 || IS_SKIP(cur_type)
+            };
+
+            let bs_v0 = if fx > 0 {
+                let nb = mb_xy - 1;
+                if IS_INTRA(prev_type) {
+                    0x0404_0404u32
+                } else {
+                    let uniform_nb = if IS_B {
+                        IS_INTER_16x16(prev_type)
+                    } else {
+                        IS_INTER_16x16(prev_type) || IS_SKIP(prev_type)
+                    };
+                    let ub = uniform_curr && uniform_nb;
+                    if ub && cur_luma_zero && prev_luma_zero {
+                        bs_uniform_zero_nzc::<IS_B>(pDec, nb, mb_xy)
+                    } else if IS_B {
+                        bs_marginal_b_inner::<0>(pCurDqLayer, pDec, nb, mb_xy, ub)
+                    } else {
+                        bs_marginal_p_inner::<0>(pCurDqLayer, pDec, nb, mb_xy, ub)
+                    }
+                }
+            } else {
+                0
+            };
+
+            let bs_h0 = if has_top {
+                let nb = mb_xy - mb_w;
+                let top_type = pDec.pMbType.as_slice()[nb];
+                if IS_INTRA(top_type) {
+                    0x0404_0404u32
+                } else {
+                    let uniform_nb = if IS_B {
+                        IS_INTER_16x16(top_type)
+                    } else {
+                        IS_INTER_16x16(top_type) || IS_SKIP(top_type)
+                    };
+                    let ub = uniform_curr && uniform_nb;
+                    if ub && cur_luma_zero && (pCurDqLayer.grid.cbp.as_slice()[nb] & 0x0f) == 0 {
+                        bs_uniform_zero_nzc::<IS_B>(pDec, nb, mb_xy)
+                    } else if IS_B {
+                        bs_marginal_b_inner::<1>(pCurDqLayer, pDec, nb, mb_xy, ub)
+                    } else {
+                        bs_marginal_p_inner::<1>(pCurDqLayer, pDec, nb, mb_xy, ub)
+                    }
+                }
+            } else {
+                0
+            };
+
+            let ([bs_v1, bs_v2, bs_v3], [bs_h1, bs_h2, bs_h3]) = if uniform_curr && cur_luma_zero {
+                ([0; 3], [0; 3])
+            } else if !IS_B && IS_SKIP(cur_type) {
+                ([0; 3], [0; 3])
+            } else if cur_16x16 {
+                let is_8x8 = pCurDqLayer.grid.transform_size8x8_flag.as_slice()[mb_xy];
+                bs_inside_16x16_u32(&pCurDqLayer.grid.nzc.as_slice()[mb_xy], is_8x8)
+            } else if IS_B {
+                bs_inside_normal_b_u32(
+                    pFilter,
+                    pCurDqLayer,
+                    pDec,
+                    &pCurDqLayer.grid.nzc.as_slice()[mb_xy],
+                    mb_xy,
+                    true,
+                )
+            } else {
+                bs_inside_normal_p_u32(
+                    pFilter,
+                    pCurDqLayer,
+                    pDec,
+                    &pCurDqLayer.grid.nzc.as_slice()[mb_xy],
+                    mb_xy,
+                    true,
+                )
+            };
+
+            if (bs_v0 | bs_h0 | bs_v1 | bs_v2 | bs_v3 | bs_h1 | bs_h2 | bs_h3) != 0 {
+                pCurDqLayer.iMbXyIndex = mb;
+                pCurDqLayer.iMbX = fx;
+                let bs = [bs_v0, bs_v1, bs_v2, bs_v3, bs_h0, bs_h1, bs_h2, bs_h3];
+                deblocking_inter_mb_u32(pCurDqLayer, pDec, pFilter, &bs);
+            }
+        }
+        prev_type = cur_type;
+        prev_luma_zero = cur_luma_zero;
+        fx += 1;
+    }
+    pCurDqLayer.iMbXyIndex = row_end - 1;
+    pCurDqLayer.iMbX = fx - 1;
+}
+
+/// Row-level `filter_idc == 0` deblocking entry point for `finish_slice_pass3`
+/// (requires `row_start < row_end` and `pRefPicture` already recorded for the row).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deblock_slice_row_filter0(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pFilter: &mut SDeblockingFilter,
+    row_start: i32,
+    row_end: i32,
+    rx0: i32,
+    fy: i32,
+    first_mb: i32,
+    same_slice_p_base: i32,
+    is_i_slice: bool,
+    is_b_slice: bool,
+    has_skipped_nzc: bool,
+) {
+    let mb_w = pCurDqLayer.iMbWidth;
+    if !is_i_slice && !has_skipped_nzc {
+        let min_nb = if fy > 0 {
+            row_start - mb_w
+        } else if rx0 > 0 {
+            row_start - 1
+        } else {
+            row_start
+        };
+        if min_nb >= first_mb && (is_b_slice || min_nb >= same_slice_p_base) {
+            if is_b_slice {
+                deblock_inter_row_filter0::<true>(
+                    pCurDqLayer, pDec, pFilter, row_start, row_end, rx0, fy,
+                );
+            } else {
+                deblock_inter_row_filter0::<false>(
+                    pCurDqLayer, pDec, pFilter, row_start, row_end, rx0, fy,
+                );
+            }
+            return;
+        }
+    }
+    let top_flag = ((fy > 0) as i32) << TOP_FLAG_BIT;
+    let mut fx = rx0;
+    for mb in row_start..row_end {
+        pCurDqLayer.iMbXyIndex = mb;
+        pCurDqLayer.iMbX = fx;
+        let boundary_flag = top_flag | (((fx > 0) as i32) << LEFT_FLAG_BIT);
+        if is_i_slice && is_exact_intra_type(pDec.pMbType.as_slice()[mb as usize]) {
+            DeblockingIntraMb(pCurDqLayer, pDec, pFilter, boundary_flag);
+        } else {
+            wels_deblocking_mb_inner(
+                pCurDqLayer,
+                pDec,
+                pFilter,
+                boundary_flag,
+                same_slice_p_base,
+                true,
+            );
+        }
+        fx += 1;
+    }
+}
+
 // Slice-Level In-Loop Deblocking Filter Pipelines
 
 /// The two reference lists as [`PicId`]s — `SDeblockingFilter::ref_ids`'s one writer.
