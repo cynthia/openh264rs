@@ -193,6 +193,7 @@ pub struct DqLayerState {
     pub iMbXyIndex: i32,
     pub iMbWidth: i32,
     pub iMbHeight: i32,
+    pub(crate) tcoeff_row_reuse: bool,
 
     pub sRefPicListReordering: Option<SRefPicListReorderSyn>,
     pub sPredWeightTable: Option<SPredWeightTable>,
@@ -211,6 +212,17 @@ pub struct DqLayerState {
 
 impl DqLayerState {
     /// A layer whose [`grid`](Self::grid) covers `dims`, every other field zeroed.
+    /// Returns the `scaled_tcoeff` slot for `mb_xy`: column index `iMbX` while
+    /// row-pipelined slice decoding reuses the first row's slice in L2, else `mb_xy`.
+    #[inline(always)]
+    pub(crate) fn tcoeff_index(&self, mb_xy: usize) -> usize {
+        if self.tcoeff_row_reuse {
+            self.iMbX as usize
+        } else {
+            mb_xy
+        }
+    }
+
     pub fn for_grid(dims: MbDims) -> Self {
         Self {
             grid: MbGrid::new(dims),
@@ -222,6 +234,7 @@ impl DqLayerState {
             // `InitDqLayerInfo` writes them.
             iMbWidth: 0,
             iMbHeight: 0,
+            tcoeff_row_reuse: false,
             sRefPicListReordering: None,
             sPredWeightTable: None,
             sRefPicMarking: None,
@@ -4247,27 +4260,56 @@ pub fn DecodeCurrentAccessUnit(
                         ComputeColocatedTemporalScaling(pCtx, dq_cur.as_deref_mut());
                     }
 
-                    iRet =
-                        WelsDecodeSlice(pCtx, dq_cur.as_deref_mut(), bFreshSliceAvailable, pNalCur);
-
-                    if iRet != ERR_NONE {
-                        bAllRefComplete = false;
-                        HandleReferenceLostL0(pCtx);
-                        if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-                            if pCtx.iTotalNumMbRec == 0 {
-                                pCtx.pDec = None;
-                            }
-                            break 'au iRet;
+                    if let Some((dec_ret, con_ret)) = if iThreadCount <= 1
+                        && bReconstructSlice
+                        && pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE
+                    {
+                        dq_cur.as_deref_mut().and_then(|dq| {
+                            crate::decoder::decode_slice::WelsDecodeAndConstructSlice(
+                                pCtx, dq, pNalCur,
+                            )
+                        })
+                    } else {
+                        None
+                    } {
+                        if dec_ret != ERR_NONE {
+                            bAllRefComplete = false;
+                            HandleReferenceLostL0(pCtx);
                         }
-                    }
-
-                    if iThreadCount <= 1 && bReconstructSlice {
-                        iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut());
-                        if iRet != ERR_NONE {
+                        if con_ret != ERR_NONE {
+                            HandleReferenceLostL0(pCtx);
                             if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
                                 pDec.bIsComplete = false;
                             }
-                            break 'au iRet;
+                            break 'au con_ret;
+                        }
+                    } else {
+                        iRet = WelsDecodeSlice(
+                            pCtx,
+                            dq_cur.as_deref_mut(),
+                            bFreshSliceAvailable,
+                            pNalCur,
+                        );
+
+                        if iRet != ERR_NONE {
+                            bAllRefComplete = false;
+                            HandleReferenceLostL0(pCtx);
+                            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                                if pCtx.iTotalNumMbRec == 0 {
+                                    pCtx.pDec = None;
+                                }
+                                break 'au iRet;
+                            }
+                        }
+
+                        if iThreadCount <= 1 && bReconstructSlice {
+                            iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut());
+                            if iRet != ERR_NONE {
+                                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
+                                    pDec.bIsComplete = false;
+                                }
+                                break 'au iRet;
+                            }
                         }
                     }
 

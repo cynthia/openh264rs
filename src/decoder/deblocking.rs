@@ -1371,7 +1371,7 @@ fn MbUsesList1(pDec: &SPicture, iMbXy: i32) -> bool {
 }
 
 #[inline(never)]
-fn wels_deblocking_mb_inner(
+pub(crate) fn wels_deblocking_mb_inner(
     pCurDqLayer: &DqLayerState,
     pDec: &mut SPicture,
     pFilter: &mut SDeblockingFilter,
@@ -1484,7 +1484,7 @@ pub fn WelsDeblockingMb(
 
 /// The two reference lists as [`PicId`]s — `SDeblockingFilter::ref_ids`'s one writer.
 #[inline]
-fn snapshot_ref_ids(refs: &SRefPic) -> [[Option<PicId>; MAX_DPB_COUNT]; LIST_A] {
+pub(crate) fn snapshot_ref_ids(refs: &SRefPic) -> [[Option<PicId>; MAX_DPB_COUNT]; LIST_A] {
     refs.pRefList
 }
 

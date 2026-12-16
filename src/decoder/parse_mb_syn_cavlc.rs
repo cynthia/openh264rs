@@ -3947,8 +3947,9 @@ pub fn decode_mb_cavlc_residual(
     let luma_qp = (*dq.grid.luma_qp.get(iMbXy) as u8).min(51);
     let chroma_qp = *dq.grid.chroma_qp.get(iMbXy);
     let is_8x8 = mb_type != MB_TYPE_INTRA16x16 && *dq.grid.transform_size8x8_flag.get(iMbXy);
+    let tcoeff_idx = dq.tcoeff_index(iMbXy);
     let pNzc = dq.grid.nzc.get_mut(iMbXy);
-    let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(iMbXy);
+    let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(tcoeff_idx);
 
     let use_custom = pCtx.bUseScalingList && pCtx.bDequantCoeff4x4Init;
     let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {

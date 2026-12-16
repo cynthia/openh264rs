@@ -180,13 +180,17 @@ pub fn IS_SUB_4x4(sub_type: u32) -> bool {
 // Residual Properties
 pub const I16_LUMA_DC: i32 = 1;
 pub const I16_LUMA_AC: i32 = 2;
+#[allow(dead_code)]
 pub const CHROMA_DC_U: i32 = 7;
+#[allow(dead_code)]
 pub const CHROMA_DC_V: i32 = 8;
 pub const CHROMA_AC_U: i32 = 9;
 pub const CHROMA_AC_V: i32 = 10;
 pub const LUMA_DC_AC_INTRA: i32 = 11;
 pub const LUMA_DC_AC_INTER: i32 = 12;
+#[allow(dead_code)]
 pub const CHROMA_DC_U_INTER: i32 = 13;
+#[allow(dead_code)]
 pub const CHROMA_DC_V_INTER: i32 = 14;
 pub const CHROMA_AC_U_INTER: i32 = 15;
 pub const CHROMA_AC_V_INTER: i32 = 16;
@@ -919,7 +923,7 @@ pub fn WelsMbInterSampleConstruction(
     let cbp_chroma = cbp >> 4;
     let pTransformSize8x8 = *dq.grid.transform_size8x8_flag.get(iMbXy);
     let pNzc = *dq.grid.nzc.get(iMbXy);
-    let tcoeff: &[i16; 384] = dq.grid.scaled_tcoeff.get(iMbXy);
+    let tcoeff: &[i16; 384] = dq.grid.scaled_tcoeff.get(dq.tcoeff_index(iMbXy));
 
     if cbp_luma != 0 {
         if pTransformSize8x8 {
@@ -2183,29 +2187,32 @@ fn GetInterBPred(
     ERR_NONE
 }
 
-fn WelsMbInterConstruction(
+fn wels_mb_inter_construction_inner(
     pCtx: &mut SliceCtx<'_>,
     pDec: &mut SPicture,
     meta: &SliceInterMeta<'_>,
     pCurDqLayer: &mut DqLayerState,
-) -> i32 {
+    normalize_nzc: bool,
+) -> bool {
     let ret = inter_pred(pDec, meta, pCurDqLayer);
     if ret != ERR_NONE {
-        return ret;
+        return false;
     }
 
     WelsMbInterSampleConstruction(pCtx, pCurDqLayer, Some(pDec));
 
     // `decode_slice.cpp:240`. Guarded by `GetThreadCount (pCtx) <= 1` in C++, which
     // `GetThreadCount`'s hard-coded 0 makes always true.
-    nonzero_count(
-        pCurDqLayer
-            .grid
-            .nzc
-            .get_mut(pCurDqLayer.iMbXyIndex as usize),
-    );
+    if normalize_nzc {
+        nonzero_count(
+            pCurDqLayer
+                .grid
+                .nzc
+                .get_mut(pCurDqLayer.iMbXyIndex as usize),
+        );
+    }
 
-    ERR_NONE
+    true
 }
 
 /// MC-only reconstruction for inter macroblocks with cbp == 0 (incl. skip).
@@ -2261,7 +2268,10 @@ pub fn RecChroma(
     if uiCbpC == 1 || uiCbpC == 2 {
         if let Some(func) = pIdctFourResAddPredFunc {
             let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
-            let tcoeff: &[i16; 384] = pDqLayer.grid.scaled_tcoeff.get(iMBXY as usize);
+            let tcoeff: &[i16; 384] = pDqLayer
+                .grid
+                .scaled_tcoeff
+                .get(pDqLayer.tcoeff_index(iMBXY as usize));
             for i in 0..2 {
                 if let (Some(rs), Some(nzc)) = (
                     slice_array::<i16, 64>(tcoeff, 256 + (i << 6)),
@@ -2288,7 +2298,10 @@ pub fn RecI4x4Luma(
     let pIntra4x4PredMode = *pDqLayer.grid.intra4x4_final_mode.get(iMBXY as usize);
     let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
-    let tcoeff: &[i16; 384] = pDqLayer.grid.scaled_tcoeff.get(iMBXY as usize);
+    let tcoeff: &[i16; 384] = pDqLayer
+        .grid
+        .scaled_tcoeff
+        .get(pDqLayer.tcoeff_index(iMBXY as usize));
     let pIdctResAddPredFunc = pCtx.pIdctResAddPredFunc;
 
     for i in 0..16 {
@@ -2349,7 +2362,10 @@ pub fn RecI8x8Luma(
     let pIntra8x8PredMode = *pDqLayer.grid.intra4x4_final_mode.get(iMbXy as usize);
     let pNzc = *pDqLayer.grid.nzc.get(iMbXy as usize);
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
-    let tcoeff: &[i16; 384] = pDqLayer.grid.scaled_tcoeff.get(iMbXy as usize);
+    let tcoeff: &[i16; 384] = pDqLayer
+        .grid
+        .scaled_tcoeff
+        .get(pDqLayer.tcoeff_index(iMbXy as usize));
     let pIdctResAddPredFunc = pCtx.pIdctResAddPredFunc8x8;
 
     let avail = *pDqLayer.grid.intra_nxn_avail_flag.get(iMbXy as usize);
@@ -2418,7 +2434,10 @@ pub fn RecI16x16Mb(
 
     if let Some(idct_func) = pIdctFourResAddPredFunc {
         let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
-        let tcoeff: &[i16; 384] = pDqLayer.grid.scaled_tcoeff.get(iMBXY as usize);
+        let tcoeff: &[i16; 384] = pDqLayer
+            .grid
+            .scaled_tcoeff
+            .get(pDqLayer.tcoeff_index(iMBXY as usize));
         for (q, (dx, dy, nz)) in [(0isize, 0isize, 0usize), (8, 0, 2), (0, 8, 8), (8, 8, 10)]
             .into_iter()
             .enumerate()
@@ -2474,14 +2493,45 @@ pub fn WelsMbIntraPredictionConstruction(
 }
 
 #[inline(always)]
+fn wels_target_mb_construction_inner(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut SPicture,
+    meta: &SliceInterMeta<'_>,
+    normalize_nzc: bool,
+) -> (i32, bool) {
+    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
+    let mb_type = *pDec.pMbType.get(iMbXy);
+
+    if mb_type == MB_TYPE_INTRA_PCM {
+        (ERR_NONE, false)
+    } else if IS_INTRA(mb_type) {
+        WelsMbIntraPredictionConstruction(pCtx, Some(pDec), pCurDqLayer, true);
+        (ERR_NONE, false)
+    } else if IS_INTER(mb_type) {
+        let cbp = *pCurDqLayer.grid.cbp.get(iMbXy);
+        if cbp == 0 {
+            if !meta.refs_ok {
+                return (ERR_INFO_MB_RECON_FAIL, false);
+            }
+            (WelsMbInterPrediction(pDec, meta, pCurDqLayer), false)
+        } else {
+            let need_nzc =
+                wels_mb_inter_construction_inner(pCtx, pDec, meta, pCurDqLayer, normalize_nzc);
+            (ERR_NONE, need_nzc)
+        }
+    } else {
+        (ERR_INFO_MB_RECON_FAIL, false)
+    }
+}
+
+#[inline(always)]
 fn WelsTargetMbConstruction(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: Option<&mut SPicture>,
     meta: &SliceInterMeta<'_>,
 ) -> i32 {
-    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
-
     // The `pDec == NULL` arm, as the `Option`.
     let Some(pDec) = pDec else {
         return ERR_NONE;
@@ -2489,27 +2539,7 @@ fn WelsTargetMbConstruction(
     if pDec.pMbType.as_slice().is_empty() {
         return ERR_NONE;
     }
-    let mb_type = *pDec.pMbType.get(iMbXy);
-
-    if mb_type == MB_TYPE_INTRA_PCM {
-        ERR_NONE
-    } else if IS_INTRA(mb_type) {
-        WelsMbIntraPredictionConstruction(pCtx, Some(pDec), pCurDqLayer, true);
-        ERR_NONE
-    } else if IS_INTER(mb_type) {
-        let cbp = *pCurDqLayer.grid.cbp.get(iMbXy);
-        if cbp == 0 {
-            if !meta.refs_ok {
-                return ERR_INFO_MB_RECON_FAIL;
-            }
-            WelsMbInterPrediction(pDec, meta, pCurDqLayer)
-        } else {
-            WelsMbInterConstruction(pCtx, pDec, meta, pCurDqLayer);
-            ERR_NONE
-        }
-    } else {
-        ERR_INFO_MB_RECON_FAIL
-    }
+    wels_target_mb_construction_inner(pCtx, pCurDqLayer, pDec, meta, true).0
 }
 
 pub fn WelsTargetSliceConstruction(
@@ -4342,18 +4372,20 @@ fn WelsDecodeMbCabacResidualHelper(
     iScanIdxEnd: usize,
 ) -> i32 {
     {
-        let pps_sh_chroma_qp_offset = pCtx
-            .pps_of(
-                dq.sLayerInfo
-                    .sSliceInLayer
-                    .sSliceHeaderExt
-                    .sSliceHeader
-                    .pps_id,
-            )
-            .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-        let pps_layer_transform8x8 = pCtx
-            .pps_of(dq.sLayerInfo.pps_id)
-            .is_some_and(|p| p.bTransform8x8ModeFlag);
+        let sh_pps_id = dq
+            .sLayerInfo
+            .sSliceInLayer
+            .sSliceHeaderExt
+            .sSliceHeader
+            .pps_id;
+        let sh_pps = pCtx.pps_of(sh_pps_id);
+        let pps_sh_chroma_qp_offset = sh_pps.map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
+        let pps_layer_transform8x8 = if dq.sLayerInfo.pps_id == sh_pps_id {
+            sh_pps.is_some_and(|p| p.bTransform8x8ModeFlag)
+        } else {
+            pCtx.pps_of(dq.sLayerInfo.pps_id)
+                .is_some_and(|p| p.bTransform8x8ModeFlag)
+        };
         let iMbXy = dq.iMbXyIndex as usize;
         let iMbXyIndex = dq.iMbXyIndex;
         let iMbWidth = dq.iMbWidth;
@@ -4434,7 +4466,7 @@ fn WelsDecodeMbCabacResidualHelper(
             if iQpDelta > 25 || iQpDelta < -26 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
             }
-            let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(iMbXy);
+            let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(dq.tcoeff_index(iMbXy));
             let new_qp = (dq.sLayerInfo.sSliceInLayer.iLastMbQp + iQpDelta + 52) % 52;
             let iLumaQp = dq.grid.luma_qp.get_mut(iMbXy);
             *iLumaQp = new_qp as i8;
@@ -4465,29 +4497,28 @@ fn WelsDecodeMbCabacResidualHelper(
                     return ret;
                 }
                 if uiCbpLuma != 0 {
-                    for i in 0..16 {
-                        let max_idx = std::cmp::max(iScanIdxStart, 1);
-                        let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
-                        let scan_ptr = &g_kuiZigzagScan[max_idx..];
-                        let coeff_ptr = &mut scaled_tcoeff_mb[i * 16..];
-                        let ret = ParseResidualBlockCabac(
-                            pNeighAvail,
-                            pNonZeroCount,
-                            i as i32,
-                            len,
-                            scan_ptr,
-                            I16_LUMA_AC,
-                            coeff_ptr,
-                            *iLumaQp as u8,
-                            pCtx,
-                            iMbXyIndex,
-                            iMbWidth,
-                            &mut dq.grid.cbf_dc,
-                            &pDec.pMbType,
-                        );
-                        if ret != ERR_NONE {
-                            return ret;
-                        }
+                    let max_idx = std::cmp::max(iScanIdxStart, 1);
+                    let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
+                    let ret = ParseResidualBlocksCabacAc(
+                        pNeighAvail,
+                        pNonZeroCount,
+                        0,
+                        4,
+                        0x0f,
+                        false,
+                        len,
+                        &g_kuiZigzagScan[max_idx..],
+                        I16_LUMA_AC,
+                        &mut scaled_tcoeff_mb[..256],
+                        *iLumaQp as u8,
+                        pCtx,
+                        iMbXyIndex,
+                        iMbWidth,
+                        &mut dq.grid.cbf_dc,
+                        &pDec.pMbType,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                     // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
                     // copies a whole row of four 4x4 counts, not a single one.
@@ -4504,36 +4535,25 @@ fn WelsDecodeMbCabacResidualHelper(
             } else {
                 let is_intra = IS_INTRA(mb_type);
                 if *dq.grid.transform_size8x8_flag.get(iMbXy) {
-                    for iId8x8 in 0..4 {
-                        if (uiCbpLuma & (1 << iId8x8)) != 0 {
-                            scaled_tcoeff_mb[iId8x8 * 64..(iId8x8 + 1) * 64].fill(0);
-                            let iIdx = iId8x8 * 4;
-                            let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
-                            let scan_ptr = &g_kuiZigzagScan8x8[iScanIdxStart..];
-                            let res_prop = if is_intra {
-                                LUMA_DC_AC_INTRA_8
-                            } else {
-                                LUMA_DC_AC_INTER_8
-                            };
-                            let coeff_ptr = &mut scaled_tcoeff_mb[iId8x8 * 64..];
-                            let ret = ParseResidualBlockCabac8x8(
-                                pNeighAvail,
-                                pNonZeroCount,
-                                iIdx as i32,
-                                len,
-                                scan_ptr,
-                                res_prop,
-                                coeff_ptr,
-                                *iLumaQp as u8,
-                                pCtx,
-                            );
-                            if ret != ERR_NONE {
-                                return ret;
-                            }
-                        } else {
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4] as usize] = 0;
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4 + 2] as usize] = 0;
-                        }
+                    let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
+                    let res_prop = if is_intra {
+                        LUMA_DC_AC_INTRA_8
+                    } else {
+                        LUMA_DC_AC_INTER_8
+                    };
+                    let ret = ParseResidualBlocksCabac8x8(
+                        pNeighAvail,
+                        pNonZeroCount,
+                        uiCbpLuma as u8,
+                        len,
+                        &g_kuiZigzagScan8x8[iScanIdxStart..],
+                        res_prop,
+                        &mut scaled_tcoeff_mb[..256],
+                        *iLumaQp as u8,
+                        pCtx,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                     // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
                     // copies a whole row of four 4x4 counts, not a single one.
@@ -4548,39 +4568,27 @@ fn WelsDecodeMbCabacResidualHelper(
                     } else {
                         LUMA_DC_AC_INTER
                     };
-                    for iId8x8 in 0..4 {
-                        if (uiCbpLuma & (1 << iId8x8)) != 0 {
-                            scaled_tcoeff_mb[iId8x8 * 64..(iId8x8 + 1) * 64].fill(0);
-                            let mut iIdx = iId8x8 * 4;
-                            for _ in 0..4 {
-                                let len =
-                                    (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
-                                let scan_ptr = &g_kuiZigzagScan[iScanIdxStart..];
-                                let coeff_ptr = &mut scaled_tcoeff_mb[iIdx * 16..];
-                                let ret = ParseResidualBlockCabac(
-                                    pNeighAvail,
-                                    pNonZeroCount,
-                                    iIdx as i32,
-                                    len,
-                                    scan_ptr,
-                                    res_prop,
-                                    coeff_ptr,
-                                    *iLumaQp as u8,
-                                    pCtx,
-                                    iMbXyIndex,
-                                    iMbWidth,
-                                    &mut dq.grid.cbf_dc,
-                                    &pDec.pMbType,
-                                );
-                                if ret != ERR_NONE {
-                                    return ret;
-                                }
-                                iIdx += 1;
-                            }
-                        } else {
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4] as usize] = 0;
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4 + 2] as usize] = 0;
-                        }
+                    let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
+                    let ret = ParseResidualBlocksCabacAc(
+                        pNeighAvail,
+                        pNonZeroCount,
+                        0,
+                        4,
+                        uiCbpLuma as u8,
+                        true,
+                        len,
+                        &g_kuiZigzagScan[iScanIdxStart..],
+                        res_prop,
+                        &mut scaled_tcoeff_mb[..256],
+                        *iLumaQp as u8,
+                        pCtx,
+                        iMbXyIndex,
+                        iMbWidth,
+                        &mut dq.grid.cbf_dc,
+                        &pDec.pMbType,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                     // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
                     // copies a whole row of four 4x4 counts, not a single one.
@@ -4592,41 +4600,30 @@ fn WelsDecodeMbCabacResidualHelper(
                 }
             }
 
-            if uiCbpChroma == 1 || uiCbpChroma == 2 {
-                scaled_tcoeff_mb[256..384].fill(0);
-                for i in 0..2 {
-                    let res_prop = if IS_INTRA(mb_type) {
-                        if i != 0 { CHROMA_DC_V } else { CHROMA_DC_U }
-                    } else {
-                        if i != 0 {
-                            CHROMA_DC_V_INTER
-                        } else {
-                            CHROMA_DC_U_INTER
-                        }
-                    };
-                    let coeff_ptr = &mut scaled_tcoeff_mb[256 + i * 64..];
-                    let ret = ParseResidualBlockCabac(
-                        pNeighAvail,
-                        pNonZeroCount,
-                        16 + (i as i32 * 4),
-                        4,
-                        &g_kuiChromaDcScan,
-                        res_prop,
-                        coeff_ptr,
-                        dq.grid.chroma_qp.get_mut(iMbXy)[i] as u8,
-                        pCtx,
-                        iMbXyIndex,
-                        iMbWidth,
-                        &mut dq.grid.cbf_dc,
-                        &pDec.pMbType,
-                    );
-                    if ret != ERR_NONE {
-                        return ret;
-                    }
+            let chroma_dc_mask = if uiCbpChroma == 1 || uiCbpChroma == 2 {
+                let cqp_row = *dq.grid.chroma_qp.get(iMbXy);
+                let chroma_coeffs: &mut [i16; 128] =
+                    (&mut scaled_tcoeff_mb[256..384]).try_into().unwrap();
+                match ParseResidualBlocksCabacChromaDc(
+                    pNeighAvail,
+                    pNonZeroCount,
+                    IS_INTRA(mb_type),
+                    [cqp_row[0] as u8, cqp_row[1] as u8],
+                    chroma_coeffs,
+                    pCtx,
+                    iMbXyIndex,
+                    iMbWidth,
+                    &mut dq.grid.cbf_dc,
+                ) {
+                    Ok(mask) => mask,
+                    Err(ret) => return ret,
                 }
-            }
+            } else {
+                0
+            };
 
             if uiCbpChroma == 2 {
+                let cqp_row = *dq.grid.chroma_qp.get(iMbXy);
                 for i in 0..2 {
                     let res_prop = if IS_INTRA(mb_type) {
                         if i != 0 { CHROMA_AC_V } else { CHROMA_AC_U }
@@ -4637,31 +4634,28 @@ fn WelsDecodeMbCabacResidualHelper(
                             CHROMA_AC_U_INTER
                         }
                     };
-                    let mut index = 16 + (i * 4);
-                    for _ in 0..4 {
-                        let max_idx = std::cmp::max(iScanIdxStart, 1);
-                        let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
-                        let scan_ptr = &g_kuiZigzagScan[max_idx..];
-                        let coeff_ptr = &mut scaled_tcoeff_mb[index * 16..];
-                        let ret = ParseResidualBlockCabac(
-                            pNeighAvail,
-                            pNonZeroCount,
-                            index as i32,
-                            len,
-                            scan_ptr,
-                            res_prop,
-                            coeff_ptr,
-                            dq.grid.chroma_qp.get_mut(iMbXy)[i] as u8,
-                            pCtx,
-                            iMbXyIndex,
-                            iMbWidth,
-                            &mut dq.grid.cbf_dc,
-                            &pDec.pMbType,
-                        );
-                        if ret != ERR_NONE {
-                            return ret;
-                        }
-                        index += 1;
+                    let max_idx = std::cmp::max(iScanIdxStart, 1);
+                    let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
+                    let ret = ParseResidualBlocksCabacAc(
+                        pNeighAvail,
+                        pNonZeroCount,
+                        16 + i * 4,
+                        1,
+                        0x01,
+                        (chroma_dc_mask & (1 << i)) == 0,
+                        len,
+                        &g_kuiZigzagScan[max_idx..],
+                        res_prop,
+                        &mut scaled_tcoeff_mb[256 + i * 64..256 + (i + 1) * 64],
+                        cqp_row[i] as u8,
+                        pCtx,
+                        iMbXyIndex,
+                        iMbWidth,
+                        &mut dq.grid.cbf_dc,
+                        &pDec.pMbType,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                 }
                 // `ST16 (&pNzc[iMbXy][n], LD16 (&pNonZeroCount[6 + 8 * k]))`: two counts each.
@@ -4676,17 +4670,9 @@ fn WelsDecodeMbCabacResidualHelper(
                 nzc_mb[16..24].fill(0);
             }
         } else {
+            dq.grid.nzc.get_mut(iMbXy).fill(0);
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
             *dq.grid.luma_qp.get_mut(iMbXy) = last_qp as i8;
-            let pps_sh_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
             for i in 0..2 {
                 let idx = WELS_CLIP3(last_qp + pps_sh_chroma_qp_offset[i], 0, 51);
                 dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
@@ -4765,8 +4751,6 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
             return ret;
         }
 
-        let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-        nzc_mb.fill(0);
         *dq.grid.cbf_dc.get_mut(iMbXy) = 0;
 
         ret = WelsDecodeMbCabacResidualHelper(
@@ -4779,6 +4763,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
             iScanIdxEnd,
         );
         if ret != ERR_NONE {
+            dq.grid.nzc.get_mut(iMbXy).fill(0);
             return ret;
         }
 
@@ -4910,8 +4895,6 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
             }
         }
 
-        let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-        nzc_mb.fill(0);
         *dq.grid.cbf_dc.get_mut(iMbXy) = 0;
 
         ret = WelsDecodeMbCabacResidualHelper(
@@ -4924,6 +4907,7 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
             iScanIdxEnd,
         );
         if ret != ERR_NONE {
+            dq.grid.nzc.get_mut(iMbXy).fill(0);
             return ret;
         }
 
@@ -4940,6 +4924,26 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
         ERR_NONE
     }
 }
+#[inline(always)]
+fn fill_skip_neigh_avail(na: &mut SWelsNeighAvail, dq: &DqLayerState, pDec: &SPicture) {
+    let cur_xy = dq.iMbXyIndex;
+    let cur_slice = *dq.grid.slice_idc.get(cur_xy as usize);
+    if dq.iMbX != 0 {
+        let left_xy = (cur_xy - 1) as usize;
+        if *dq.grid.slice_idc.get(left_xy) == cur_slice {
+            na.iLeftAvail = 1;
+            na.iLeftType = *pDec.pMbType.get(left_xy);
+        }
+    }
+    if dq.iMbY != 0 {
+        let top_xy = (cur_xy - dq.iMbWidth) as usize;
+        if *dq.grid.slice_idc.get(top_xy) == cur_slice {
+            na.iTopAvail = 1;
+            na.iTopType = *pDec.pMbType.get(top_xy);
+        }
+    }
+}
+
 pub fn WelsDecodeMbCabacPSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
@@ -4969,7 +4973,7 @@ pub fn WelsDecodeMbCabacPSlice(
             pDec.pMv[LIST_1].get_mut(iMbXy).fill([0; MV_A]);
         }
 
-        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
+        fill_skip_neigh_avail(&mut sNeighAvail, &*dq, &*pDec);
         let mut ret = ParseSkipFlagCabac(pCtx, &sNeighAvail, &mut uiCode);
         if ret != ERR_NONE {
             return ret;
@@ -5023,6 +5027,7 @@ pub fn WelsDecodeMbCabacPSlice(
             return ERR_NONE;
         }
 
+        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
         WelsDecodeMbCabacPSliceBaseMode0(
             pCtx,
             pNalCur,
@@ -5136,8 +5141,6 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             }
         }
 
-        let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-        nzc_mb.fill(0);
         *dq.grid.cbf_dc.get_mut(iMbXy) = 0;
 
         ret = WelsDecodeMbCabacResidualHelper(
@@ -5150,6 +5153,7 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             iScanIdxEnd,
         );
         if ret != ERR_NONE {
+            dq.grid.nzc.get_mut(iMbXy).fill(0);
             return ret;
         }
 
@@ -5184,7 +5188,7 @@ pub fn WelsDecodeMbCabacBSlice(
         *dq.grid.chroma_pred_mode.get_mut(iMbXy) = C_PRED_DC as i8;
         reset_mb_8x8_flags(dq, iMbXy);
 
-        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
+        fill_skip_neigh_avail(&mut sNeighAvail, &*dq, &*pDec);
         let mut ret = ParseSkipFlagCabac(pCtx, &sNeighAvail, &mut uiCode);
         if ret != ERR_NONE {
             return ret;
@@ -5280,6 +5284,7 @@ pub fn WelsDecodeMbCabacBSlice(
             return ERR_NONE;
         }
 
+        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
         WelsDecodeMbCabacBSliceBaseMode0(
             pCtx,
             pNalCur,
@@ -5518,6 +5523,336 @@ pub fn WelsDecodeSlice(
     ERR_NONE
 }
 
+/// Row-pipelined slice decode and reconstruction (reusing the first row of
+/// `scaled_tcoeff` so active coefficients stay L2-resident and trailing rows stay
+/// untouched) followed by a single fused pass for reference-picture recording,
+/// deferred `nonzero_count` normalization (preserving raw CAVLC neighbor counts
+/// across rows), and in-loop deblocking.
+///
+/// Returns `None` without mutating decoder state when a slice falls outside the fast
+/// invariants so the caller runs the unmodified `WelsDecodeSlice` +
+/// `WelsDecodeConstructSlice` pair.
+#[inline(never)]
+pub(crate) fn WelsDecodeAndConstructSlice(
+    pCtx: &mut SWelsDecoderContext,
+    dq: &mut DqLayerState,
+    nal_idx: Option<usize>,
+) -> Option<(i32, i32)> {
+    use crate::decoder::deblocking::{
+        DeblockingAvailableNoInterlayer, WelsRecordRefPicturesMb, snapshot_ref_ids,
+        wels_deblocking_mb_inner,
+    };
+    use crate::decoder::decoder_context::{SDeblockingFilter, dec_pic, sps_of};
+
+    if pCtx.pParam.bParseOnly || parse_only(&pCtx.pParam) {
+        return None;
+    }
+    let sh = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
+    let sps_ref = sh.sps_ref?;
+    let sh_pps_id = sh.pps_id;
+    let dq_pps_id = dq.sLayerInfo.pps_id;
+    let slice_type = sh.eSliceType;
+    if dq.sLayerInfo.sSliceInLayer.eSliceType != slice_type as u8
+        || (slice_type != EWelsSliceType::I_SLICE
+            && slice_type != EWelsSliceType::P_SLICE
+            && slice_type != EWelsSliceType::B_SLICE)
+    {
+        return None;
+    }
+    let mb_w = dq.iMbWidth;
+    let mb_h = dq.iMbHeight;
+    if mb_w <= 0 || mb_w > 1024 || mb_h <= 0 {
+        return None;
+    }
+    if !pCtx.sSpsPpsCtx.bAvcBasedFlag && (mb_w << 4) != pCtx.iCurSeqIntervalMaxPicWidth {
+        return None;
+    }
+    let total_mb_count = sps_of(&pCtx.sSpsPpsCtx, Some(sps_ref))?.uiTotalMbCount as i32;
+    let first_mb = sh.iFirstMbInSlice;
+    if total_mb_count <= 0 || first_mb < 0 || first_mb >= total_mb_count {
+        return None;
+    }
+    if active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).is_some_and(|p| p.uiNumSliceGroups > 1)
+        || pps_of(&pCtx.sSpsPpsCtx, sh_pps_id).is_some_and(|p| p.uiNumSliceGroups > 1)
+    {
+        return None;
+    }
+    let dec_id = pCtx.pDec?;
+    let is_cabac =
+        active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).is_some_and(|p| p.bEntropyCodingModeFlag);
+    let init_cabac =
+        pps_of(&pCtx.sSpsPpsCtx, dq_pps_id).is_some_and(|p| p.bEntropyCodingModeFlag);
+    let constrained_intra =
+        pps_of(&pCtx.sSpsPpsCtx, sh_pps_id).is_some_and(|p| p.bConstainedIntraPredFlag);
+    let b_weighted_bipred_idc_is_1 =
+        pps_of(&pCtx.sSpsPpsCtx, dq_pps_id).is_some_and(|p| p.uiWeightedBipredIdc == 1);
+    let has_active_sps = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).is_some();
+    let active_sps_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.iSpsId);
+    let active_pps_id = active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).map(|p| p.iPpsId);
+    let quality_id = dq.sLayerInfo.sNalHeaderExt.uiQualityId;
+    let slice_qp = sh.iSliceQp;
+    let cabac_init_idc = sh.iCabacInitIdc;
+    let filter_idc = sh.uiDisableDeblockingFilterIdc as i32;
+    let alpha_off = sh.iSliceAlphaC0Offset as i8;
+    let beta_off = sh.iSliceBetaOffset as i8;
+    let slice_idc = (first_mb << 7) + dq.uiLayerDqId as i32;
+
+    if nal_idx
+        .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
+        .is_none()
+    {
+        return None;
+    }
+    let is_i_slice = slice_type == EWelsSliceType::I_SLICE;
+    let is_p_slice = slice_type == EWelsSliceType::P_SLICE;
+    let list_count = if slice_type == EWelsSliceType::B_SLICE {
+        LIST_A
+    } else {
+        1
+    };
+    if !is_i_slice {
+        for list_idx in 0..list_count {
+            for i in 0..SLICE_REF_SLOTS {
+                if ref_id(&pCtx.sRefPic, list_idx, i) == Some(dec_id) {
+                    return None;
+                }
+            }
+        }
+    }
+    for list in 0..list_count {
+        let short_cnt = pCtx.sRefPic.uiShortRefCount[list] as usize;
+        if pCtx.sRefPic.pShortRefList[list][..short_cnt]
+            .iter()
+            .any(|r| r.is_none())
+        {
+            return None;
+        }
+        let long_cnt = pCtx.sRefPic.uiLongRefCount[list] as usize;
+        if pCtx.sRefPic.pLongRefList[list][..long_cnt]
+            .iter()
+            .any(|r| r.is_none())
+        {
+            return None;
+        }
+    }
+    {
+        let pDec = dec_pic(&mut pCtx.pPicBuff, Some(dec_id))?;
+        if pDec.pMbType.as_slice().is_empty() {
+            return None;
+        }
+    }
+
+    // All preconditions passed; initialize slice state identically to `WelsDecodeSlice`.
+    dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice = 0;
+    let dec_mb_func: PWelsDecMbFunc = if is_cabac {
+        match slice_type {
+            EWelsSliceType::P_SLICE => WelsDecodeMbCabacPSlice,
+            EWelsSliceType::B_SLICE => WelsDecodeMbCabacBSlice,
+            _ => WelsDecodeMbCabacISlice,
+        }
+    } else {
+        match slice_type {
+            EWelsSliceType::P_SLICE => WelsDecodeMbCavlcPSlice,
+            EWelsSliceType::B_SLICE => WelsDecodeMbCavlcBSlice,
+            _ => WelsDecodeMbCavlcISlice,
+        }
+    };
+    pCtx.eIntraPredConstraint = IntraPredConstraint::from_flag(constrained_intra);
+    pCtx.eSliceType = slice_type;
+    if init_cabac {
+        WelsCabacContextInit(
+            &mut pCtx.pCabacCtx,
+            slice_type as u8,
+            cabac_init_idc,
+            slice_qp,
+        );
+        dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
+        let nal = nal_idx
+            .and_then(|i| cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(i)))
+            .unwrap();
+        let reader = &mut nal.sNalData.sVclNal.sSliceBitsRead;
+        let err = InitCabacDecEngineFromBS(&mut pCtx.sCabacDecEngine, reader, &pCtx.sRawData);
+        if err != ERR_NONE {
+            let con_ret = WelsTargetSliceConstruction(pCtx, dq);
+            return Some((err, con_ret));
+        }
+    }
+    WelsCalcDeqCoeffScalingList(pCtx, Some(&*dq));
+
+    let (pDec, pRefs, mut view, nal) = slice_split(pCtx, nal_idx);
+    let pNalCur = nal.unwrap();
+    let pDec = pDec.unwrap();
+    let pCtx = &mut view;
+
+    if slice_type == EWelsSliceType::B_SLICE {
+        pDec.bList1Clean = false;
+        pDec.bList1WrittenCurPic = true;
+    } else if is_p_slice && !pDec.bList1Clean && !pDec.bList1WrittenCurPic {
+        pDec.pRefIndex[LIST_1]
+            .as_mut_slice()
+            .fill([REF_NOT_IN_LIST; 16]);
+        pDec.pMv[LIST_1].as_mut_slice().fill([[0; MV_A]; 16]);
+        pDec.bList1Clean = true;
+    }
+
+    if first_mb == 0 {
+        if let Some(id) = active_sps_id {
+            pDec.iSpsId = id;
+        }
+        if let Some(id) = active_pps_id {
+            pDec.iPpsId = id;
+        }
+        pDec.uiQualityId = quality_id;
+    }
+
+    let slice_refs = if !is_i_slice {
+        SliceRefs::new(&pRefs, pCtx.sRefPic, is_p_slice)
+    } else {
+        SliceRefs::empty()
+    };
+    let slice_meta = SliceInterMeta {
+        refs: &slice_refs,
+        is_p_slice,
+        has_active_sps,
+        b_weighted_bipred_idc_is_1,
+        refs_ok: true,
+    };
+
+    let do_deblock = filter_idc == 0 || filter_idc == 2;
+    let same_slice_p_base = if slice_type != EWelsSliceType::B_SLICE {
+        first_mb
+    } else {
+        i32::MAX
+    };
+    let mut filter = SDeblockingFilter::default();
+    filter.eSliceType = slice_type as i32;
+    filter.iSliceAlphaC0Offset = alpha_off;
+    filter.iSliceBetaOffset = beta_off;
+    filter.ref_ids = snapshot_ref_ids(pCtx.sRefPic);
+
+    dq.sLayerInfo.sSliceInLayer.iMbSkipRun = -1;
+    dq.tcoeff_row_reuse = true;
+    let mut next_mb = first_mb;
+    let mut cur_x = first_mb % mb_w;
+    let mut cur_y = first_mb / mb_w;
+    let mut uiEosFlag: u32 = 0;
+    let mut decode_ret = ERR_NONE;
+    let mut skipped_nzc_mbs: Vec<i32> = Vec::new();
+
+    while next_mb < total_mb_count {
+        let strip_start = next_mb;
+        let strip_x0 = cur_x;
+        let strip_y0 = cur_y;
+        let strip_limit = (strip_start + mb_w - strip_x0).min(total_mb_count);
+        let mut mb = strip_start;
+        let mut x = strip_x0;
+        let mut y = strip_y0;
+        let mut done_decoding = false;
+
+        // Pass 1: entropy-decode one 4-row strip into `dq.grid` (fits in L2, reduces L1i switches).
+        while mb < strip_limit {
+            dq.iMbXyIndex = mb;
+            dq.iMbX = x;
+            dq.iMbY = y;
+            *dq.grid.slice_idc.get_mut(mb as usize) = slice_idc;
+            *pCtx.bMbRefConcealed = false;
+            let ret = dec_mb_func(pCtx, dq, pDec, pRefs, pNalCur, &mut uiEosFlag);
+            *dq.grid.mb_ref_concealed_flag.get_mut(mb as usize) = *pCtx.bMbRefConcealed;
+            if ret != ERR_NONE {
+                decode_ret = ret;
+                done_decoding = true;
+                break;
+            }
+            dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice += 1;
+            mb += 1;
+            x += 1;
+            if x >= mb_w {
+                x = 0;
+                y += 1;
+            }
+            if uiEosFlag != 0 {
+                done_decoding = true;
+                break;
+            }
+        }
+        let strip_end = mb;
+        next_mb = mb;
+        cur_x = x;
+        cur_y = y;
+
+        // Pass 2: reconstruct the just-decoded strip while `scaled_tcoeff` is hot in L2.
+        let mut rx = strip_x0;
+        let mut ry = strip_y0;
+        for rmb in strip_start..strip_end {
+            dq.iMbXyIndex = rmb;
+            dq.iMbX = rx;
+            dq.iMbY = ry;
+            rx += 1;
+            if rx >= mb_w {
+                rx = 0;
+                ry += 1;
+            }
+            let (ret, ran_inter_recon) =
+                wels_target_mb_construction_inner(pCtx, dq, pDec, &slice_meta, false);
+            if ret != ERR_NONE {
+                dq.tcoeff_row_reuse = false;
+                return Some((decode_ret, ERR_INFO_MB_RECON_FAIL));
+            }
+            let idx = rmb as usize;
+            if !ran_inter_recon && IS_INTER(*pDec.pMbType.get(idx)) && *dq.grid.cbp.get(idx) != 0 {
+                skipped_nzc_mbs.push(rmb);
+            }
+            let flag = dq.grid.mb_correctly_decoded_flag.get_mut(idx);
+            if !*flag {
+                *flag = true;
+                if *dq.grid.mb_ref_concealed_flag.get(idx) {
+                    pDec.iMbEcedPropNum += 1;
+                }
+                *pCtx.iTotalNumMbRec += 1;
+            }
+            if *pCtx.iTotalNumMbRec > total_mb_count {
+                dq.tcoeff_row_reuse = false;
+                return Some((decode_ret, ERR_INFO_MB_NUM_EXCEED_FAIL));
+            }
+        }
+
+        if done_decoding {
+            break;
+        }
+    }
+
+    dq.tcoeff_row_reuse = false;
+    pDec.iWidthInPixel = mb_w << 4;
+    pDec.iHeightInPixel = mb_h << 4;
+    let total_decoded = dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
+    let end_mb = (first_mb + total_decoded).min(total_mb_count);
+    let mut fx = first_mb % mb_w;
+    let mut fy = first_mb / mb_w;
+    for mb in first_mb..end_mb {
+        WelsRecordRefPicturesMb(pCtx, dq, pDec, mb);
+        let u = mb as usize;
+        if IS_INTER(*pDec.pMbType.get(u))
+            && *dq.grid.cbp.get(u) != 0
+            && (skipped_nzc_mbs.is_empty() || !skipped_nzc_mbs.contains(&mb))
+        {
+            nonzero_count(dq.grid.nzc.get_mut(u));
+        }
+        if do_deblock {
+            dq.iMbXyIndex = mb;
+            dq.iMbX = fx;
+            dq.iMbY = fy;
+            let boundary_flag = DeblockingAvailableNoInterlayer(dq, filter_idc);
+            wels_deblocking_mb_inner(dq, pDec, &mut filter, boundary_flag, same_slice_p_base, true);
+        }
+        fx += 1;
+        if fx >= mb_w {
+            fx = 0;
+            fy += 1;
+        }
+    }
+    Some((decode_ret, ERR_NONE))
+}
+
 use crate::common::deblocking_common::nonzero_count;
 use crate::decoder::cabac_decoder::{
     InitCabacDecEngineFromBS, RestoreCabacDecEngineToBS, WelsCabacContextInit,
@@ -5538,7 +5873,8 @@ use crate::decoder::parse_mb_syn_cabac::{
     ParseCbpInfoCabac, ParseDeltaQpCabac, ParseEndOfSliceCabac, ParseIPCMInfoCabac,
     ParseInterBMotionInfoCabac, ParseInterPMotionInfoCabac, ParseIntraPredModeChromaCabac,
     ParseIntraPredModeLumaCabac, ParseMBTypeBSliceCabac, ParseMBTypeISliceCabac,
-    ParseMBTypePSliceCabac, ParseResidualBlockCabac, ParseResidualBlockCabac8x8,
+    ParseMBTypePSliceCabac, ParseResidualBlockCabac, ParseResidualBlocksCabac8x8,
+    ParseResidualBlocksCabacAc, ParseResidualBlocksCabacChromaDc,
     ParseSkipFlagCabac, ParseTransformSize8x8FlagCabac,
 };
 use crate::decoder::parse_mb_syn_cavlc::{
