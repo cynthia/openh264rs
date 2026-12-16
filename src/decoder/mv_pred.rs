@@ -1112,8 +1112,8 @@ pub fn PredMvBDirectSpatial(
         *pCurDqLayer.grid.direct.get_mut(iMbXy) = [1; 16];
         *pDec.pRefIndex[LIST_0].get_mut(iMbXy) = [out_ref[LIST_0]; 16];
         *pDec.pRefIndex[LIST_1].get_mut(iMbXy) = [out_ref[LIST_1]; 16];
-        *pDec.pMv[LIST_0].get_mut(iMbXy) = [out_mv[LIST_0]; 16];
-        *pDec.pMv[LIST_1].get_mut(iMbXy) = [out_mv[LIST_1]; 16];
+        pDec.pMv[LIST_0].get_mut(iMbXy).fill(out_mv[LIST_0]);
+        pDec.pMv[LIST_1].get_mut(iMbXy).fill(out_mv[LIST_1]);
         *pCurDqLayer.grid.mvd[LIST_0].get_mut(iMbXy) = [[0; 2]; 16];
         *pCurDqLayer.grid.mvd[LIST_1].get_mut(iMbXy) = [[0; 2]; 16];
     } else if !use_legacy_8x8 {
@@ -1333,7 +1333,7 @@ pub fn UpdateP16x16MotionInfo(
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
 
     *pDec.pRefIndex[listIdx].get_mut(iMbXy) = [iRef; 16];
-    *pDec.pMv[listIdx].get_mut(iMbXy) = [kiMV; 16];
+    pDec.pMv[listIdx].get_mut(iMbXy).fill(kiMV);
 }
 
 /// Updates reference index cache for a 16x16 macroblock.
@@ -1360,7 +1360,7 @@ pub fn UpdateP16x16MotionOnly(
     let kiMV = *iMVs;
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
 
-    *pDec.pMv[listIdx as usize].get_mut(iMbXy) = [kiMV; 16];
+    pDec.pMv[listIdx as usize].get_mut(iMbXy).fill(kiMV);
 }
 
 /// Updates reference index and motion vector caches for a 16x8 macroblock partition.
@@ -1515,6 +1515,12 @@ pub fn UpdateP16x16MvdCabac(pCurDqLayer: &mut DqLayerState, pMvd: &[i16; 2], iLi
 // Direct 8x8 Motion Vector Fill Routines
 // ============================================================================
 
+#[inline(always)]
+fn fill_mv_2x2(arr: &mut [[i16; 2]], idx: usize, stride: usize, v: [i16; 2]) {
+    arr[idx..idx + 2].fill(v);
+    arr[idx + stride..idx + stride + 2].fill(v);
+}
+
 /// Populates motion vectors and clears MVDs for spatial direct 8x8 and 4x4 sub-partitions.
 pub fn FillSpatialDirect8x8Mv(
     pCurDqLayer: &mut DqLayerState,
@@ -1566,57 +1572,17 @@ pub fn FillSpatialDirect8x8Mv(
         }
 
         if IS_SUB_8x8(subMbType) {
-            {
-                let dec_mv_l0 = pDec.pMv[LIST_0].get_mut(iMbXy);
-                dec_mv_l0[iScan4Idx] = mv_l0;
-                dec_mv_l0[iScan4Idx + 1] = mv_l0;
-                dec_mv_l0[iScan4Idx + 4] = mv_l0;
-                dec_mv_l0[iScan4Idx + 4 + 1] = mv_l0;
-
-                let dec_mv_l1 = pDec.pMv[LIST_1].get_mut(iMbXy);
-                dec_mv_l1[iScan4Idx] = mv_l1;
-                dec_mv_l1[iScan4Idx + 1] = mv_l1;
-                dec_mv_l1[iScan4Idx + 4] = mv_l1;
-                dec_mv_l1[iScan4Idx + 4 + 1] = mv_l1;
-            }
-            {
-                let mvd_l0 = pCurDqLayer.grid.mvd[LIST_0].get_mut(iMbXy);
-                mvd_l0[iScan4Idx] = [0, 0];
-                mvd_l0[iScan4Idx + 1] = [0, 0];
-                mvd_l0[iScan4Idx + 4] = [0, 0];
-                mvd_l0[iScan4Idx + 4 + 1] = [0, 0];
-
-                let mvd_l1 = pCurDqLayer.grid.mvd[LIST_1].get_mut(iMbXy);
-                mvd_l1[iScan4Idx] = [0, 0];
-                mvd_l1[iScan4Idx + 1] = [0, 0];
-                mvd_l1[iScan4Idx + 4] = [0, 0];
-                mvd_l1[iScan4Idx + 4 + 1] = [0, 0];
-            }
+            fill_mv_2x2(pDec.pMv[LIST_0].get_mut(iMbXy), iScan4Idx, 4, mv_l0);
+            fill_mv_2x2(pDec.pMv[LIST_1].get_mut(iMbXy), iScan4Idx, 4, mv_l1);
+            fill_mv_2x2(pCurDqLayer.grid.mvd[LIST_0].get_mut(iMbXy), iScan4Idx, 4, [0, 0]);
+            fill_mv_2x2(pCurDqLayer.grid.mvd[LIST_1].get_mut(iMbXy), iScan4Idx, 4, [0, 0]);
             if let Some(pMotionVector) = pMotionVector.as_deref_mut() {
-                let mv_cache_l0 = &mut pMotionVector[LIST_0];
-                mv_cache_l0[iCacheIdx] = mv_l0;
-                mv_cache_l0[iCacheIdx + 1] = mv_l0;
-                mv_cache_l0[iCacheIdx + 6] = mv_l0;
-                mv_cache_l0[iCacheIdx + 6 + 1] = mv_l0;
-
-                let mv_cache_l1 = &mut pMotionVector[LIST_1];
-                mv_cache_l1[iCacheIdx] = mv_l1;
-                mv_cache_l1[iCacheIdx + 1] = mv_l1;
-                mv_cache_l1[iCacheIdx + 6] = mv_l1;
-                mv_cache_l1[iCacheIdx + 6 + 1] = mv_l1;
+                fill_mv_2x2(&mut pMotionVector[LIST_0], iCacheIdx, 6, mv_l0);
+                fill_mv_2x2(&mut pMotionVector[LIST_1], iCacheIdx, 6, mv_l1);
             }
             if let Some(pMvdCache) = pMvdCache.as_deref_mut() {
-                let mvd_cache_l0 = &mut pMvdCache[LIST_0];
-                mvd_cache_l0[iCacheIdx] = [0, 0];
-                mvd_cache_l0[iCacheIdx + 1] = [0, 0];
-                mvd_cache_l0[iCacheIdx + 6] = [0, 0];
-                mvd_cache_l0[iCacheIdx + 6 + 1] = [0, 0];
-
-                let mvd_cache_l1 = &mut pMvdCache[LIST_1];
-                mvd_cache_l1[iCacheIdx] = [0, 0];
-                mvd_cache_l1[iCacheIdx + 1] = [0, 0];
-                mvd_cache_l1[iCacheIdx + 6] = [0, 0];
-                mvd_cache_l1[iCacheIdx + 6 + 1] = [0, 0];
+                fill_mv_2x2(&mut pMvdCache[LIST_0], iCacheIdx, 6, [0, 0]);
+                fill_mv_2x2(&mut pMvdCache[LIST_1], iCacheIdx, 6, [0, 0]);
             }
         } else {
             pDec.pMv[LIST_0].get_mut(iMbXy)[iScan4Idx] = mv_l0;

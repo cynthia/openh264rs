@@ -40,6 +40,14 @@ pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
 }
 
 #[inline(always)]
+pub fn idct_two_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 128]) {
+    idct_res_add_pred8x8_c(pred, rs[..64].first_chunk::<64>().unwrap());
+    pred.with_offset(8, 0, |c| {
+        idct_res_add_pred8x8_c(c, rs[64..128].first_chunk::<64>().unwrap());
+    });
+}
+
+#[inline(always)]
 pub fn idct_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[i16; 16]) {
     idct_t4_rec_c(rec, pred, dct)
 }

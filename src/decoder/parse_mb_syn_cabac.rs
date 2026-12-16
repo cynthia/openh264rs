@@ -3677,9 +3677,51 @@ fn parse_residual_blocks_cabac_8x8_fallback(
 /// Decodes all four 8x8 luma residual blocks of a macroblock (gated by `quad_mask`) in one
 /// call, keeping `CabacState` in registers across active blocks and hoisting `uiQp` shift
 /// math, `pDeQuantMul`, `ctx8`, and `pScanTable` slicing once per macroblock.
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_8x8_baseline(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    quad_mask: u8,
+    pScanTable: &[u8],
+    iResProperty: i32,
+    coeffs: &mut [i16],
+    uiQp: u8,
+    pCtx: &mut SliceCtx<'_>,
+) -> i32 {
+    parse_residual_blocks_cabac_8x8_body(
+        pNeighAvail, pNonZeroCountCache, quad_mask, pScanTable, iResProperty, coeffs, uiQp, pCtx,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ParseResidualBlocksCabac8x8(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    quad_mask: u8,
+    pScanTable: &[u8],
+    iResProperty: i32,
+    coeffs: &mut [i16],
+    uiQp: u8,
+    pCtx: &mut SliceCtx<'_>,
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cabac_8x8(
+            pNeighAvail, pNonZeroCountCache, quad_mask, pScanTable, iResProperty, coeffs, uiQp,
+            pCtx, tok,
+        );
+    }
+    parse_residual_blocks_cabac_8x8_baseline(
+        pNeighAvail, pNonZeroCountCache, quad_mask, pScanTable, iResProperty, coeffs, uiQp, pCtx,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_residual_blocks_cabac_8x8_body(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
     quad_mask: u8,
@@ -4348,9 +4390,61 @@ fn quad_nzc_base(quad_idx: usize) -> usize {
 
 /// `quad_cfg` packs `(base_idx & 0xff) | (num_quads << 8) | (quad_mask << 16) | (zero_quad_mask << 24)`.
 /// `prop_qp` packs `(iResProperty & 0xffff) | ((uiQp as u32) << 16)`.
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_ac_baseline(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    quad_cfg: u32,
+    scan_start: usize,
+    prop_qp: u32,
+    coeffs: &mut [i16],
+    curr_mb_type: u32,
+    pCtx: &mut SliceCtx<'_>,
+    iCurrBlkXy: i32,
+    iMbWidth: i32,
+    cbf_dc: &mut MbArray<u16>,
+    mb_type: &MbArray<u32>,
+) -> i32 {
+    parse_residual_blocks_cabac_ac_body(
+        pNeighAvail, pNonZeroCountCache, quad_cfg, scan_start, prop_qp, coeffs, curr_mb_type, pCtx,
+        iCurrBlkXy, iMbWidth, cbf_dc, mb_type,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ParseResidualBlocksCabacAc(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    quad_cfg: u32,
+    scan_start: usize,
+    prop_qp: u32,
+    coeffs: &mut [i16],
+    curr_mb_type: u32,
+    pCtx: &mut SliceCtx<'_>,
+    iCurrBlkXy: i32,
+    iMbWidth: i32,
+    cbf_dc: &mut MbArray<u16>,
+    mb_type: &MbArray<u32>,
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cabac_ac(
+            pNeighAvail, pNonZeroCountCache, quad_cfg, scan_start, prop_qp, coeffs, curr_mb_type,
+            pCtx, iCurrBlkXy, iMbWidth, cbf_dc, mb_type, tok,
+        );
+    }
+    parse_residual_blocks_cabac_ac_baseline(
+        pNeighAvail, pNonZeroCountCache, quad_cfg, scan_start, prop_qp, coeffs, curr_mb_type, pCtx,
+        iCurrBlkXy, iMbWidth, cbf_dc, mb_type,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_residual_blocks_cabac_ac_body(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
     quad_cfg: u32,
@@ -4449,9 +4543,65 @@ pub(crate) fn ParseResidualBlocksCabacAc(
     )
 }
 
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_ac_scaled_fallback(
+    pNonZeroCountCache: &mut [u8; 48],
+    q0: usize,
+    num_quads: usize,
+    quad_mask: u8,
+    zero_quad_mask: u8,
+    res: usize,
+    i1: usize,
+    is_intra: usize,
+    scan_start: usize,
+    coeffs: &mut [i16],
+    custom_dequant: &[u32; 16],
+    cabac_win: &[u8],
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
+) -> i32 {
+    parse_residual_blocks_cabac_ac_scaled_body(
+        pNonZeroCountCache, q0, num_quads, quad_mask, zero_quad_mask, res, i1, is_intra,
+        scan_start, coeffs, custom_dequant, cabac_win, ctxs, engine,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn parse_residual_blocks_cabac_ac_scaled(
+    pNonZeroCountCache: &mut [u8; 48],
+    q0: usize,
+    num_quads: usize,
+    quad_mask: u8,
+    zero_quad_mask: u8,
+    res: usize,
+    i1: usize,
+    is_intra: usize,
+    scan_start: usize,
+    coeffs: &mut [i16],
+    custom_dequant: &[u32; 16],
+    cabac_win: &[u8],
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cabac_ac_scaled_call(
+            pNonZeroCountCache, q0, num_quads, quad_mask, zero_quad_mask, res, i1, is_intra,
+            scan_start, coeffs, custom_dequant, cabac_win, ctxs, engine, tok,
+        );
+    }
+    parse_residual_blocks_cabac_ac_scaled_fallback(
+        pNonZeroCountCache, q0, num_quads, quad_mask, zero_quad_mask, res, i1, is_intra,
+        scan_start, coeffs, custom_dequant, cabac_win, ctxs, engine,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_residual_blocks_cabac_ac_scaled_body(
     pNonZeroCountCache: &mut [u8; 48],
     q0: usize,
     num_quads: usize,
@@ -4695,9 +4845,55 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
 /// registers across both CBF bins and zeroing a plane's 64 `i16` coefficients only when its
 /// DC CBF is nonzero (otherwise clearing just the four DC slots `0, 16, 32, 48` checked by
 /// `idct_four_res_add_pred`). Returns a 2-bit mask of planes whose 64-entry buffer was zeroed.
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_chroma_dc_fallback(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    is_intra: bool,
+    chroma_qp: [u8; 2],
+    chroma_coeffs: &mut [i16; 128],
+    pCtx: &mut SliceCtx<'_>,
+    iCurrBlkXy: i32,
+    iMbWidth: i32,
+    cbf_dc: &mut MbArray<u16>,
+) -> Result<u8, i32> {
+    parse_residual_blocks_cabac_chroma_dc_body(
+        pNeighAvail, pNonZeroCountCache, is_intra, chroma_qp, chroma_coeffs, pCtx, iCurrBlkXy,
+        iMbWidth, cbf_dc,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ParseResidualBlocksCabacChromaDc(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    is_intra: bool,
+    chroma_qp: [u8; 2],
+    chroma_coeffs: &mut [i16; 128],
+    pCtx: &mut SliceCtx<'_>,
+    iCurrBlkXy: i32,
+    iMbWidth: i32,
+    cbf_dc: &mut MbArray<u16>,
+) -> Result<u8, i32> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cabac_chroma_dc(
+            pNeighAvail, pNonZeroCountCache, is_intra, chroma_qp, chroma_coeffs, pCtx, iCurrBlkXy,
+            iMbWidth, cbf_dc, tok,
+        );
+    }
+    parse_residual_blocks_cabac_chroma_dc_fallback(
+        pNeighAvail, pNonZeroCountCache, is_intra, chroma_qp, chroma_coeffs, pCtx, iCurrBlkXy,
+        iMbWidth, cbf_dc,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_residual_blocks_cabac_chroma_dc_body(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
     is_intra: bool,

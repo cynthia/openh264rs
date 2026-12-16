@@ -1463,8 +1463,8 @@ pub(crate) fn parse_inter_p_16x16_cavlc(
         return ret;
     }
     mv[1] = mv[1].wrapping_add(i_code as i16);
-    *pDec.pRefIndex[LIST_0].get_mut(mb_xy) = [iref; 16];
-    *pDec.pMv[LIST_0].get_mut(mb_xy) = [mv; 16];
+    pDec.pRefIndex[LIST_0].get_mut(mb_xy).fill(iref);
+    pDec.pMv[LIST_0].get_mut(mb_xy).fill(mv);
     ERR_NONE
 }
 
@@ -1540,8 +1540,8 @@ pub(crate) fn parse_inter_b_16x16_cavlc(
         } else {
             [0i16; 2]
         };
-        *pDec.pRefIndex[list].get_mut(mb_xy) = [ref_idx[list]; 16];
-        *pDec.pMv[list].get_mut(mb_xy) = [mv; 16];
+        pDec.pRefIndex[list].get_mut(mb_xy).fill(ref_idx[list]);
+        pDec.pMv[list].get_mut(mb_xy).fill(mv);
     }
     ERR_NONE
 }
@@ -3618,7 +3618,7 @@ fn nc_idx_from_neighbors(na: i8, nb: i8) -> usize {
 /// EOF unread bits read as zero (matching `SHIFT_BUFFER`) and `remain` may go negative
 /// while `bit_pos()` stays exact. Whenever `rest.len() >= safe_rem_len`, we know
 /// `bit_pos() <= limit_bit` without recomputing `bit_pos()`.
-struct CavlcBitReader<'a> {
+pub(crate) struct CavlcBitReader<'a> {
     cache: u64,
     remain: i32,
     rest: &'a [u8],
@@ -3979,8 +3979,37 @@ const fn pack_quad_4x4(
         | ((max_level_prefix as u32) << 24)
 }
 
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
+fn decode_cavlc_4x4_quad_default_fallback(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    zz_dq: &[u32; 16],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    decode_cavlc_4x4_quad_default_body(br, pVlcTable, nzc, zz_dq, blk64, meta)
+}
+
+#[inline(always)]
 fn decode_cavlc_4x4_quad_default(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    zz_dq: &[u32; 16],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cavlc_4x4_quad(br, pVlcTable, nzc, zz_dq, blk64, meta, tok);
+    }
+    decode_cavlc_4x4_quad_default_fallback(br, pVlcTable, nzc, zz_dq, blk64, meta)
+}
+
+#[inline(always)]
+pub(crate) fn decode_cavlc_4x4_quad_default_body(
     br: &mut CavlcBitReader<'_>,
     pVlcTable: &SVlcTable,
     nzc: &mut [u8; 48],
@@ -4129,8 +4158,37 @@ fn decode_cavlc_4x4_quad_custom(
     ret
 }
 
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
+fn decode_cavlc_8x8_quad_default_fallback(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    zz_dq: &[[u32; 16]; 4],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    decode_cavlc_8x8_quad_default_body(br, pVlcTable, nzc, zz_dq, blk64, meta)
+}
+
+#[inline(always)]
 fn decode_cavlc_8x8_quad_default(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    zz_dq: &[[u32; 16]; 4],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cavlc_8x8_quad(br, pVlcTable, nzc, zz_dq, blk64, meta, tok);
+    }
+    decode_cavlc_8x8_quad_default_fallback(br, pVlcTable, nzc, zz_dq, blk64, meta)
+}
+
+#[inline(always)]
+pub(crate) fn decode_cavlc_8x8_quad_default_body(
     br: &mut CavlcBitReader<'_>,
     pVlcTable: &SVlcTable,
     nzc: &mut [u8; 48],
@@ -4455,8 +4513,35 @@ fn cavlc_block_i16_dc(
     ret
 }
 
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), cold)]
 #[inline(never)]
+fn cavlc_block_chroma_dc_fallback(
+    br: &mut CavlcBitReader<'_>,
+    max_lp: i32,
+    mul0: i64,
+    shift: u32,
+    blk64: &mut [i16; 64],
+) -> i32 {
+    cavlc_block_chroma_dc_body(br, max_lp, mul0, shift, blk64)
+}
+
+#[inline(always)]
 fn cavlc_block_chroma_dc(
+    br: &mut CavlcBitReader<'_>,
+    max_lp: i32,
+    mul0: i64,
+    shift: u32,
+    blk64: &mut [i16; 64],
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(tok) = crate::simd::tokens::Bmi2LzcntToken::try_fast_enabled() {
+        return crate::simd::bmi2_dispatch::cavlc_chroma_dc(br, max_lp, mul0, shift, blk64, tok);
+    }
+    cavlc_block_chroma_dc_fallback(br, max_lp, mul0, shift, blk64)
+}
+
+#[inline(always)]
+pub(crate) fn cavlc_block_chroma_dc_body(
     br: &mut CavlcBitReader<'_>,
     max_lp: i32,
     mul0: i64,

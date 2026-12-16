@@ -927,25 +927,39 @@ fn inter_add_residual(
         let pTransformSize8x8 = *dq.grid.transform_size8x8_flag.get(iMbXy);
         if pTransformSize8x8 {
             if has_idct8 {
-                for i in 0..4 {
-                    if (cbp_luma & (1 << i)) != 0 {
-                        let iIndex = g_kuiMbCountScan4Idx[i << 2] as usize;
-                        if pNzc[iIndex] != 0
-                            || pNzc[iIndex + 1] != 0
-                            || pNzc[iIndex + 4] != 0
-                            || pNzc[iIndex + 5] != 0
-                        {
-                            let (dx, dy) =
-                                (((iIndex % 4) << 2) as isize, ((iIndex >> 2) << 2) as isize);
-                            if let Some(rs) = slice_array::<i16, 64>(tcoeff, i << 6) {
-                                crate::decoder::decode_mb_aux::idct_res_add_pred8x8(
-                                    &mut pDec
-                                        .plane_mut(0)
-                                        .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
-                                    rs,
-                                );
-                            }
+                let y0 = mb_y << 4;
+                let x0 = mb_x << 4;
+                let active = |i: usize, nz: usize| -> bool {
+                    (cbp_luma & (1 << i)) != 0
+                        && (pNzc[nz] | pNzc[nz + 1] | pNzc[nz + 4] | pNzc[nz + 5]) != 0
+                };
+                for (row, nz0) in [(0usize, 0usize), (1, 8)] {
+                    let i0 = row << 1;
+                    let a0 = active(i0, nz0);
+                    let a1 = active(i0 + 1, nz0 + 2);
+                    if !(a0 || a1) {
+                        continue;
+                    }
+                    let dy = (row << 3) as isize;
+                    if a0 && a1 {
+                        if let Some(rs2) = slice_array::<i16, 128>(tcoeff, i0 << 6) {
+                            crate::decoder::decode_mb_aux::idct_two_res_add_pred8x8(
+                                &mut pDec.plane_mut(0).cursor_mut(x0, y0 + dy),
+                                rs2,
+                            );
                         }
+                    } else if a0 {
+                        if let Some(rs) = slice_array::<i16, 64>(tcoeff, i0 << 6) {
+                            crate::decoder::decode_mb_aux::idct_res_add_pred8x8(
+                                &mut pDec.plane_mut(0).cursor_mut(x0, y0 + dy),
+                                rs,
+                            );
+                        }
+                    } else if let Some(rs) = slice_array::<i16, 64>(tcoeff, (i0 + 1) << 6) {
+                        crate::decoder::decode_mb_aux::idct_res_add_pred8x8(
+                            &mut pDec.plane_mut(0).cursor_mut(x0 + 8, y0 + dy),
+                            rs,
+                        );
                     }
                 }
             }
@@ -974,6 +988,12 @@ fn inter_add_residual(
 
     if cbp_chroma != 0 && has_idct4 {
         for (plane, (coeff, nz)) in [(256usize, 16usize), (320, 18)].into_iter().enumerate() {
+            if (pNzc[nz] | pNzc[nz + 1] | pNzc[nz + 4] | pNzc[nz + 5]) == 0
+                && (tcoeff[coeff] | tcoeff[coeff + 16] | tcoeff[coeff + 32] | tcoeff[coeff + 48])
+                    == 0
+            {
+                continue;
+            }
             if let (Some(rs), Some(nzc)) = (
                 slice_array::<i16, 64>(tcoeff, coeff),
                 slice_array::<i8, 6>(pNzc, nz),
@@ -1359,9 +1379,20 @@ fn base_mc_other<const W: usize, const H: usize>(
     );
 }
 
+#[inline(always)]
+fn copy_rows_fixed<const W: usize>(mut s: &[u8], mut d: &mut [u8], ss: usize, ds: usize, h: usize) {
+    for _ in 1..h {
+        *d.first_chunk_mut::<W>().unwrap() = *s.first_chunk::<W>().unwrap();
+        s = &s[ss..];
+        d = &mut d[ds..];
+    }
+    *d.first_chunk_mut::<W>().unwrap() = *s.first_chunk::<W>().unwrap();
+}
+
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_plane_run(
+fn copy_plane_run_fallback(
     src: &crate::safe::plane::PaddedPlane,
     dst: &mut crate::safe::plane::PaddedPlane,
     sx: isize,
@@ -1375,6 +1406,56 @@ fn copy_plane_run(
         dst.row_mut(ly + r, lx, w)
             .copy_from_slice(src.row(sy + r, sx, w));
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_plane_run(
+    src: &crate::safe::plane::PaddedPlane,
+    dst: &mut crate::safe::plane::PaddedPlane,
+    sx: isize,
+    sy: isize,
+    lx: isize,
+    ly: isize,
+    w: usize,
+    h: isize,
+) {
+    let hu = h as usize;
+    let ss = src.stride();
+    let ds = dst.stride();
+    if hu > 0 && w > 0 && ss >= w && ds >= w {
+        let s_rel = sy.checked_mul(ss as isize).and_then(|v| v.checked_add(sx));
+        let d_rel = ly.checked_mul(ds as isize).and_then(|v| v.checked_add(lx));
+        if let (Some(so), Some(do_)) = (
+            s_rel.and_then(|r| src.origin().checked_add_signed(r)),
+            d_rel.and_then(|r| dst.origin().checked_add_signed(r)),
+        ) {
+            let s_span = (hu - 1) * ss + w;
+            let d_span = (hu - 1) * ds + w;
+            if let (Some(mut sb), Some(mut db)) = (
+                src.as_slice().get(so..so + s_span),
+                dst.as_mut_slice().get_mut(do_..do_ + d_span),
+            ) {
+                match w {
+                    16 => copy_rows_fixed::<16>(sb, db, ss, ds, hu),
+                    24 => copy_rows_fixed::<24>(sb, db, ss, ds, hu),
+                    32 => copy_rows_fixed::<32>(sb, db, ss, ds, hu),
+                    48 => copy_rows_fixed::<48>(sb, db, ss, ds, hu),
+                    64 => copy_rows_fixed::<64>(sb, db, ss, ds, hu),
+                    _ => {
+                        for _ in 1..hu {
+                            db[..w].copy_from_slice(&sb[..w]);
+                            sb = &sb[ss..];
+                            db = &mut db[ds..];
+                        }
+                        db[..w].copy_from_slice(&sb[..w]);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    copy_plane_run_fallback(src, dst, sx, sy, lx, ly, w, h);
 }
 
 /// Copies `count` horizontally contiguous 16x16 macroblocks from `pic` to `dst` when every

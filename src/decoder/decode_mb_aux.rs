@@ -113,6 +113,12 @@ pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
     kernels::dct::idct_res_add_pred8x8(pred, rs)
 }
 
+/// Two horizontally adjacent 8x8 inverse integer DCTs (`rs[..64]` at `pred`, `rs[64..]` at
+/// `pred + 8`), dispatched via [`kernels::dct::idct_two_res_add_pred8x8`].
+pub(crate) fn idct_two_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 128]) {
+    kernels::dct::idct_two_res_add_pred8x8(pred, rs)
+}
+
 /// Scalar 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to `pred`
 /// and saturated to `[0, 255]` in place.
 ///

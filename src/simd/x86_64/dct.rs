@@ -251,15 +251,61 @@ fn idct_col_butterfly_i32_avx2(g0: __m128i, g1: __m128i, g2: __m128i, g3: __m128
 }
 
 #[target_feature(enable = "avx2")]
+#[inline]
+fn idct_four_horiz_avx2(rs: &[i16; 64], mask: u8) -> (__m256i, __m256i, __m256i, __m256i) {
+    let (l01, l23, r01, r23) = load_quad_masked_avx2(rs, mask);
+
+    // Transpose each 4x4 block in-lane into columns `c0..c3` (12 unpacks instead of 16).
+    let la0 = _mm256_unpacklo_epi16(l01, l23);
+    let la1 = _mm256_unpackhi_epi16(l01, l23);
+    let lc01 = _mm256_unpacklo_epi16(la0, la1);
+    let lc23 = _mm256_unpackhi_epi16(la0, la1);
+
+    let ra0 = _mm256_unpacklo_epi16(r01, r23);
+    let ra1 = _mm256_unpackhi_epi16(r01, r23);
+    let rc01 = _mm256_unpacklo_epi16(ra0, ra1);
+    let rc23 = _mm256_unpackhi_epi16(ra0, ra1);
+
+    let c0 = _mm256_unpacklo_epi64(lc01, rc01);
+    let c1 = _mm256_unpackhi_epi64(lc01, rc01);
+    let c2 = _mm256_unpacklo_epi64(lc23, rc23);
+    let c3 = _mm256_unpackhi_epi64(lc23, rc23);
+
+    // Horizontal 1D IDCT butterfly (wrapping i16, matching `idct_res_add_pred_c`).
+    let t0 = _mm256_add_epi16(c0, c2);
+    let t1 = _mm256_sub_epi16(c0, c2);
+    let t2 = _mm256_sub_epi16(_mm256_srai_epi16::<1>(c1), c3);
+    let t3 = _mm256_add_epi16(c1, _mm256_srai_epi16::<1>(c3));
+
+    let s0 = _mm256_add_epi16(t0, t3);
+    let s1 = _mm256_add_epi16(t1, t2);
+    let s2 = _mm256_sub_epi16(t1, t2);
+    let s3 = _mm256_sub_epi16(t0, t3);
+
+    // Transpose back in-lane so `g0..g3` hold rows 0..3 as `[left 4 | right 4]`.
+    let p0 = _mm256_unpacklo_epi16(s0, s1);
+    let p1 = _mm256_unpackhi_epi16(s0, s1);
+    let p2 = _mm256_unpacklo_epi16(s2, s3);
+    let p3 = _mm256_unpackhi_epi16(s2, s3);
+
+    let q0 = _mm256_unpacklo_epi32(p0, p2);
+    let q1 = _mm256_unpackhi_epi32(p0, p2);
+    let q2 = _mm256_unpacklo_epi32(p1, p3);
+    let q3 = _mm256_unpackhi_epi32(p1, p3);
+
+    (
+        _mm256_unpacklo_epi64(q0, q2),
+        _mm256_unpackhi_epi64(q0, q2),
+        _mm256_unpacklo_epi64(q1, q3),
+        _mm256_unpackhi_epi64(q1, q3),
+    )
+}
+
+#[target_feature(enable = "avx2")]
 #[cold]
 #[inline(never)]
-fn idct_quad_col_i32_avx2_cold(
-    pred: &mut PlaneCursorMut<'_>,
-    g0: __m256i,
-    g1: __m256i,
-    g2: __m256i,
-    g3: __m256i,
-) {
+fn idct_quad_col_i32_avx2_cold(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], mask: u8) {
+    let (g0, g1, g2, g3) = idct_four_horiz_avx2(rs, mask);
     let mut span = pred.span_mut::<8, 8>(0, 0);
     let top_rows = idct_col_butterfly_i32_avx2(
         _mm256_castsi256_si128(g0),
@@ -318,50 +364,7 @@ fn add_res_4x8_avx2(s: &mut PlaneSpanMut<'_>, rows: [__m128i; 4]) {
 #[target_feature(enable = "avx2")]
 #[inline]
 fn idct_four_active_avx2_impl(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], mask: u8) {
-    let (l01, l23, r01, r23) = load_quad_masked_avx2(rs, mask);
-
-    // Transpose each 4x4 block in-lane into columns `c0..c3` (12 unpacks instead of 16).
-    let la0 = _mm256_unpacklo_epi16(l01, l23);
-    let la1 = _mm256_unpackhi_epi16(l01, l23);
-    let lc01 = _mm256_unpacklo_epi16(la0, la1);
-    let lc23 = _mm256_unpackhi_epi16(la0, la1);
-
-    let ra0 = _mm256_unpacklo_epi16(r01, r23);
-    let ra1 = _mm256_unpackhi_epi16(r01, r23);
-    let rc01 = _mm256_unpacklo_epi16(ra0, ra1);
-    let rc23 = _mm256_unpackhi_epi16(ra0, ra1);
-
-    let c0 = _mm256_unpacklo_epi64(lc01, rc01);
-    let c1 = _mm256_unpackhi_epi64(lc01, rc01);
-    let c2 = _mm256_unpacklo_epi64(lc23, rc23);
-    let c3 = _mm256_unpackhi_epi64(lc23, rc23);
-
-    // Horizontal 1D IDCT butterfly (wrapping i16, matching `idct_res_add_pred_c`).
-    let t0 = _mm256_add_epi16(c0, c2);
-    let t1 = _mm256_sub_epi16(c0, c2);
-    let t2 = _mm256_sub_epi16(_mm256_srai_epi16::<1>(c1), c3);
-    let t3 = _mm256_add_epi16(c1, _mm256_srai_epi16::<1>(c3));
-
-    let s0 = _mm256_add_epi16(t0, t3);
-    let s1 = _mm256_add_epi16(t1, t2);
-    let s2 = _mm256_sub_epi16(t1, t2);
-    let s3 = _mm256_sub_epi16(t0, t3);
-
-    // Transpose back in-lane so `g0..g3` hold rows 0..3 as `[left 4 | right 4]`.
-    let p0 = _mm256_unpacklo_epi16(s0, s1);
-    let p1 = _mm256_unpackhi_epi16(s0, s1);
-    let p2 = _mm256_unpacklo_epi16(s2, s3);
-    let p3 = _mm256_unpackhi_epi16(s2, s3);
-
-    let q0 = _mm256_unpacklo_epi32(p0, p2);
-    let q1 = _mm256_unpackhi_epi32(p0, p2);
-    let q2 = _mm256_unpacklo_epi32(p1, p3);
-    let q3 = _mm256_unpackhi_epi32(p1, p3);
-
-    let g0 = _mm256_unpacklo_epi64(q0, q2);
-    let g1 = _mm256_unpackhi_epi64(q0, q2);
-    let g2 = _mm256_unpacklo_epi64(q1, q3);
-    let g3 = _mm256_unpackhi_epi64(q1, q3);
+    let (g0, g1, g2, g3) = idct_four_horiz_avx2(rs, mask);
 
     // Exact 16-lane i16 vertical butterfly whenever every horizontal-pass output lies in
     // `[-8191, 8192]` (`(g + 8191) & 0xc000 == 0`). Then every intermediate sits strictly
@@ -372,7 +375,7 @@ fn idct_four_active_avx2_impl(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], mas
         _mm256_or_si256(_mm256_add_epi16(g2, bias), _mm256_add_epi16(g3, bias)),
     );
     if _mm256_testz_si256(oob, _mm256_set1_epi16(0xc000u16 as i16)) == 0 {
-        idct_quad_col_i32_avx2_cold(pred, g0, g1, g2, g3);
+        idct_quad_col_i32_avx2_cold(pred, rs, mask);
         return;
     }
     let s0 = _mm256_add_epi16(g0, _mm256_set1_epi16(32));
@@ -713,6 +716,89 @@ fn idct8_1d_i16(p: [__m128i; 8]) -> [__m128i; 8] {
     ]
 }
 
+#[target_feature(enable = "avx2")]
+#[inline]
+fn transpose8x8_i16_x2(r: [__m256i; 8]) -> [__m256i; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = r;
+    let t0 = _mm256_unpacklo_epi16(r0, r1);
+    let t4 = _mm256_unpackhi_epi16(r0, r1);
+    let t1 = _mm256_unpacklo_epi16(r2, r3);
+    let t5 = _mm256_unpackhi_epi16(r2, r3);
+    let u0 = _mm256_unpacklo_epi32(t0, t1);
+    let u1 = _mm256_unpackhi_epi32(t0, t1);
+    let u4 = _mm256_unpacklo_epi32(t4, t5);
+    let u5 = _mm256_unpackhi_epi32(t4, t5);
+
+    let t2 = _mm256_unpacklo_epi16(r4, r5);
+    let t6 = _mm256_unpackhi_epi16(r4, r5);
+    let t3 = _mm256_unpacklo_epi16(r6, r7);
+    let t7 = _mm256_unpackhi_epi16(r6, r7);
+    let u2 = _mm256_unpacklo_epi32(t2, t3);
+    let u3 = _mm256_unpackhi_epi32(t2, t3);
+    let u6 = _mm256_unpacklo_epi32(t6, t7);
+    let u7 = _mm256_unpackhi_epi32(t6, t7);
+
+    [
+        _mm256_unpacklo_epi64(u0, u2),
+        _mm256_unpackhi_epi64(u0, u2),
+        _mm256_unpacklo_epi64(u1, u3),
+        _mm256_unpackhi_epi64(u1, u3),
+        _mm256_unpacklo_epi64(u4, u6),
+        _mm256_unpackhi_epi64(u4, u6),
+        _mm256_unpacklo_epi64(u5, u7),
+        _mm256_unpackhi_epi64(u5, u7),
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct8_1d_i16_x2(p: [__m256i; 8]) -> [__m256i; 8] {
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = p;
+
+    let e0 = _mm256_add_epi16(p0, p4);
+    let e1 = _mm256_sub_epi16(p0, p4);
+    let e2 = _mm256_sub_epi16(p6, _mm256_srai_epi16::<1>(p2));
+    let e3 = _mm256_add_epi16(p2, _mm256_srai_epi16::<1>(p6));
+
+    let b0 = _mm256_add_epi16(e0, e3);
+    let b6 = _mm256_sub_epi16(e0, e3);
+    let b2 = _mm256_sub_epi16(e1, e2);
+    let b4 = _mm256_add_epi16(e1, e2);
+
+    let a0 = _mm256_sub_epi16(
+        _mm256_sub_epi16(p5, p3),
+        _mm256_add_epi16(p7, _mm256_srai_epi16::<1>(p7)),
+    );
+    let a1 = _mm256_sub_epi16(
+        _mm256_add_epi16(p1, p7),
+        _mm256_add_epi16(p3, _mm256_srai_epi16::<1>(p3)),
+    );
+    let a2 = _mm256_add_epi16(
+        _mm256_sub_epi16(p7, p1),
+        _mm256_add_epi16(p5, _mm256_srai_epi16::<1>(p5)),
+    );
+    let a3 = _mm256_add_epi16(
+        _mm256_add_epi16(p3, p5),
+        _mm256_add_epi16(p1, _mm256_srai_epi16::<1>(p1)),
+    );
+
+    let b1 = _mm256_add_epi16(a0, _mm256_srai_epi16::<2>(a3));
+    let b7 = _mm256_sub_epi16(a3, _mm256_srai_epi16::<2>(a0));
+    let b3 = _mm256_add_epi16(a1, _mm256_srai_epi16::<2>(a2));
+    let b5 = _mm256_sub_epi16(a2, _mm256_srai_epi16::<2>(a1));
+
+    [
+        _mm256_add_epi16(b0, b7),
+        _mm256_sub_epi16(b2, b5),
+        _mm256_add_epi16(b4, b3),
+        _mm256_add_epi16(b6, b1),
+        _mm256_sub_epi16(b6, b1),
+        _mm256_sub_epi16(b4, b3),
+        _mm256_add_epi16(b2, b5),
+        _mm256_sub_epi16(b0, b7),
+    ]
+}
+
 simd_entry! {
     #[target_feature(enable = "sse2")]
     fn dct_4x4_sse2<A: SampleCursor, B: SampleCursor>(
@@ -936,6 +1022,43 @@ simd_entry! {
         add_res_4x8_avx2(&mut bot, bot_rows);
     }
 
+    /// 256-bit AVX2 paired 8x8 inverse integer DCT for two horizontally adjacent 8x8 blocks
+    /// (left block in the low 128-bit lane, right block in the high 128-bit lane).
+    #[target_feature(enable = "avx2")]
+    fn idct_two_res_add_pred8x8_avx2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 128],
+        _token: Avx2Token,
+    ) {
+        let mut s = pred.span_mut::<16, 8>(0, 0);
+        let rows = [
+            _mm256_set_m128i(ld8_i16(&rs[64..72]), ld8_i16(&rs[0..8])),
+            _mm256_set_m128i(ld8_i16(&rs[72..80]), ld8_i16(&rs[8..16])),
+            _mm256_set_m128i(ld8_i16(&rs[80..88]), ld8_i16(&rs[16..24])),
+            _mm256_set_m128i(ld8_i16(&rs[88..96]), ld8_i16(&rs[24..32])),
+            _mm256_set_m128i(ld8_i16(&rs[96..104]), ld8_i16(&rs[32..40])),
+            _mm256_set_m128i(ld8_i16(&rs[104..112]), ld8_i16(&rs[40..48])),
+            _mm256_set_m128i(ld8_i16(&rs[112..120]), ld8_i16(&rs[48..56])),
+            _mm256_set_m128i(ld8_i16(&rs[120..128]), ld8_i16(&rs[56..64])),
+        ];
+        let tmp_t = idct8_1d_i16_x2(transpose8x8_i16_x2(rows));
+        let out = idct8_1d_i16_x2(transpose8x8_i16_x2(tmp_t));
+        let round32 = _mm256_set1_epi16(32);
+        for (dy, o) in out.into_iter().enumerate() {
+            let res = _mm256_srai_epi16::<6>(_mm256_adds_epi16(o, round32));
+            let row = s.row_mut::<16>(dy, 0);
+            let pv = _mm256_cvtepu8_epi16(ld16(row));
+            let sum = _mm256_add_epi16(pv, res);
+            st16(
+                row,
+                _mm_packus_epi16(
+                    _mm256_castsi256_si128(sum),
+                    _mm256_extracti128_si256::<1>(sum),
+                ),
+            );
+        }
+    }
+
     #[target_feature(enable = "sse2")]
     fn idct_res_add_pred8x8_sse2(
         pred: &mut PlaneCursorMut<'_>,
@@ -1091,13 +1214,61 @@ fn idct_res_add_pred8x8_fallback(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) 
     }
 }
 
+#[inline(never)]
+fn idct_res_add_pred_avx2_call(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16], token: Avx2Token) {
+    idct_res_add_pred_avx2(pred, rs, token);
+}
+
+#[inline(never)]
+fn idct_four_active_avx2_call(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 64],
+    mask: u8,
+    token: Avx2Token,
+) {
+    idct_four_active_avx2(pred, rs, mask, token);
+}
+
+#[inline(never)]
+fn idct_four_dc_only_avx2_call(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 64],
+    mask: u8,
+    token: Avx2Token,
+) {
+    idct_four_dc_only_avx2(pred, rs, mask, token);
+}
+
+#[inline(never)]
+fn idct_res_add_pred8x8_avx2_call(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], token: Avx2Token) {
+    idct_res_add_pred8x8_avx2(pred, rs, token);
+}
+
+#[inline(never)]
+fn idct_two_res_add_pred8x8_avx2_call(
+    pred: &mut PlaneCursorMut<'_>,
+    rs: &[i16; 128],
+    token: Avx2Token,
+) {
+    idct_two_res_add_pred8x8_avx2(pred, rs, token);
+}
+
+#[cold]
+#[inline(never)]
+fn idct_two_res_add_pred8x8_fallback(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 128]) {
+    let left: &[i16; 64] = rs[..64].first_chunk::<64>().unwrap();
+    let right: &[i16; 64] = rs[64..128].first_chunk::<64>().unwrap();
+    idct_res_add_pred8x8(pred, left);
+    pred.with_offset(8, 0, |c| idct_res_add_pred8x8(c, right));
+}
+
 /// 4x4 inverse integer DCT of `rs`, added to `pred` and saturated to `[0, 255]` in place.
 ///
 /// C++: `IdctResAddPred_sse2`, `codec/common/x86/dct.asm`.
 #[inline(always)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        idct_res_add_pred_avx2(pred, rs, token);
+        idct_res_add_pred_avx2_call(pred, rs, token);
     } else {
         idct_res_add_pred_fallback(pred, rs);
     }
@@ -1131,9 +1302,9 @@ pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc
     let all_nzc_zero = n_or == 0;
     if let Some(token) = Avx2Token::try_fast_enabled() {
         if all_nzc_zero {
-            idct_four_dc_only_avx2(pred, rs, mask, token);
+            idct_four_dc_only_avx2_call(pred, rs, mask, token);
         } else {
-            idct_four_active_avx2(pred, rs, mask, token);
+            idct_four_active_avx2_call(pred, rs, mask, token);
         }
     } else {
         idct_four_res_add_pred_fallback(pred, rs, mask, all_nzc_zero);
@@ -1144,10 +1315,23 @@ pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc
 #[inline(always)]
 pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        idct_res_add_pred8x8_avx2(pred, rs, token);
+        idct_res_add_pred8x8_avx2_call(pred, rs, token);
     } else {
         idct_res_add_pred8x8_fallback(pred, rs);
     }
+}
+
+/// Two horizontally adjacent 8x8 inverse integer DCTs (`rs[..64]` at `pred`, `rs[64..]` at
+/// `pred + 8`), added to `pred` and saturated to `[0, 255]` in place.
+#[inline(always)]
+pub fn idct_two_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 128]) {
+    if pred.stride() >= 16 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            idct_two_res_add_pred8x8_avx2_call(pred, rs, token);
+            return;
+        }
+    }
+    idct_two_res_add_pred8x8_fallback(pred, rs);
 }
 
 /// 4x4 IDCT with separate source prediction cursor.
@@ -1629,6 +1813,51 @@ mod tests {
                 }
             }
             check_case(&rs, mask, &mut seed);
+        }
+    }
+
+    #[test]
+    fn idct_two_res_add_pred8x8_matches_scalar() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        let _ = Avx2Token::try_new();
+        for &(stride, ox) in &[(16usize, 0usize), (20, 3), (32, 7), (64, 15)] {
+            for case in 0..40 {
+                let mut rs = [0i16; 128];
+                match case {
+                    0 => {}
+                    1 => rs.fill(i16::MAX),
+                    2 => rs.fill(i16::MIN),
+                    3 => {
+                        rs[0] = 1024;
+                        rs[64] = -1024;
+                    }
+                    _ => {
+                        let shift = if case % 2 == 0 { 48 } else { 54 };
+                        for v in &mut rs {
+                            *v = (next() as i64 >> shift) as i16;
+                        }
+                    }
+                }
+                let mut want = vec![0u8; stride * 8 + ox + 16];
+                for b in &mut want {
+                    *b = (next() >> 56) as u8;
+                }
+                let mut got = want.clone();
+                crate::decoder::decode_mb_aux::idct_res_add_pred8x8_c(
+                    &mut PlaneCursorMut::new(&mut want, ox, stride),
+                    rs[..64].first_chunk::<64>().unwrap(),
+                );
+                crate::decoder::decode_mb_aux::idct_res_add_pred8x8_c(
+                    &mut PlaneCursorMut::new(&mut want, ox + 8, stride),
+                    rs[64..128].first_chunk::<64>().unwrap(),
+                );
+                idct_two_res_add_pred8x8(&mut PlaneCursorMut::new(&mut got, ox, stride), &rs);
+                assert_eq!(got, want, "mismatch stride={stride} ox={ox} case={case}");
+            }
         }
     }
 }

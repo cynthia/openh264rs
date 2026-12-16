@@ -188,6 +188,8 @@ pub mod tokens {
     #[cfg(target_arch = "x86_64")]
     const FEAT_AVX2: u8 = 1 << 1;
     #[cfg(target_arch = "x86_64")]
+    const FEAT_BMI2_LZCNT: u8 = 1 << 2;
+    #[cfg(target_arch = "x86_64")]
     const FEAT_READY: u8 = 1 << 7;
 
     /// Single-byte hardware feature cache: `0` before first probe, `FEAT_READY | bits`
@@ -207,6 +209,13 @@ pub mod tokens {
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             f |= FEAT_AVX2;
+        }
+        if std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+            && std::arch::is_x86_feature_detected!("movbe")
+        {
+            f |= FEAT_BMI2_LZCNT;
         }
         X86_FEATS.store(f, Ordering::Relaxed);
         f
@@ -347,6 +356,89 @@ pub mod tokens {
     def_x86_token!(Ssse3Token, "ssse3", FEAT_SSSE3);
     def_x86_token!(Avx2Token, "avx2", FEAT_AVX2);
 
+    /// Runtime witness that `bmi1`, `bmi2`, `lzcnt`, and `movbe` are all supported on the host.
+    #[derive(Copy, Clone)]
+    pub struct Bmi2LzcntToken(());
+    impl Bmi2LzcntToken {
+        #[inline(always)]
+        pub fn try_fast() -> Option<Self> {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "bmi1",
+                target_feature = "bmi2",
+                target_feature = "lzcnt",
+                target_feature = "movbe"
+            ))]
+            {
+                Some(Self(()))
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(
+                    target_feature = "bmi1",
+                    target_feature = "bmi2",
+                    target_feature = "lzcnt",
+                    target_feature = "movbe"
+                ))
+            ))]
+            {
+                ((X86_FEATS.load(Ordering::Relaxed) & FEAT_BMI2_LZCNT) != 0).then_some(Self(()))
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                None
+            }
+        }
+
+        #[inline(always)]
+        pub fn try_fast_enabled() -> Option<Self> {
+            if cfg!(feature = "scalar") {
+                None
+            } else {
+                Self::try_fast()
+            }
+        }
+
+        #[inline(always)]
+        pub fn try_new() -> Option<Self> {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "bmi1",
+                target_feature = "bmi2",
+                target_feature = "lzcnt",
+                target_feature = "movbe"
+            ))]
+            {
+                Some(Self(()))
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(
+                    target_feature = "bmi1",
+                    target_feature = "bmi2",
+                    target_feature = "lzcnt",
+                    target_feature = "movbe"
+                ))
+            ))]
+            {
+                has_x86_feat(FEAT_BMI2_LZCNT).then_some(Self(()))
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                None
+            }
+        }
+
+        #[inline(always)]
+        pub fn try_new_enabled() -> Option<Self> {
+            if cfg!(feature = "scalar") {
+                None
+            } else {
+                Self::try_new()
+            }
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     impl Avx2Token {
         /// Reifies a stateless [`super::Avx2PlaneSadKernel`] into a plain function pointer,
@@ -411,6 +503,7 @@ macro_rules! simd_entry {
     (@token "sse2") => { $crate::simd::tokens::Sse2Token };
     (@token "ssse3") => { $crate::simd::tokens::Ssse3Token };
     (@token "avx2") => { $crate::simd::tokens::Avx2Token };
+    (@token "bmi1,bmi2,lzcnt,movbe") => { $crate::simd::tokens::Bmi2LzcntToken };
     ($(
         $(#[doc = $doc:expr])*
         $(#[allow($allow:meta)])*
@@ -434,6 +527,222 @@ macro_rules! simd_entry {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use simd_entry;
+
+/// Named zero-copy `bmi1,bmi2,lzcnt,movbe` entry points for hot entropy residual decoders.
+/// Each wrapper takes the exact same parameters as its baseline entry point plus the ZST
+/// [`tokens::Bmi2LzcntToken`] so callers compile to a direct tail `jmp` with zero stack-copy ABI
+/// overhead while keeping every decoder module under `#![forbid(unsafe_code)]`.
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+pub(crate) mod bmi2_dispatch {
+    use super::tokens::Bmi2LzcntToken;
+    use crate::decoder::cabac_decoder::{SWelsCabacCtx, SWelsCabacDecEngine};
+    use crate::decoder::decoder_context::{SliceCtx, WELS_CONTEXT_COUNT};
+    use crate::decoder::parse_mb_syn_cabac::{
+        parse_residual_blocks_cabac_8x8_body, parse_residual_blocks_cabac_ac_body,
+        parse_residual_blocks_cabac_ac_scaled_body, parse_residual_blocks_cabac_chroma_dc_body,
+    };
+    use crate::decoder::parse_mb_syn_cavlc::{
+        CavlcBitReader, SVlcTable, SWelsNeighAvail, cavlc_block_chroma_dc_body,
+        decode_cavlc_4x4_quad_default_body, decode_cavlc_8x8_quad_default_body,
+    };
+    use crate::safe::mb_grid::MbArray;
+
+    simd_entry! {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cavlc_4x4_quad(
+            br: &mut CavlcBitReader<'_>,
+            vlc: &SVlcTable,
+            nzc: &mut [u8; 48],
+            zz_dq: &[u32; 16],
+            blk64: &mut [i16; 64],
+            meta: u32,
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            decode_cavlc_4x4_quad_default_body(br, vlc, nzc, zz_dq, blk64, meta)
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cavlc_8x8_quad(
+            br: &mut CavlcBitReader<'_>,
+            vlc: &SVlcTable,
+            nzc: &mut [u8; 48],
+            zz_dq: &[[u32; 16]; 4],
+            blk64: &mut [i16; 64],
+            meta: u32,
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            decode_cavlc_8x8_quad_default_body(br, vlc, nzc, zz_dq, blk64, meta)
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cavlc_chroma_dc(
+            br: &mut CavlcBitReader<'_>,
+            max_lp: i32,
+            mul0: i64,
+            shift: u32,
+            blk64: &mut [i16; 64],
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            cavlc_block_chroma_dc_body(br, max_lp, mul0, shift, blk64)
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cabac_8x8(
+            pNeighAvail: &SWelsNeighAvail,
+            pNonZeroCountCache: &mut [u8; 48],
+            quad_mask: u8,
+            pScanTable: &[u8],
+            iResProperty: i32,
+            coeffs: &mut [i16],
+            uiQp: u8,
+            pCtx: &mut SliceCtx<'_>,
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            parse_residual_blocks_cabac_8x8_body(
+                pNeighAvail,
+                pNonZeroCountCache,
+                quad_mask,
+                pScanTable,
+                iResProperty,
+                coeffs,
+                uiQp,
+                pCtx,
+            )
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cabac_ac(
+            pNeighAvail: &SWelsNeighAvail,
+            pNonZeroCountCache: &mut [u8; 48],
+            quad_cfg: u32,
+            scan_start: usize,
+            prop_qp: u32,
+            coeffs: &mut [i16],
+            curr_mb_type: u32,
+            pCtx: &mut SliceCtx<'_>,
+            iCurrBlkXy: i32,
+            iMbWidth: i32,
+            cbf_dc: &mut MbArray<u16>,
+            mb_type: &MbArray<u32>,
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            parse_residual_blocks_cabac_ac_body(
+                pNeighAvail,
+                pNonZeroCountCache,
+                quad_cfg,
+                scan_start,
+                prop_qp,
+                coeffs,
+                curr_mb_type,
+                pCtx,
+                iCurrBlkXy,
+                iMbWidth,
+                cbf_dc,
+                mb_type,
+            )
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cabac_ac_scaled(
+            pNonZeroCountCache: &mut [u8; 48],
+            q0: usize,
+            num_quads: usize,
+            quad_mask: u8,
+            zero_quad_mask: u8,
+            res: usize,
+            i1: usize,
+            is_intra: usize,
+            scan_start: usize,
+            coeffs: &mut [i16],
+            custom_dequant: &[u32; 16],
+            cabac_win: &[u8],
+            ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+            engine: &mut SWelsCabacDecEngine,
+            _token: Bmi2LzcntToken,
+        ) -> i32 {
+            parse_residual_blocks_cabac_ac_scaled_body(
+                pNonZeroCountCache,
+                q0,
+                num_quads,
+                quad_mask,
+                zero_quad_mask,
+                res,
+                i1,
+                is_intra,
+                scan_start,
+                coeffs,
+                custom_dequant,
+                cabac_win,
+                ctxs,
+                engine,
+            )
+        }
+
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,movbe")]
+        pub(crate) fn cabac_chroma_dc(
+            pNeighAvail: &SWelsNeighAvail,
+            pNonZeroCountCache: &mut [u8; 48],
+            is_intra: bool,
+            chroma_qp: [u8; 2],
+            chroma_coeffs: &mut [i16; 128],
+            pCtx: &mut SliceCtx<'_>,
+            iCurrBlkXy: i32,
+            iMbWidth: i32,
+            cbf_dc: &mut MbArray<u16>,
+            _token: Bmi2LzcntToken,
+        ) -> Result<u8, i32> {
+            parse_residual_blocks_cabac_chroma_dc_body(
+                pNeighAvail,
+                pNonZeroCountCache,
+                is_intra,
+                chroma_qp,
+                chroma_coeffs,
+                pCtx,
+                iCurrBlkXy,
+                iMbWidth,
+                cbf_dc,
+            )
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cabac_ac_scaled_call(
+        pNonZeroCountCache: &mut [u8; 48],
+        q0: usize,
+        num_quads: usize,
+        quad_mask: u8,
+        zero_quad_mask: u8,
+        res: usize,
+        i1: usize,
+        is_intra: usize,
+        scan_start: usize,
+        coeffs: &mut [i16],
+        custom_dequant: &[u32; 16],
+        cabac_win: &[u8],
+        ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+        engine: &mut SWelsCabacDecEngine,
+        token: Bmi2LzcntToken,
+    ) -> i32 {
+        cabac_ac_scaled(
+            pNonZeroCountCache,
+            q0,
+            num_quads,
+            quad_mask,
+            zero_quad_mask,
+            res,
+            i1,
+            is_intra,
+            scan_start,
+            coeffs,
+            custom_dequant,
+            cabac_win,
+            ctxs,
+            engine,
+            token,
+        )
+    }
+}
 
 /// Stateless two-cursor AVX2 SAD kernel that can be reified into a higher-ranked
 /// `fn(&PlaneCursor<'_>, &PlaneCursor<'_>) -> i32` pointer once an
@@ -613,5 +922,24 @@ mod tests {
                 "`simd::{name}` does not match `simd::{base_name}` — missing {missing:?}, extra {extra:?}"
             );
         }
+    }
+
+    #[test]
+    fn bmi2_lzcnt_token_matches_host_and_scalar_gate() {
+        use super::tokens::Bmi2LzcntToken;
+        #[cfg(target_arch = "x86_64")]
+        let expected = std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+            && std::arch::is_x86_feature_detected!("movbe");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected = false;
+
+        let got = Bmi2LzcntToken::try_new().is_some();
+        assert_eq!(got, expected);
+        assert_eq!(Bmi2LzcntToken::try_fast().is_some(), expected);
+        let expected_enabled = expected && !cfg!(feature = "scalar");
+        assert_eq!(Bmi2LzcntToken::try_new_enabled().is_some(), expected_enabled);
+        assert_eq!(Bmi2LzcntToken::try_fast_enabled().is_some(), expected_enabled);
     }
 }
