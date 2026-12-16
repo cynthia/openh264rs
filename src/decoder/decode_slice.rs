@@ -1359,13 +1359,18 @@ fn avg_row<const W: usize>(out: &mut [u8; W], src: &[u8]) {
 
 #[cold]
 #[inline(never)]
-fn avg_scratch_narrow<const W: usize, const H: usize, const SRC_STRIDE: usize>(
+fn avg_scratch_narrow(
     dst: &mut PlaneCursorMut<'_>,
     src: &[u8],
+    w: usize,
+    h: usize,
+    src_stride: usize,
 ) {
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    for (y, srow) in src.chunks_exact(SRC_STRIDE).take(H).enumerate() {
-        avg_row(d.row_mut::<W>(y, 0), srow);
+    for (y, srow) in src.chunks_exact(src_stride).take(h).enumerate() {
+        let out = dst.row_mut(y as isize, 0, w);
+        for (o, &s) in out.iter_mut().zip(&srow[..w]) {
+            *o = ((*o as u16 + s as u16 + 1) >> 1) as u8;
+        }
     }
 }
 
@@ -1381,7 +1386,7 @@ fn avg_scratch<const W: usize, const H: usize, const SRC_STRIDE: usize, const SR
         }
         avg_row(dt, &src[(H - 1) * SRC_STRIDE..]);
     } else {
-        avg_scratch_narrow::<W, H, SRC_STRIDE>(dst, src);
+        avg_scratch_narrow(dst, src, W, H, SRC_STRIDE);
     }
 }
 
@@ -1395,29 +1400,24 @@ fn weight_row_i16<const W: usize>(out: &mut [u8; W], w: i16, round: i16, shift: 
 
 #[cold]
 #[inline(never)]
-fn weight_span_slow<const W: usize, const H: usize>(
+fn weight_span_slow(
     dst: &mut PlaneCursorMut<'_>,
+    w: usize,
+    h: usize,
     iLog2denom: i32,
     iWoc: i32,
     iOoc: i32,
 ) {
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if iLog2denom >= 1 {
-        let round = 1i32 << (iLog2denom - 1);
-        for y in 0..H {
-            let out = d.row_mut::<W>(y, 0);
-            for p in out.iter_mut() {
-                let iPredTemp = ((*p as i32 * iWoc + round) >> iLog2denom) + iOoc;
-                *p = iPredTemp.clamp(0, 255) as u8;
-            }
-        }
+    let (round, shift) = if iLog2denom >= 1 {
+        (1i32 << (iLog2denom - 1), iLog2denom)
     } else {
-        for y in 0..H {
-            let out = d.row_mut::<W>(y, 0);
-            for p in out.iter_mut() {
-                let iPredTemp = *p as i32 * iWoc + iOoc;
-                *p = iPredTemp.clamp(0, 255) as u8;
-            }
+        (0, 0)
+    };
+    for y in 0..h {
+        let out = dst.row_mut(y as isize, 0, w);
+        for p in out.iter_mut() {
+            let iPredTemp = ((*p as i32 * iWoc + round) >> shift) + iOoc;
+            *p = iPredTemp.clamp(0, 255) as u8;
         }
     }
 }
@@ -1437,13 +1437,14 @@ fn weight_span_i16<const W: usize, const H: usize>(
         }
         weight_row_i16(dt, w, round, shift, off);
     } else {
-        weight_span_slow::<W, H>(dst, shift as i32, w as i32, off as i32);
+        weight_span_slow(dst, W, H, shift as i32, w as i32, off as i32);
     }
 }
 
-#[inline(always)]
-fn weight_span<const W: usize, const H: usize>(
+fn weight_span(
     dst: &mut PlaneCursorMut<'_>,
+    bw: usize,
+    bh: usize,
     iLog2denom: i32,
     iWoc: i32,
     iOoc: i32,
@@ -1460,47 +1461,61 @@ fn weight_span<const W: usize, const H: usize>(
         } else {
             0
         };
-        weight_span_i16::<W, H>(dst, iWoc as i16, round, iLog2denom as u32, iOoc as i16);
+        let (w, s, o) = (iWoc as i16, iLog2denom as u32, iOoc as i16);
+        match (bw, bh) {
+            (16, 16) => weight_span_i16::<16, 16>(dst, w, round, s, o),
+            (16, 8) => weight_span_i16::<16, 8>(dst, w, round, s, o),
+            (8, 16) => weight_span_i16::<8, 16>(dst, w, round, s, o),
+            (8, 8) => weight_span_i16::<8, 8>(dst, w, round, s, o),
+            (8, 4) => weight_span_i16::<8, 4>(dst, w, round, s, o),
+            (4, 8) => weight_span_i16::<4, 8>(dst, w, round, s, o),
+            (4, 4) => weight_span_i16::<4, 4>(dst, w, round, s, o),
+            (4, 2) => weight_span_i16::<4, 2>(dst, w, round, s, o),
+            (2, 4) => weight_span_i16::<2, 4>(dst, w, round, s, o),
+            (2, 2) => weight_span_i16::<2, 2>(dst, w, round, s, o),
+            _ => weight_span_slow(dst, bw, bh, iLog2denom, iWoc, iOoc),
+        }
     } else {
-        weight_span_slow::<W, H>(dst, iLog2denom, iWoc, iOoc);
+        weight_span_slow(dst, bw, bh, iLog2denom, iWoc, iOoc);
     }
 }
 
 /// Matches `WeightPrediction` in `rec_mb.cpp`.
 #[inline(never)]
-fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+#[allow(clippy::too_many_arguments)]
+fn WeightPrediction(
     pwt: Option<&SPredWeightTable>,
     dst: &mut SPicture,
     at: McDst,
     listIdx: usize,
     iRefIdx: i32,
+    w: usize,
+    h: usize,
 ) {
     let Some(pwt) = pwt.filter(|_| iRefIdx >= 0) else {
         return;
     };
     let ref_idx = iRefIdx as usize;
-    // luma
-    let iLog2denom = pwt.uiLumaLog2WeightDenom as i32;
-    let iWoc = pwt.sPredList[listIdx].iLumaWeight[ref_idx];
-    let iOoc = pwt.sPredList[listIdx].iLumaOffset[ref_idx];
     let (lx, ly) = at.luma();
     let (cx, cy) = (lx >> 1, ly >> 1);
-    weight_span::<W, H>(
+    weight_span(
         &mut dst.plane_mut(0).cursor_mut(lx, ly),
-        iLog2denom,
-        iWoc,
-        iOoc,
+        w,
+        h,
+        pwt.uiLumaLog2WeightDenom as i32,
+        pwt.sPredList[listIdx].iLumaWeight[ref_idx],
+        pwt.sPredList[listIdx].iLumaOffset[ref_idx],
     );
-    // chroma
     let iLog2denom = pwt.uiChromaLog2WeightDenom as i32;
+    let (cw, ch) = (w >> 1, h >> 1);
     for plane in 0..2usize {
-        let iWoc = pwt.sPredList[listIdx].iChromaWeight[ref_idx][plane];
-        let iOoc = pwt.sPredList[listIdx].iChromaOffset[ref_idx][plane];
-        weight_span::<CW, CH>(
+        weight_span(
             &mut dst.plane_mut(plane + 1).cursor_mut(cx, cy),
+            cw,
+            ch,
             iLog2denom,
-            iWoc,
-            iOoc,
+            pwt.sPredList[listIdx].iChromaWeight[ref_idx][plane],
+            pwt.sPredList[listIdx].iChromaOffset[ref_idx][plane],
         );
     }
 }
@@ -1532,94 +1547,60 @@ fn bi_weight_scratch_u16_s6<
         }
         bi_weight_row_u16_s6(dt, &src[(H - 1) * SRC_STRIDE..], w1, w2);
     } else {
-        bi_weight_scratch_slow::<W, H, SRC_STRIDE, SRC_LEN>(
-            dst, src, 32, 6, w1 as i32, w2 as i32, 0,
-        );
+        bi_weight_scratch_slow(dst, src, W, H, SRC_STRIDE, 32, 6, w1 as i32, w2 as i32, 0);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn bi_weight_scratch_slow<
-    const W: usize,
-    const H: usize,
-    const SRC_STRIDE: usize,
-    const SRC_LEN: usize,
->(
+#[allow(clippy::too_many_arguments)]
+fn bi_weight_scratch_slow(
     dst: &mut PlaneCursorMut<'_>,
-    src: &[u8; SRC_LEN],
+    src: &[u8],
+    w: usize,
+    h: usize,
+    src_stride: usize,
     one: i32,
     shift: i32,
     iWoc1: i32,
     iWoc2: i32,
     offset: i32,
 ) {
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if let Some((dh, dt)) = d.split_rows_mut::<W, H>() {
-        for (out, srow) in dh.zip(src.chunks_exact(SRC_STRIDE)) {
-            let t: &[u8; W] = srow[..W].try_into().unwrap();
-            for i in 0..W {
-                let v = ((out[i] as i32 * iWoc1 + t[i] as i32 * iWoc2 + one) >> shift) + offset;
-                out[i] = v.clamp(0, 255) as u8;
-            }
-        }
-        let t: &[u8; W] = src[(H - 1) * SRC_STRIDE..(H - 1) * SRC_STRIDE + W]
-            .try_into()
-            .unwrap();
-        for i in 0..W {
-            let v = ((dt[i] as i32 * iWoc1 + t[i] as i32 * iWoc2 + one) >> shift) + offset;
-            dt[i] = v.clamp(0, 255) as u8;
-        }
-    } else {
-        for y in 0..H {
-            let out = d.row_mut::<W>(y, 0);
-            let t: &[u8; W] = src[y * SRC_STRIDE..y * SRC_STRIDE + W].try_into().unwrap();
-            for i in 0..W {
-                let v = ((out[i] as i32 * iWoc1 + t[i] as i32 * iWoc2 + one) >> shift) + offset;
-                out[i] = v.clamp(0, 255) as u8;
-            }
+    for (y, srow) in src.chunks_exact(src_stride).take(h).enumerate() {
+        let out = dst.row_mut(y as isize, 0, w);
+        for (o, &s) in out.iter_mut().zip(&srow[..w]) {
+            let v = ((*o as i32 * iWoc1 + s as i32 * iWoc2 + one) >> shift) + offset;
+            *o = v.clamp(0, 255) as u8;
         }
     }
 }
 
-#[inline(always)]
-fn bi_weight_scratch<
-    const W: usize,
-    const H: usize,
-    const SRC_STRIDE: usize,
-    const SRC_LEN: usize,
->(
-    dst: &mut PlaneCursorMut<'_>,
-    src: &[u8; SRC_LEN],
-    iLog2denom: i32,
-    iWoc1: i32,
-    iOoc1: i32,
-    iWoc2: i32,
-    iOoc2: i32,
-) {
-    let offset = (iOoc1 + iOoc2 + 1) >> 1;
-    let one = 1i32 << iLog2denom;
-    if iWoc1 == one && iWoc2 == one && offset == 0 {
-        avg_scratch::<W, H, SRC_STRIDE, SRC_LEN>(dst, src);
-    } else if iLog2denom == 5 && offset == 0 && iWoc1 >= 0 && iWoc2 >= 0 && iWoc1 + iWoc2 == 64 {
-        bi_weight_scratch_u16_s6::<W, H, SRC_STRIDE, SRC_LEN>(dst, src, iWoc1 as u16, iWoc2 as u16);
-    } else {
-        bi_weight_scratch_slow::<W, H, SRC_STRIDE, SRC_LEN>(
-            dst,
-            src,
-            one,
-            iLog2denom + 1,
-            iWoc1,
-            iWoc2,
-            offset,
-        );
-    }
+macro_rules! dispatch_bi_weight {
+    ($dst:expr, $src:expr, $bw:expr, $bh:expr, $stride:literal, $len:literal,
+     $log2:expr, $w1:expr, $o1:expr, $w2:expr, $o2:expr; $(($W:literal, $H:literal)),+ $(,)?) => {{
+        let offset = ($o1 + $o2 + 1) >> 1;
+        let one = 1i32 << $log2;
+        if $w1 == one && $w2 == one && offset == 0 {
+            match ($bw, $bh) {
+                $(($W, $H) => avg_scratch::<$W, $H, $stride, $len>($dst, $src),)+
+                _ => avg_scratch_narrow($dst, $src, $bw, $bh, $stride),
+            }
+        } else if $log2 == 5 && offset == 0 && $w1 >= 0 && $w2 >= 0 && $w1 + $w2 == 64 {
+            let (u1, u2) = ($w1 as u16, $w2 as u16);
+            match ($bw, $bh) {
+                $(($W, $H) => bi_weight_scratch_u16_s6::<$W, $H, $stride, $len>($dst, $src, u1, u2),)+
+                _ => bi_weight_scratch_slow($dst, $src, $bw, $bh, $stride, one, $log2 + 1, $w1, $w2, offset),
+            }
+        } else {
+            bi_weight_scratch_slow($dst, $src, $bw, $bh, $stride, one, $log2 + 1, $w1, $w2, offset);
+        }
+    }};
 }
 
 /// Matches `BiWeightPrediction` in `rec_mb.cpp`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+fn BiWeightPrediction(
     pwt: Option<&SPredWeightTable>,
     dst: &mut SPicture,
     at: McDst,
@@ -1627,6 +1608,8 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
     iRefIdx1: i32,
     iRefIdx2: i32,
     bWeightedBipredIdcIs1: bool,
+    w: usize,
+    h: usize,
 ) {
     let Some(pwt) = pwt else {
         return;
@@ -1651,19 +1634,15 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
 
     let (lx, ly) = at.luma();
     let (cx, cy) = at.chroma();
-    bi_weight_scratch::<W, H, 16, 256>(
-        &mut dst.plane_mut(0).cursor_mut(lx, ly),
-        &tmp.y,
-        iLog2denom,
-        iWoc1,
-        iOoc1,
-        iWoc2,
-        iOoc2,
+    dispatch_bi_weight!(
+        &mut dst.plane_mut(0).cursor_mut(lx, ly), &tmp.y, w, h, 16, 256,
+        iLog2denom, iWoc1, iOoc1, iWoc2, iOoc2;
+        (16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4),
     );
 
     // UV
     iLog2denom = pwt.uiChromaLog2WeightDenom as i32;
-
+    let (cw, ch) = (w >> 1, h >> 1);
     for (k, src_uv) in [(0usize, &tmp.u), (1usize, &tmp.v)] {
         if bWeightedBipredIdcIs1 {
             iWoc1 = pwt.sPredList[LIST_0].iChromaWeight[r1][k];
@@ -1671,14 +1650,10 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
             iWoc2 = pwt.sPredList[LIST_1].iChromaWeight[r2][k];
             iOoc2 = pwt.sPredList[LIST_1].iChromaOffset[r2][k];
         }
-        bi_weight_scratch::<CW, CH, 8, 64>(
-            &mut dst.plane_mut(k + 1).cursor_mut(cx, cy),
-            src_uv,
-            iLog2denom,
-            iWoc1,
-            iOoc1,
-            iWoc2,
-            iOoc2,
+        dispatch_bi_weight!(
+            &mut dst.plane_mut(k + 1).cursor_mut(cx, cy), src_uv, cw, ch, 8, 64,
+            iLog2denom, iWoc1, iOoc1, iWoc2, iOoc2;
+            (8, 8), (8, 4), (4, 8), (4, 4), (4, 2), (2, 4), (2, 2),
         );
     }
 }
@@ -1698,8 +1673,124 @@ fn BiPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize
     avg_scratch::<CW, CH, 8, 64>(&mut dv.cursor_mut(cx, cy), &tmp.v);
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pred_p_block<const W: usize, const H: usize>(
+    slice_refs: &SliceRefs<'_>,
+    pDec: &mut SPicture,
+    geom: u64,
+    pwt: Option<&SPredWeightTable>,
+    bWeight: bool,
+    at: McDst,
+    iref: i8,
+    x: i32,
+    y: i32,
+    mvs: [i16; 2],
+) -> i32 {
+    let src = match slice_refs.get_current(iref, LIST_0) {
+        Ok(src) => src,
+        Err(ret) => return ret,
+    };
+    BaseMC::<W, H>(geom, &src, pDec, x, y, mvs);
+    if bWeight {
+        WeightPrediction(pwt, pDec, at, LIST_0, iref as i32, W, H);
+    }
+    ERR_NONE
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn get_inter_pred_sub8x8(
+    slice_refs: &SliceRefs<'_>,
+    pDec: &mut SPicture,
+    pSubMbType: &[u32; 4],
+    iMBXY: usize,
+    geom: u64,
+    pwt: Option<&SPredWeightTable>,
+    bWeight: bool,
+    mb: McDst,
+    iMBOffsetX: i32,
+    iMBOffsetY: i32,
+) -> i32 {
+    let mv_mb = *pDec.pMv[0].get(iMBXY);
+    let ref_mb = *pDec.pRefIndex[0].get(iMBXY);
+    let sub_types = *pSubMbType;
+    macro_rules! mc {
+        ($at:expr, $iref:expr, $x:expr, $y:expr, $w:literal, $h:literal, $mvs:expr) => {{
+            let ret = pred_p_block::<$w, $h>(
+                slice_refs, pDec, geom, pwt, bWeight, $at, $iref, $x, $y, $mvs,
+            );
+            if ret != ERR_NONE {
+                return ret;
+            }
+        }};
+    }
+    for (i, &iSubMBType) in sub_types.iter().enumerate() {
+        let iBlk8X = ((i & 1) << 3) as i32;
+        let iBlk8Y = ((i >> 1) << 3) as i32;
+        let iXOffset = iMBOffsetX + iBlk8X;
+        let iYOffset = iMBOffsetY + iBlk8Y;
+        let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
+        let iRefIndex = ref_mb[iIIdx];
+        let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
+
+        match iSubMBType {
+            SUB_MB_TYPE_8x8 => {
+                mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 8, mv_mb[iIIdx]);
+            }
+            SUB_MB_TYPE_8x4 => {
+                for j in 0..2usize {
+                    let dy = (j as i32) << 2;
+                    mc!(
+                        blk8.blk(0, dy as isize),
+                        iRefIndex,
+                        iXOffset,
+                        iYOffset + dy,
+                        8,
+                        4,
+                        mv_mb[iIIdx + (j << 2)]
+                    );
+                }
+            }
+            SUB_MB_TYPE_4x8 => {
+                for j in 0..2usize {
+                    let dx = (j as i32) << 2;
+                    mc!(
+                        blk8.blk(dx as isize, 0),
+                        iRefIndex,
+                        iXOffset + dx,
+                        iYOffset,
+                        4,
+                        8,
+                        mv_mb[iIIdx + j]
+                    );
+                }
+            }
+            SUB_MB_TYPE_4x4 => {
+                for j in 0..4usize {
+                    let iJIdx = ((j >> 1) << 2) + (j & 1);
+                    let dx = ((j & 1) << 2) as i32;
+                    let dy = ((j >> 1) << 2) as i32;
+                    mc!(
+                        blk8.blk(dx as isize, dy as isize),
+                        iRefIndex,
+                        iXOffset + dx,
+                        iYOffset + dy,
+                        4,
+                        4,
+                        mv_mb[iIIdx + iJIdx]
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    ERR_NONE
+}
+
 /// Inter (motion-compensated) prediction of one P-slice macroblock.
 /// Matches `GetInterPred` in `rec_mb.cpp`.
+#[inline(never)]
 fn GetInterPred(
     slice_refs: &SliceRefs<'_>,
     pDec: &mut SPicture,
@@ -1707,10 +1798,8 @@ fn GetInterPred(
 ) -> i32 {
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
     let iMBType = *pDec.pMbType.get(iMBXY);
-
     let iMBOffsetX = pCurDqLayer.iMbX << 4;
     let iMBOffsetY = pCurDqLayer.iMbY << 4;
-
     let sh = &pCurDqLayer
         .sLayerInfo
         .sSliceInLayer
@@ -1722,21 +1811,12 @@ fn GetInterPred(
     let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
 
     macro_rules! mc {
-        ($at:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let src = match slice_refs.get_current($iref, LIST_0) {
-                Ok(src) => src,
-                Err(ret) => return ret,
-            };
-            let at = $at;
-            BaseMC::<$w, $h>(geom, &src, pDec, $x, $y, $mvs);
-            if bWeight {
-                WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
-                    pwt,
-                    pDec,
-                    at,
-                    LIST_0,
-                    $iref as i32,
-                );
+        ($at:expr, $iref:expr, $x:expr, $y:expr, $w:literal, $h:literal, $mvs:expr) => {{
+            let ret = pred_p_block::<$w, $h>(
+                slice_refs, pDec, geom, pwt, bWeight, $at, $iref, $x, $y, $mvs,
+            );
+            if ret != ERR_NONE {
+                return ret;
             }
         }};
     }
@@ -1764,76 +1844,175 @@ fn GetInterPred(
             mc!(mb.blk(8, 0), r2, iMBOffsetX + 8, iMBOffsetY, 8, 16, mv2);
         }
         MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
-            let mv_mb = *pDec.pMv[0].get(iMBXY);
-            let ref_mb = *pDec.pRefIndex[0].get(iMBXY);
-            // One window borrow at the loop head.
-            let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
-            for i in 0..4usize {
-                let iSubMBType = pSubMbType[i];
-                let iBlk8X = ((i & 1) << 3) as i32;
-                let iBlk8Y = ((i >> 1) << 3) as i32;
-                let iXOffset = iMBOffsetX + iBlk8X;
-                let iYOffset = iMBOffsetY + iBlk8Y;
-
-                let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
-                let iRefIndex = ref_mb[iIIdx];
-                let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
-
-                match iSubMBType {
-                    SUB_MB_TYPE_8x8 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 8, mv_mb[iIIdx]);
-                    }
-                    SUB_MB_TYPE_8x4 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 4, mv_mb[iIIdx]);
-                        mc!(
-                            blk8.blk(0, 4),
-                            iRefIndex,
-                            iXOffset,
-                            iYOffset + 4,
-                            8,
-                            4,
-                            mv_mb[iIIdx + 4]
-                        );
-                    }
-                    SUB_MB_TYPE_4x8 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 4, 8, mv_mb[iIIdx]);
-                        mc!(
-                            blk8.blk(4, 0),
-                            iRefIndex,
-                            iXOffset + 4,
-                            iYOffset,
-                            4,
-                            8,
-                            mv_mb[iIIdx + 1]
-                        );
-                    }
-                    SUB_MB_TYPE_4x4 => {
-                        for j in 0..4usize {
-                            let iJIdx = ((j >> 1) << 2) + (j & 1);
-                            let iBlk4X = ((j & 1) << 2) as i32;
-                            let iBlk4Y = ((j >> 1) << 2) as i32;
-                            mc!(
-                                blk8.blk(iBlk4X as isize, iBlk4Y as isize),
-                                iRefIndex,
-                                iXOffset + iBlk4X,
-                                iYOffset + iBlk4Y,
-                                4,
-                                4,
-                                mv_mb[iIIdx + iJIdx]
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            return get_inter_pred_sub8x8(
+                slice_refs,
+                pDec,
+                pCurDqLayer.grid.sub_mb_type.get(iMBXY),
+                iMBXY,
+                geom,
+                pwt,
+                bWeight,
+                mb,
+                iMBOffsetX,
+                iMBOffsetY,
+            );
         }
         _ => {}
     }
     ERR_NONE
 }
 
+#[derive(Clone, Copy)]
+struct BPredCfg<'a> {
+    geom: u64,
+    pwt: Option<&'a SPredWeightTable>,
+    weighted_bi: bool,
+    weighted_bi_idc1: bool,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pred_b_uni<const W: usize, const H: usize>(
+    cfg: BPredCfg<'_>,
+    slice_refs: &SliceRefs<'_>,
+    pDec: &mut SPicture,
+    at: McDst,
+    list: usize,
+    iref: i8,
+    x: i32,
+    y: i32,
+    mv: [i16; 2],
+) -> i32 {
+    let src = match slice_refs.get_current(iref, list) {
+        Ok(src) => src,
+        Err(ret) => return ret,
+    };
+    BaseMC::<W, H>(cfg.geom, &src, pDec, x, y, mv);
+    if cfg.weighted_bi_idc1 {
+        WeightPrediction(cfg.pwt, pDec, at, list, iref as i32, W, H);
+    }
+    ERR_NONE
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pred_b_bi<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    cfg: BPredCfg<'_>,
+    slice_refs: &SliceRefs<'_>,
+    pDec: &mut SPicture,
+    scratch: &mut BiPredScratch,
+    at: McDst,
+    r0: i8,
+    r1: i8,
+    x: i32,
+    y: i32,
+    mv0: [i16; 2],
+    mv1: [i16; 2],
+) -> i32 {
+    let src0 = match slice_refs.get_current(r0, LIST_0) {
+        Ok(src) => src,
+        Err(ret) => return ret,
+    };
+    BaseMC::<W, H>(cfg.geom, &src0, pDec, x, y, mv0);
+    let pic1 = match slice_refs.get_other(r1, LIST_1, &*pDec) {
+        Ok(pic) => pic,
+        Err(ret) => return ret,
+    };
+    BaseMcToScratch::<W, H>(cfg.geom, pic1, scratch, x, y, mv1);
+    if cfg.weighted_bi {
+        BiWeightPrediction(
+            cfg.pwt,
+            pDec,
+            at,
+            scratch,
+            r0 as i32,
+            r1 as i32,
+            cfg.weighted_bi_idc1,
+            W,
+            H,
+        );
+    } else {
+        BiPrediction::<W, H, CW, CH>(pDec, at, scratch);
+    }
+    ERR_NONE
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn get_inter_b_pred_sub8x8(
+    cfg: BPredCfg<'_>,
+    slice_refs: &SliceRefs<'_>,
+    pDec: &mut SPicture,
+    scratch: &mut BiPredScratch,
+    pSubMbType: &[u32; 4],
+    iMBXY: usize,
+    mb: McDst,
+    iMBOffsetX: i32,
+    iMBOffsetY: i32,
+) -> i32 {
+    let mv = [*pDec.pMv[LIST_0].get(iMBXY), *pDec.pMv[LIST_1].get(iMBXY)];
+    let rf = [
+        *pDec.pRefIndex[LIST_0].get(iMBXY),
+        *pDec.pRefIndex[LIST_1].get(iMBXY),
+    ];
+    let sub_types = *pSubMbType;
+    for (i, &iSubMBType) in sub_types.iter().enumerate() {
+        let (bx, by) = (((i & 1) << 3) as i32, ((i >> 1) << 3) as i32);
+        let (ox, oy) = (iMBOffsetX + bx, iMBOffsetY + by);
+        let base = ((i >> 1) << 3) + ((i & 1) << 1);
+        let blk8 = mb.blk(bx as isize, by as isize);
+        let is_bi = IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType);
+        let (r0, r1) = if is_bi { (rf[LIST_0][base], rf[LIST_1][base]) } else { (0, 0) };
+        let uni_list = if IS_TYPE_L0(iSubMBType) { LIST_0 } else { LIST_1 };
+        let r_uni = rf[uni_list][base];
+
+        // 8.4.2.3 applies weighted prediction per sub-partition (`rec_mb.cpp:940-998`).
+        macro_rules! run_sub {
+            ($w:literal, $h:literal, $cw:literal, $ch:literal, $dx:expr, $dy:expr, $idx:expr) => {{
+                let (dx, dy, idx) = ($dx, $dy, $idx);
+                let at = blk8.blk(dx as isize, dy as isize);
+                let ret = if is_bi {
+                    pred_b_bi::<$w, $h, $cw, $ch>(
+                        cfg, slice_refs, pDec, scratch, at, r0, r1, ox + dx, oy + dy,
+                        mv[LIST_0][idx], mv[LIST_1][idx],
+                    )
+                } else {
+                    pred_b_uni::<$w, $h>(
+                        cfg, slice_refs, pDec, at, uni_list, r_uni, ox + dx, oy + dy,
+                        mv[uni_list][idx],
+                    )
+                };
+                if ret != ERR_NONE {
+                    return ret;
+                }
+            }};
+        }
+
+        if IS_SUB_8x8(iSubMBType) {
+            run_sub!(8, 8, 4, 4, 0, 0, base);
+        } else if IS_SUB_8x4(iSubMBType) {
+            for j in 0..2usize {
+                run_sub!(8, 4, 4, 2, 0, (j as i32) << 2, base + (j << 2));
+            }
+        } else if IS_SUB_4x8(iSubMBType) {
+            for j in 0..2usize {
+                run_sub!(4, 8, 2, 4, (j as i32) << 2, 0, base + j);
+            }
+        } else if IS_SUB_4x4(iSubMBType) {
+            for j in 0..4usize {
+                run_sub!(
+                    4, 4, 2, 2, ((j & 1) << 2) as i32, ((j >> 1) << 2) as i32,
+                    base + ((j >> 1) << 2) + (j & 1)
+                );
+            }
+        }
+    }
+    ERR_NONE
+}
+
 /// Inter (motion-compensated) prediction of one B-slice macroblock.
 /// Matches `GetInterBPred` in `rec_mb.cpp`.
+#[inline(never)]
 fn GetInterBPred(
     slice_refs: &SliceRefs<'_>,
     pDec: &mut SPicture,
@@ -1841,394 +2020,84 @@ fn GetInterBPred(
     bWeightedBipredIdcIs1: bool,
 ) -> i32 {
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
-
     let iMBType = *pDec.pMbType.get(iMBXY);
-
-    let iMBOffsetX = pCurDqLayer.iMbX << 4;
-    let iMBOffsetY = pCurDqLayer.iMbY << 4;
-
-    let sh = &pCurDqLayer
-        .sLayerInfo
-        .sSliceInLayer
-        .sSliceHeaderExt
-        .sSliceHeader;
-    let geom = pack_mc_geom(sh.iMbWidth << 4, sh.iMbHeight << 4);
-    let pwt = pCurDqLayer.sPredWeightTable.as_ref();
-    let bUseWeightedBiPredIdc = pCurDqLayer.bUseWeightedBiPredIdc;
+    let (ox, oy) = (pCurDqLayer.iMbX << 4, pCurDqLayer.iMbY << 4);
+    let sh = &pCurDqLayer.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
+    let cfg = BPredCfg {
+        geom: pack_mc_geom(sh.iMbWidth << 4, sh.iMbHeight << 4),
+        pwt: pCurDqLayer.sPredWeightTable.as_ref(),
+        weighted_bi: pCurDqLayer.bUseWeightedBiPredIdc,
+        weighted_bi_idc1: bWeightedBipredIdcIs1,
+    };
     let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
     let scratch = &mut pCurDqLayer.bi_pred_scratch;
-
-    /// LIST_0's hypothesis, into `pDec`.
-    macro_rules! mc0 {
-        ($at:expr, $list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let _ = $at;
-            let src = match slice_refs.get_current($iref, $list) {
-                Ok(src) => src,
-                Err(ret) => return ret,
-            };
-            BaseMC::<$w, $h>(geom, &src, pDec, $x, $y, $mvs);
-        }};
-    }
-    /// LIST_1's hypothesis, into `scratch` at `(0, 0)` on the stack so it stays in L1 cache.
-    macro_rules! mc1 {
-        ($list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let pic = match slice_refs.get_other($iref, $list, &*pDec) {
-                Ok(pic) => pic,
-                Err(ret) => return ret,
-            };
-            BaseMcToScratch::<$w, $h>(geom, pic, scratch, $x, $y, $mvs);
-        }};
-    }
-    macro_rules! blend {
-        ($at:expr, $r0:expr, $r1:expr, $w:expr, $h:expr) => {{
-            if bUseWeightedBiPredIdc {
-                BiWeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
-                    pwt,
-                    pDec,
-                    $at,
-                    scratch,
-                    $r0 as i32,
-                    $r1 as i32,
-                    bWeightedBipredIdcIs1,
-                );
-            } else {
-                BiPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(pDec, $at, scratch);
-            }
-        }};
-    }
 
     if IS_INTER_16x16(iMBType) {
         if IS_TYPE_L0(iMBType) && IS_TYPE_L1(iMBType) {
             let mv0 = pDec.pMv[LIST_0].get(iMBXY)[0];
-            let iRefIndex0 = pDec.pRefIndex[LIST_0].get(iMBXY)[0];
+            let r0 = pDec.pRefIndex[LIST_0].get(iMBXY)[0];
             let mv1 = pDec.pMv[LIST_1].get(iMBXY)[0];
-            let iRefIndex1 = pDec.pRefIndex[LIST_1].get(iMBXY)[0];
-            mc0!(mb, LIST_0, iRefIndex0, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
-            mc1!(LIST_1, iRefIndex1, iMBOffsetX, iMBOffsetY, 16, 16, mv1);
-            blend!(mb, iRefIndex0, iRefIndex1, 16, 16);
-        } else {
-            let listIdx = if (iMBType & MB_TYPE_P0L0) != 0 {
-                LIST_0
-            } else {
-                LIST_1
-            };
-            let mv0 = pDec.pMv[listIdx].get(iMBXY)[0];
-            let iRefIndex = pDec.pRefIndex[listIdx].get(iMBXY)[0];
-            mc0!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
-            if bWeightedBipredIdcIs1 {
-                WeightPrediction::<16, 16, 8, 8>(pwt, pDec, mb, listIdx, iRefIndex as i32);
-            }
+            let r1 = pDec.pRefIndex[LIST_1].get(iMBXY)[0];
+            return pred_b_bi::<16, 16, 8, 8>(
+                cfg, slice_refs, pDec, scratch, mb, r0, r1, ox, oy, mv0, mv1,
+            );
         }
-        return ERR_NONE;
+        let list = if (iMBType & MB_TYPE_P0L0) != 0 { LIST_0 } else { LIST_1 };
+        let mv0 = pDec.pMv[list].get(iMBXY)[0];
+        let r0 = pDec.pRefIndex[list].get(iMBXY)[0];
+        return pred_b_uni::<16, 16>(cfg, slice_refs, pDec, mb, list, r0, ox, oy, mv0);
+    }
+
+    macro_rules! pred_b_pair {
+        ($idx1:literal, $horiz:expr, $w:literal, $h:literal, $cw:literal, $ch:literal) => {{
+            let (mv0, rf0) = if IS_TYPE_L0(iMBType) {
+                let (m, r) = (pDec.pMv[LIST_0].get(iMBXY), pDec.pRefIndex[LIST_0].get(iMBXY));
+                ([m[0], m[$idx1]], [r[0], r[$idx1]])
+            } else {
+                ([[0; 2]; 2], [0; 2])
+            };
+            let (mv1, rf1) = if IS_TYPE_L1(iMBType) {
+                let (m, r) = (pDec.pMv[LIST_1].get(iMBXY), pDec.pRefIndex[LIST_1].get(iMBXY));
+                ([m[0], m[$idx1]], [r[0], r[$idx1]])
+            } else {
+                ([[0; 2]; 2], [0; 2])
+            };
+            for i in 0..2usize {
+                let off = (i as i32) << 3;
+                let (dx, dy) = if $horiz { (off, 0) } else { (0, off) };
+                let at = mb.blk(dx as isize, dy as isize);
+                let (bL0, bL1) = (IS_DIR(iMBType, i, LIST_0), IS_DIR(iMBType, i, LIST_1));
+                let ret = if bL0 && bL1 {
+                    pred_b_bi::<$w, $h, $cw, $ch>(
+                        cfg, slice_refs, pDec, scratch, at, rf0[i], rf1[i], ox + dx, oy + dy,
+                        mv0[i], mv1[i],
+                    )
+                } else if bL0 {
+                    pred_b_uni::<$w, $h>(cfg, slice_refs, pDec, at, LIST_0, rf0[i], ox + dx, oy + dy, mv0[i])
+                } else if bL1 {
+                    pred_b_uni::<$w, $h>(cfg, slice_refs, pDec, at, LIST_1, rf1[i], ox + dx, oy + dy, mv1[i])
+                } else {
+                    ERR_NONE
+                };
+                if ret != ERR_NONE {
+                    return ret;
+                }
+            }
+            return ERR_NONE;
+        }};
     }
 
     if IS_INTER_16x8(iMBType) {
-        let (mv0, rf0) = if IS_TYPE_L0(iMBType) {
-            let m = pDec.pMv[LIST_0].get(iMBXY);
-            let r = pDec.pRefIndex[LIST_0].get(iMBXY);
-            ([m[0], m[8]], [r[0], r[8]])
-        } else {
-            ([[0; 2]; 2], [0; 2])
-        };
-        let (mv1, rf1) = if IS_TYPE_L1(iMBType) {
-            let m = pDec.pMv[LIST_1].get(iMBXY);
-            let r = pDec.pRefIndex[LIST_1].get(iMBXY);
-            ([m[0], m[8]], [r[0], r[8]])
-        } else {
-            ([[0; 2]; 2], [0; 2])
-        };
-        for i in 0..2usize {
-            let at = mb.blk(0, (i as isize) << 3);
-            let iYOffset = iMBOffsetY + ((i as i32) << 3);
-            let bL0 = IS_DIR(iMBType, i, LIST_0);
-            let bL1 = IS_DIR(iMBType, i, LIST_1);
-            if bL0 {
-                mc0!(at, LIST_0, rf0[i], iMBOffsetX, iYOffset, 16, 8, mv0[i]);
-            }
-            if bL1 {
-                if bL0 {
-                    mc1!(LIST_1, rf1[i], iMBOffsetX, iYOffset, 16, 8, mv1[i]);
-                } else {
-                    mc0!(at, LIST_1, rf1[i], iMBOffsetX, iYOffset, 16, 8, mv1[i]);
-                }
-            }
-            if bL0 && bL1 {
-                blend!(at, rf0[i], rf1[i], 16, 8);
-            } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
-                let (listIdx, r) = if bL0 { (LIST_0, rf0[i]) } else { (LIST_1, rf1[i]) };
-                WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, listIdx, r as i32);
-            }
-        }
-        return ERR_NONE;
+        pred_b_pair!(8, false, 16, 8, 8, 4);
     }
     if IS_INTER_8x16(iMBType) {
-        let (mv0, rf0) = if IS_TYPE_L0(iMBType) {
-            let m = pDec.pMv[LIST_0].get(iMBXY);
-            let r = pDec.pRefIndex[LIST_0].get(iMBXY);
-            ([m[0], m[2]], [r[0], r[2]])
-        } else {
-            ([[0; 2]; 2], [0; 2])
-        };
-        let (mv1, rf1) = if IS_TYPE_L1(iMBType) {
-            let m = pDec.pMv[LIST_1].get(iMBXY);
-            let r = pDec.pRefIndex[LIST_1].get(iMBXY);
-            ([m[0], m[2]], [r[0], r[2]])
-        } else {
-            ([[0; 2]; 2], [0; 2])
-        };
-        for i in 0..2usize {
-            let at = mb.blk((i as isize) << 3, 0);
-            let iXOffset = iMBOffsetX + ((i as i32) << 3);
-            let bL0 = IS_DIR(iMBType, i, LIST_0);
-            let bL1 = IS_DIR(iMBType, i, LIST_1);
-            if bL0 {
-                mc0!(at, LIST_0, rf0[i], iXOffset, iMBOffsetY, 8, 16, mv0[i]);
-            }
-            if bL1 {
-                if bL0 {
-                    mc1!(LIST_1, rf1[i], iXOffset, iMBOffsetY, 8, 16, mv1[i]);
-                } else {
-                    mc0!(at, LIST_1, rf1[i], iXOffset, iMBOffsetY, 8, 16, mv1[i]);
-                }
-            }
-            if bL0 && bL1 {
-                blend!(at, rf0[i], rf1[i], 8, 16);
-            } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
-                let (listIdx, r) = if bL0 { (LIST_0, rf0[i]) } else { (LIST_1, rf1[i]) };
-                WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, listIdx, r as i32);
-            }
-        }
-        return ERR_NONE;
+        pred_b_pair!(2, true, 8, 16, 4, 8);
     }
     if IS_Inter_8x8(iMBType) {
-        let mv = [*pDec.pMv[LIST_0].get(iMBXY), *pDec.pMv[LIST_1].get(iMBXY)];
-        let rf = [
-            *pDec.pRefIndex[LIST_0].get(iMBXY),
-            *pDec.pRefIndex[LIST_1].get(iMBXY),
-        ];
-        let pMv = |list: usize, idx: usize| -> [i16; 2] { mv[list][idx] };
-        let pRef = |list: usize, idx: usize| -> i8 { rf[list][idx] };
-        let mut iMVs;
-        let mut iRefIndex0: i8 = 0;
-        let mut iRefIndex1: i8 = 0;
-        let mut iRefIndex: i8;
-        let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
-        for i in 0..4usize {
-            let iSubMBType = pSubMbType[i];
-            let iBlk8X = ((i & 1) << 3) as i32;
-            let iBlk8Y = ((i >> 1) << 3) as i32;
-            let iXOffset = iMBOffsetX + iBlk8X;
-            let iYOffset = iMBOffsetY + iBlk8Y;
-
-            let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
-            let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
-
-            // Both destinations start at the sub-block, and diverge only in the 4x4
-            // arm below.
-            if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                iRefIndex0 = pRef(LIST_0, iIIdx);
-                iRefIndex1 = pRef(LIST_1, iIIdx);
-            }
-
-            if IS_SUB_8x8(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 8, 8, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 8, 8, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 8, 8);
-                } else {
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 8, 8, iMVs);
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 8, 4, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
-                }
-            } else if IS_SUB_8x4(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    // B_Bi_8x4
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 8, 4, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 8, 4, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 8, 4);
-
-                    let lower = blk8.blk(0, 4);
-                    iMVs = pMv(LIST_0, iIIdx + 4);
-                    mc0!(
-                        lower,
-                        LIST_0,
-                        iRefIndex0,
-                        iXOffset,
-                        iYOffset + 4,
-                        8,
-                        4,
-                        iMVs
-                    );
-                    iMVs = pMv(LIST_1, iIIdx + 4);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset + 4, 8, 4, iMVs);
-                    blend!(lower, iRefIndex0, iRefIndex1, 8, 4);
-                } else {
-                    // B_L0_8x4 B_L1_8x4
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 8, 4, iMVs);
-                    // 8.4.2.3 applies weighted sample prediction to every
-                    // (sub-)macroblock partition, so the top 8x4 is weighted before the
-                    // destination advances (`rec_mb.cpp:940-944`).
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
-                    let lower = blk8.blk(0, 4);
-                    iMVs = pMv(listIdx, iIIdx + 4);
-                    mc0!(
-                        lower,
-                        listIdx,
-                        iRefIndex,
-                        iXOffset,
-                        iYOffset + 4,
-                        8,
-                        4,
-                        iMVs
-                    );
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, lower, listIdx, iRefIndex as i32);
-                    }
-                }
-            } else if IS_SUB_4x8(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    // B_Bi_4x8
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 4, 8, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 4, 8, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 4, 8);
-
-                    let right = blk8.blk(4, 0);
-                    iMVs = pMv(LIST_0, iIIdx + 1);
-                    mc0!(
-                        right,
-                        LIST_0,
-                        iRefIndex0,
-                        iXOffset + 4,
-                        iYOffset,
-                        4,
-                        8,
-                        iMVs
-                    );
-                    iMVs = pMv(LIST_1, iIIdx + 1);
-                    mc1!(LIST_1, iRefIndex1, iXOffset + 4, iYOffset, 4, 8, iMVs);
-                    blend!(right, iRefIndex0, iRefIndex1, 4, 8);
-                } else {
-                    // B_L0_4x8 B_L1_4x8
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 4, 8, iMVs);
-                    // The left 4x8 is weighted before the destination advances —
-                    // 8.4.2.3, as for B_L0_8x4 above (`rec_mb.cpp:994-998`).
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
-                    let right = blk8.blk(4, 0);
-                    iMVs = pMv(listIdx, iIIdx + 1);
-                    mc0!(
-                        right,
-                        listIdx,
-                        iRefIndex,
-                        iXOffset + 4,
-                        iYOffset,
-                        4,
-                        8,
-                        iMVs
-                    );
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, right, listIdx, iRefIndex as i32);
-                    }
-                }
-            } else if IS_SUB_4x4(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    for j in 0..4usize {
-                        let iJIdx = ((j >> 1) << 2) + (j & 1);
-                        let iBlk4X = ((j & 1) << 2) as i32;
-                        let iBlk4Y = ((j >> 1) << 2) as i32;
-
-                        let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-
-                        iMVs = pMv(LIST_0, iIIdx + iJIdx);
-                        mc0!(
-                            at,
-                            LIST_0,
-                            iRefIndex0,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        iMVs = pMv(LIST_1, iIIdx + iJIdx);
-                        mc1!(
-                            LIST_1,
-                            iRefIndex1,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        blend!(at, iRefIndex0, iRefIndex1, 4, 4);
-                    }
-                } else {
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    for j in 0..4usize {
-                        let iJIdx = ((j >> 1) << 2) + (j & 1);
-                        let iBlk4X = ((j & 1) << 2) as i32;
-                        let iBlk4Y = ((j >> 1) << 2) as i32;
-                        let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-                        iMVs = pMv(listIdx, iIIdx + iJIdx);
-                        mc0!(
-                            at,
-                            listIdx,
-                            iRefIndex,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        if bWeightedBipredIdcIs1 {
-                            WeightPrediction::<4, 4, 2, 2>(
-                                pwt,
-                                pDec,
-                                at,
-                                listIdx,
-                                iRefIndex as i32,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        return get_inter_b_pred_sub8x8(
+            cfg, slice_refs, pDec, scratch, pCurDqLayer.grid.sub_mb_type.get(iMBXY), iMBXY, mb,
+            ox, oy,
+        );
     }
     ERR_NONE
 }
