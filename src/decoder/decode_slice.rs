@@ -5997,6 +5997,302 @@ pub fn WelsDecodeSlice(
     ERR_NONE
 }
 
+#[derive(Clone, Copy)]
+struct StripSpan {
+    start: i32,
+    end: i32,
+    x0: i32,
+    y0: i32,
+    slice_idc: i32,
+}
+
+#[derive(Clone, Copy)]
+struct StripDecodeOut {
+    end: i32,
+    ret: i32,
+    any_concealed: bool,
+    done: bool,
+}
+
+#[inline(never)]
+fn decode_slice_strip_p1(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    dec_mb_func: PWelsDecMbFunc,
+    span: StripSpan,
+    ui_eos_flag: &mut u32,
+) -> StripDecodeOut {
+    dq.iMbY = span.y0;
+    let mut mb = span.start;
+    let mut x = span.x0;
+    let mut any_concealed = false;
+    let mut ret_out = ERR_NONE;
+    let mut done = false;
+    while mb < span.end {
+        dq.iMbXyIndex = mb;
+        dq.iMbX = x;
+        *dq.grid.slice_idc.get_mut(mb as usize) = span.slice_idc;
+        *pCtx.bMbRefConcealed = false;
+        let ret = dec_mb_func(pCtx, dq, pDec, pRefs, pNalCur, ui_eos_flag);
+        let concealed = *pCtx.bMbRefConcealed;
+        *dq.grid.mb_ref_concealed_flag.get_mut(mb as usize) = concealed;
+        any_concealed |= concealed;
+        if ret != ERR_NONE {
+            ret_out = ret;
+            done = true;
+            break;
+        }
+        mb += 1;
+        x += 1;
+        if *ui_eos_flag != 0 {
+            done = true;
+            break;
+        }
+    }
+    dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice += mb - span.start;
+    StripDecodeOut {
+        end: mb,
+        ret: ret_out,
+        any_concealed,
+        done,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_slice_strip_p2(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    slice_meta: &SliceInterMeta<'_>,
+    strip_start: i32,
+    strip_end: i32,
+    strip_x0: i32,
+    strip_y0: i32,
+    any_concealed: bool,
+    total_mb_count: i32,
+    skipped_nzc_mbs: &mut Vec<i32>,
+) -> i32 {
+    dq.iMbY = strip_y0;
+    let mut rx = strip_x0;
+    let mut total_rec = *pCtx.iTotalNumMbRec;
+    let check_exceed = total_rec.saturating_add(strip_end - strip_start) > total_mb_count;
+    for rmb in strip_start..strip_end {
+        dq.iMbXyIndex = rmb;
+        dq.iMbX = rx;
+        rx += 1;
+        let (ret, skipped_nzc) =
+            wels_target_mb_construction_inner(pCtx, dq, pDec, slice_meta, false);
+        if ret != ERR_NONE {
+            *pCtx.iTotalNumMbRec = total_rec;
+            return ERR_INFO_MB_RECON_FAIL;
+        }
+        if skipped_nzc {
+            skipped_nzc_mbs.push(rmb);
+        }
+        let idx = rmb as usize;
+        let flag = dq.grid.mb_correctly_decoded_flag.get_mut(idx);
+        if !*flag {
+            *flag = true;
+            if any_concealed && *dq.grid.mb_ref_concealed_flag.get(idx) {
+                pDec.iMbEcedPropNum += 1;
+            }
+            total_rec += 1;
+            if check_exceed && total_rec > total_mb_count {
+                *pCtx.iTotalNumMbRec = total_rec;
+                return ERR_INFO_MB_NUM_EXCEED_FAIL;
+            }
+        }
+    }
+    *pCtx.iTotalNumMbRec = total_rec;
+    ERR_NONE
+}
+
+#[inline(always)]
+fn resolve_ref_one_slice(
+    ref_list: &[Option<crate::decoder::pic_queue::PicId>],
+    idx: i8,
+) -> Option<crate::decoder::pic_queue::PicId> {
+    ref_list.get(idx as u8 as usize).copied().flatten()
+}
+
+#[inline(always)]
+fn record_ref_list_row(
+    mb_types: &[u32],
+    ref_indices: &[[i8; 16]],
+    ref_pics: &mut [[Option<crate::decoder::pic_queue::PicId>; 4]],
+    ref_list: &[Option<crate::decoder::pic_queue::PicId>],
+    is_p_slice: bool,
+) {
+    for ((&mb_type, ri), dst) in mb_types
+        .iter()
+        .zip(ref_indices.iter())
+        .zip(ref_pics.iter_mut())
+    {
+        if IS_INTRA(mb_type) {
+            *dst = [None; 4];
+        } else if IS_INTER_16x16(mb_type) || (is_p_slice && (mb_type & MB_TYPE_SKIP) != 0) {
+            *dst = [resolve_ref_one_slice(ref_list, ri[0]); 4];
+        } else {
+            *dst = [
+                resolve_ref_one_slice(ref_list, ri[0]),
+                resolve_ref_one_slice(ref_list, ri[2]),
+                resolve_ref_one_slice(ref_list, ri[8]),
+                resolve_ref_one_slice(ref_list, ri[10]),
+            ];
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_slice_pass3(
+    ref_pic: &SRefPic,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    filter: &mut crate::decoder::decoder_context::SDeblockingFilter,
+    first_mb: i32,
+    end_mb: i32,
+    mb_w: i32,
+    slice_type: EWelsSliceType,
+    filter_idc: i32,
+    same_slice_p_base: i32,
+    fresh_pic: bool,
+    skipped_nzc_mbs: &[i32],
+) {
+    use crate::decoder::deblocking::{
+        DeblockingAvailableNoInterlayer, LEFT_FLAG_BIT, TOP_FLAG_BIT, wels_deblocking_mb_inner,
+    };
+
+    let is_i_slice = slice_type == EWelsSliceType::I_SLICE;
+    let is_p_slice = slice_type == EWelsSliceType::P_SLICE;
+    let is_b_slice = slice_type == EWelsSliceType::B_SLICE;
+    let do_deblock = filter_idc == 0 || filter_idc == 2;
+    let has_skipped = !skipped_nzc_mbs.is_empty();
+    let list1_already_none = fresh_pic && !pDec.bList1WrittenCurPic;
+    let rl0 = &ref_pic.pRefList[LIST_0];
+    let rl1 = &ref_pic.pRefList[LIST_1];
+
+    let mut row_start = first_mb;
+    let mut rx0 = first_mb % mb_w;
+    let mut fy = first_mb / mb_w;
+    while row_start < end_mb {
+        let row_end = (row_start + mb_w - rx0).min(end_mb);
+        let r0 = row_start as usize;
+        let r1 = row_end as usize;
+
+        // 1. Batch-record per-8x8 reference pictures for this single row (hot in L1d).
+        {
+            let mb_types = &pDec.pMbType.as_slice()[r0..r1];
+            let [rp0_arr, rp1_arr] = &mut pDec.pRefPicture;
+            if is_i_slice {
+                if !fresh_pic {
+                    rp0_arr.as_mut_slice()[r0..r1].fill([None; 4]);
+                    rp1_arr.as_mut_slice()[r0..r1].fill([None; 4]);
+                }
+            } else if is_p_slice {
+                let ri0 = &pDec.pRefIndex[LIST_0].as_slice()[r0..r1];
+                record_ref_list_row(mb_types, ri0, &mut rp0_arr.as_mut_slice()[r0..r1], rl0, true);
+                if !list1_already_none {
+                    rp1_arr.as_mut_slice()[r0..r1].fill([None; 4]);
+                }
+            } else if is_b_slice {
+                let ri0 = &pDec.pRefIndex[LIST_0].as_slice()[r0..r1];
+                let ri1 = &pDec.pRefIndex[LIST_1].as_slice()[r0..r1];
+                record_ref_list_row(
+                    mb_types,
+                    ri0,
+                    &mut rp0_arr.as_mut_slice()[r0..r1],
+                    rl0,
+                    false,
+                );
+                record_ref_list_row(
+                    mb_types,
+                    ri1,
+                    &mut rp1_arr.as_mut_slice()[r0..r1],
+                    rl1,
+                    false,
+                );
+            }
+        }
+
+        // 2. Normalize nonzero_count inline for coded inter macroblocks in this row.
+        if !is_i_slice {
+            let mb_types = &pDec.pMbType.as_slice()[r0..r1];
+            let cbps = &dq.grid.cbp.as_slice()[r0..r1];
+            let nzcs = &mut dq.grid.nzc.as_mut_slice()[r0..r1];
+            if !has_skipped {
+                for ((&mb_type, &cbp), nzc) in mb_types
+                    .iter()
+                    .zip(cbps.iter())
+                    .zip(nzcs.iter_mut())
+                {
+                    if IS_INTER(mb_type) && cbp != 0 {
+                        nonzero_count(nzc);
+                    }
+                }
+            } else {
+                for (off, ((&mb_type, &cbp), nzc)) in mb_types
+                    .iter()
+                    .zip(cbps.iter())
+                    .zip(nzcs.iter_mut())
+                    .enumerate()
+                {
+                    let mb = row_start + off as i32;
+                    if IS_INTER(mb_type) && cbp != 0 && !skipped_nzc_mbs.contains(&mb) {
+                        nonzero_count(nzc);
+                    }
+                }
+            }
+        }
+
+        // 3. Deblock this row with `iMbY` and `filter_idc` hoisted outside the inner loop.
+        if do_deblock {
+            dq.iMbY = fy;
+            let mut fx = rx0;
+            if filter_idc == 0 {
+                let top_flag = ((fy > 0) as i32) << TOP_FLAG_BIT;
+                for mb in row_start..row_end {
+                    dq.iMbXyIndex = mb;
+                    dq.iMbX = fx;
+                    let boundary_flag = top_flag | (((fx > 0) as i32) << LEFT_FLAG_BIT);
+                    wels_deblocking_mb_inner(
+                        dq,
+                        pDec,
+                        filter,
+                        boundary_flag,
+                        same_slice_p_base,
+                        true,
+                    );
+                    fx += 1;
+                }
+            } else {
+                for mb in row_start..row_end {
+                    dq.iMbXyIndex = mb;
+                    dq.iMbX = fx;
+                    let boundary_flag = DeblockingAvailableNoInterlayer(dq, filter_idc);
+                    wels_deblocking_mb_inner(
+                        dq,
+                        pDec,
+                        filter,
+                        boundary_flag,
+                        same_slice_p_base,
+                        true,
+                    );
+                    fx += 1;
+                }
+            }
+        }
+
+        row_start = row_end;
+        rx0 = 0;
+        fy += 1;
+    }
+}
+
 /// Row-pipelined slice decode and reconstruction (reusing the first row of
 /// `scaled_tcoeff` so active coefficients stay L2-resident and trailing rows stay
 /// untouched) followed by a single fused pass for reference-picture recording,
@@ -6012,10 +6308,7 @@ pub(crate) fn WelsDecodeAndConstructSlice(
     dq: &mut DqLayerState,
     nal_idx: Option<usize>,
 ) -> Option<(i32, i32)> {
-    use crate::decoder::deblocking::{
-        DeblockingAvailableNoInterlayer, LEFT_FLAG_BIT, TOP_FLAG_BIT, WelsRecordRefPicturesMb,
-        snapshot_ref_ids, wels_deblocking_mb_inner,
-    };
+    use crate::decoder::deblocking::snapshot_ref_ids;
     use crate::decoder::decoder_context::{SDeblockingFilter, dec_pic, sps_of};
 
     if pCtx.pParam.bParseOnly || parse_only(&pCtx.pParam) {
@@ -6192,12 +6485,12 @@ pub(crate) fn WelsDecodeAndConstructSlice(
         refs_ok: true,
     };
 
-    let do_deblock = filter_idc == 0 || filter_idc == 2;
     let same_slice_p_base = if slice_type != EWelsSliceType::B_SLICE {
         first_mb
     } else {
         i32::MAX
     };
+    let fresh_pic = first_mb == 0 && *pCtx.iTotalNumMbRec == 0;
     let mut filter = SDeblockingFilter::default();
     filter.eSliceType = slice_type as i32;
     filter.iSliceAlphaC0Offset = alpha_off;
@@ -6218,86 +6511,55 @@ pub(crate) fn WelsDecodeAndConstructSlice(
         let strip_x0 = cur_x;
         let strip_y0 = cur_y;
         let strip_limit = (strip_start + mb_w - strip_x0).min(total_mb_count);
-        let mut mb = strip_start;
-        let mut x = strip_x0;
-        let mut y = strip_y0;
-        let mut done_decoding = false;
 
         // Pass 1: entropy-decode one 1-row strip into `dq.grid` (reuses first-row `scaled_tcoeff` in L2).
-        let mut any_concealed = false;
-        while mb < strip_limit {
-            dq.iMbXyIndex = mb;
-            dq.iMbX = x;
-            dq.iMbY = y;
-            *dq.grid.slice_idc.get_mut(mb as usize) = slice_idc;
-            *pCtx.bMbRefConcealed = false;
-            let ret = dec_mb_func(pCtx, dq, pDec, pRefs, pNalCur, &mut uiEosFlag);
-            let concealed = *pCtx.bMbRefConcealed;
-            *dq.grid.mb_ref_concealed_flag.get_mut(mb as usize) = concealed;
-            any_concealed |= concealed;
-            if ret != ERR_NONE {
-                decode_ret = ret;
-                done_decoding = true;
-                break;
-            }
-            dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice += 1;
-            mb += 1;
-            x += 1;
-            if x >= mb_w {
-                x = 0;
-                y += 1;
-            }
-            if uiEosFlag != 0 {
-                done_decoding = true;
-                break;
-            }
+        let p1 = decode_slice_strip_p1(
+            pCtx,
+            dq,
+            pDec,
+            pRefs,
+            pNalCur,
+            dec_mb_func,
+            StripSpan {
+                start: strip_start,
+                end: strip_limit,
+                x0: strip_x0,
+                y0: strip_y0,
+                slice_idc,
+            },
+            &mut uiEosFlag,
+        );
+        if p1.ret != ERR_NONE {
+            decode_ret = p1.ret;
         }
-        let strip_end = mb;
-        next_mb = mb;
-        cur_x = x;
-        cur_y = y;
+        let strip_end = p1.end;
+        next_mb = strip_end;
+        cur_x = strip_x0 + (strip_end - strip_start);
+        if cur_x >= mb_w {
+            cur_x = 0;
+            cur_y = strip_y0 + 1;
+        }
 
         // Pass 2: reconstruct the just-decoded 1-row strip while `scaled_tcoeff` is hot in L2.
-        let mut rx = strip_x0;
-        let mut ry = strip_y0;
-        let mut total_rec = *pCtx.iTotalNumMbRec;
-        for rmb in strip_start..strip_end {
-            dq.iMbXyIndex = rmb;
-            dq.iMbX = rx;
-            dq.iMbY = ry;
-            rx += 1;
-            if rx >= mb_w {
-                rx = 0;
-                ry += 1;
-            }
-            let (ret, skipped_nzc) =
-                wels_target_mb_construction_inner(pCtx, dq, pDec, &slice_meta, false);
-            if ret != ERR_NONE {
-                *pCtx.iTotalNumMbRec = total_rec;
-                dq.tcoeff_row_reuse = false;
-                return Some((decode_ret, ERR_INFO_MB_RECON_FAIL));
-            }
-            if skipped_nzc {
-                skipped_nzc_mbs.push(rmb);
-            }
-            let idx = rmb as usize;
-            let flag = dq.grid.mb_correctly_decoded_flag.get_mut(idx);
-            if !*flag {
-                *flag = true;
-                if any_concealed && *dq.grid.mb_ref_concealed_flag.get(idx) {
-                    pDec.iMbEcedPropNum += 1;
-                }
-                total_rec += 1;
-            }
-            if total_rec > total_mb_count {
-                *pCtx.iTotalNumMbRec = total_rec;
-                dq.tcoeff_row_reuse = false;
-                return Some((decode_ret, ERR_INFO_MB_NUM_EXCEED_FAIL));
-            }
+        let rec_ret = reconstruct_slice_strip_p2(
+            pCtx,
+            dq,
+            pDec,
+            &slice_meta,
+            strip_start,
+            strip_end,
+            strip_x0,
+            strip_y0,
+            p1.any_concealed,
+            total_mb_count,
+            &mut skipped_nzc_mbs,
+        );
+        if rec_ret != ERR_NONE {
+            dq.tcoeff_row_reuse = false;
+            return Some((decode_ret, rec_ret));
         }
-        *pCtx.iTotalNumMbRec = total_rec;
 
-        if done_decoding {
+        if p1.done {
             break;
         }
     }
@@ -6307,34 +6569,20 @@ pub(crate) fn WelsDecodeAndConstructSlice(
     pDec.iHeightInPixel = mb_h << 4;
     let total_decoded = dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
     let end_mb = (first_mb + total_decoded).min(total_mb_count);
-    let mut fx = first_mb % mb_w;
-    let mut fy = first_mb / mb_w;
-    for mb in first_mb..end_mb {
-        WelsRecordRefPicturesMb(pCtx, dq, pDec, mb);
-        let u = mb as usize;
-        if IS_INTER(*pDec.pMbType.get(u))
-            && *dq.grid.cbp.get(u) != 0
-            && (skipped_nzc_mbs.is_empty() || !skipped_nzc_mbs.contains(&mb))
-        {
-            nonzero_count(dq.grid.nzc.get_mut(u));
-        }
-        if do_deblock {
-            dq.iMbXyIndex = mb;
-            dq.iMbX = fx;
-            dq.iMbY = fy;
-            let boundary_flag = if filter_idc == 2 {
-                DeblockingAvailableNoInterlayer(dq, filter_idc)
-            } else {
-                (((fx > 0) as i32) << LEFT_FLAG_BIT) | (((fy > 0) as i32) << TOP_FLAG_BIT)
-            };
-            wels_deblocking_mb_inner(dq, pDec, &mut filter, boundary_flag, same_slice_p_base, true);
-        }
-        fx += 1;
-        if fx >= mb_w {
-            fx = 0;
-            fy += 1;
-        }
-    }
+    finish_slice_pass3(
+        pCtx.sRefPic,
+        dq,
+        pDec,
+        &mut filter,
+        first_mb,
+        end_mb,
+        mb_w,
+        slice_type,
+        filter_idc,
+        same_slice_p_base,
+        fresh_pic,
+        &skipped_nzc_mbs,
+    );
     Some((decode_ret, ERR_NONE))
 }
 

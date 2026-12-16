@@ -604,6 +604,7 @@ pub fn deblock_chroma_eq42_scalar(
 }
 
 /// C++: `WelsNonZeroCount_c` — normalises the 24-entry non-zero-count cache to 0/1.
+#[inline(always)]
 pub fn nonzero_count(nzc: &mut [i8; 24]) {
     for v in nzc.iter_mut() {
         *v = (*v != 0) as i8;
