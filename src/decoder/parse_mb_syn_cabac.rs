@@ -3786,6 +3786,57 @@ pub fn ParseResidualBlockCabac8x8(
     ERR_NONE
 }
 
+const SIG_LAST_CTX_8X8: [u8; 64] = {
+    let mut out = [0u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        out[i] = (g_kuiIdx2CtxSignificantCoeffFlag8x8[i] & 0x0f)
+            | ((g_kuiIdx2CtxLastSignificantCoeffFlag8x8[i] & 0x0f) << 4);
+        i += 1;
+    }
+    out
+};
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_8x8_fallback(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCountCache: &mut [u8; 48],
+    quad_mask: u8,
+    iMaxNumCoeff: i32,
+    pScanTable: &[u8],
+    iResProperty: i32,
+    coeffs: &mut [i16],
+    uiQp: u8,
+    pCtx: &mut SliceCtx<'_>,
+) -> i32 {
+    for q in 0..4usize {
+        let idx = q * 4;
+        if (quad_mask & (1 << q)) != 0 {
+            coeffs[q * 64..(q + 1) * 64].fill(0);
+            let ret = ParseResidualBlockCabac8x8(
+                pNeighAvail,
+                pNonZeroCountCache,
+                idx as i32,
+                iMaxNumCoeff,
+                pScanTable,
+                iResProperty,
+                &mut coeffs[q * 64..],
+                uiQp,
+                pCtx,
+            );
+            if ret != ERR_NONE {
+                return ret;
+            }
+        } else {
+            pNonZeroCountCache[g_kCacheNzcScanIdx[idx] as usize] = 0;
+            pNonZeroCountCache[g_kCacheNzcScanIdx[idx + 2] as usize] = 0;
+        }
+    }
+    ERR_NONE
+}
+
 /// Decodes all four 8x8 luma residual blocks of a macroblock (gated by `quad_mask`) in one
 /// call, keeping `CabacState` in registers across active blocks and hoisting `uiQp` shift
 /// math, `pDeQuantMul`, `ctx8`, and `pScanTable` slicing once per macroblock.
@@ -3815,30 +3866,17 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
     GetMbResProperty(&mut iMbResProperty, &mut iResProp, false);
 
     if iResProp != LUMA_DC_AC_8 || pScanTable.len() < 64 || coeffs.len() < 256 {
-        for q in 0..4usize {
-            let idx = q * 4;
-            if (quad_mask & (1 << q)) != 0 {
-                coeffs[q * 64..(q + 1) * 64].fill(0);
-                let ret = ParseResidualBlockCabac8x8(
-                    pNeighAvail,
-                    pNonZeroCountCache,
-                    idx as i32,
-                    iMaxNumCoeff,
-                    pScanTable,
-                    iResProperty,
-                    &mut coeffs[q * 64..],
-                    uiQp,
-                    pCtx,
-                );
-                if ret != ERR_NONE {
-                    return ret;
-                }
-            } else {
-                pNonZeroCountCache[g_kCacheNzcScanIdx[idx] as usize] = 0;
-                pNonZeroCountCache[g_kCacheNzcScanIdx[idx + 2] as usize] = 0;
-            }
-        }
-        return ERR_NONE;
+        return parse_residual_blocks_cabac_8x8_fallback(
+            pNeighAvail,
+            pNonZeroCountCache,
+            quad_mask,
+            iMaxNumCoeff,
+            pScanTable,
+            iResProperty,
+            coeffs,
+            uiQp,
+            pCtx,
+        );
     }
 
     let pDeQuantMul: &[u16; 64] = if pCtx.bUseScalingList {
@@ -3863,6 +3901,8 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
     let mut st = CabacState::load(engine);
     let pos = &mut engine.pos;
 
+    let mut nz_j = [0u8; 64];
+    let mut nz_v = [0i32; 64];
     for q in 0..4usize {
         let z_base = q * 4;
         if (quad_mask & (1 << q)) == 0 {
@@ -3870,13 +3910,13 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
             pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = 0;
             continue;
         }
-        let coeff: &mut [i16; 64] = (&mut coeffs256[q * 64..q * 64 + 64]).try_into().unwrap();
-        coeff.fill(0);
 
-        let mut sig_mask: u64 = 0;
+        let mut rev_mask: u64 = 0;
+        let mut bit: u64 = 1u64 << 63;
         let mut reached_end = true;
         for i in 0..63usize {
-            let i_ctx = (g_kuiIdx2CtxSignificantCoeffFlag8x8[i] & 0x0f) as usize;
+            let packed_ctx = SIG_LAST_CTX_8X8[i];
+            let i_ctx = (packed_ctx & 0x0f) as usize;
             let sig = match st.decode_bin_branchy(cabac_win, pos, &mut ctx8[i_ctx]) {
                 Ok(b) => b,
                 Err(err) => {
@@ -3885,8 +3925,8 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
                 }
             };
             if sig != 0 {
-                sig_mask |= 1u64 << i;
-                let i_last = (g_kuiIdx2CtxLastSignificantCoeffFlag8x8[i] & 0x0f) as usize;
+                rev_mask |= bit;
+                let i_last = (packed_ctx >> 4) as usize;
                 let last = match st.decode_bin_branchy(cabac_win, pos, &mut ctx8[15 + i_last]) {
                     Ok(b) => b,
                     Err(err) => {
@@ -3899,18 +3939,18 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
                     break;
                 }
             }
+            bit >>= 1;
         }
         if reached_end {
-            sig_mask |= 1u64 << 63;
+            rev_mask |= 1u64;
         }
 
         let mut c1: usize = 1;
         let mut c2: usize = 0;
-        let mut count: u8 = 0;
-        while sig_mask != 0 {
-            let j = (63 - sig_mask.leading_zeros()) as usize;
-            sig_mask ^= 1u64 << j;
-            count += 1;
+        let mut count: usize = 0;
+        while rev_mask != 0 {
+            let r = (rev_mask.trailing_zeros() & 63) as usize;
+            rev_mask &= rev_mask.wrapping_sub(1);
             let gt1 = match st.decode_bin_branchy(cabac_win, pos, &mut ctx8[24 + (c1 & 7)]) {
                 Ok(b) => b,
                 Err(err) => {
@@ -3943,18 +3983,31 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
             if sign != 0 {
                 sig_val = -sig_val;
             }
-            let i = (scan[j] & 63) as usize;
-            let prod = sig_val.wrapping_mul(pDeQuantMul[i] as i32);
-            coeff[i] = if hi_qp {
-                prod.wrapping_shl(shift_hi) as i16
-            } else {
-                (prod.wrapping_add(round_lo) >> shift_lo) as i16
-            };
+            let slot = count & 63;
+            nz_j[slot] = (63 - r) as u8;
+            nz_v[slot] = sig_val;
+            count += 1;
         }
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = count;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 1] as usize] = count;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = count;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 3] as usize] = count;
+        let coeff: &mut [i16; 64] = (&mut coeffs256[q * 64..q * 64 + 64]).try_into().unwrap();
+        coeff.fill(0);
+        let n = count.min(64);
+        if hi_qp {
+            for k in 0..n {
+                let i = (scan[(nz_j[k] & 63) as usize] & 63) as usize;
+                coeff[i] = nz_v[k].wrapping_mul(pDeQuantMul[i] as i32).wrapping_shl(shift_hi) as i16;
+            }
+        } else {
+            for k in 0..n {
+                let i = (scan[(nz_j[k] & 63) as usize] & 63) as usize;
+                let prod = nz_v[k].wrapping_mul(pDeQuantMul[i] as i32);
+                coeff[i] = (prod.wrapping_add(round_lo) >> shift_lo) as i16;
+            }
+        }
+        let count_u8 = count as u8;
+        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = count_u8;
+        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 1] as usize] = count_u8;
+        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = count_u8;
+        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 3] as usize] = count_u8;
     }
 
     st.store(engine);
@@ -4663,11 +4716,12 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
     let mut custom_scan = [0u32; 16];
     for k in 0..=i1 {
         let s = (pScanTable[k] & 15) as usize;
+        let rk = 15 - k;
         if SCALED {
-            scan16[k] = s as u8;
-            custom_scan[k] = custom_dequant[s];
+            scan16[rk] = s as u8;
+            custom_scan[rk] = custom_dequant[s];
         } else {
-            scan_mul[k] = ((s as u32) << 16) | (default_dequant[s & 0x07] as u32);
+            scan_mul[rk] = ((s as u32) << 16) | (default_dequant[s & 0x07] as u32);
         }
     }
     let cbf_off = NEW_CTX_OFFSET_CBF as usize + g_kBlockCat2CtxOffsetCBF[res] as usize;
@@ -4728,9 +4782,10 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                 continue;
             }
 
-            let mut sig_mask: u16 = 0;
+            let mut rev_mask: u32 = 0;
+            let mut bit: u32 = 0x8000;
             let mut reached_end = true;
-            for (i, (mc, lc)) in map_ctx.iter_mut().zip(last_ctx.iter_mut()).enumerate() {
+            for (mc, lc) in map_ctx.iter_mut().zip(last_ctx.iter_mut()) {
                 let sig = match st.decode_bin_branchy(cabac_win, pos, mc) {
                     Ok(b) => b,
                     Err(err) => {
@@ -4739,7 +4794,7 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                     }
                 };
                 if sig != 0 {
-                    sig_mask |= 1u16 << i;
+                    rev_mask |= bit;
                     let last = match st.decode_bin_branchy(cabac_win, pos, lc) {
                         Ok(b) => b,
                         Err(err) => {
@@ -4752,9 +4807,10 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                         break;
                     }
                 }
+                bit >>= 1;
             }
             if reached_end {
-                sig_mask |= 1u16 << i1;
+                rev_mask |= bit;
             }
 
             let coeff: &mut [i16; 16] = (&mut quad_coeffs[sub * 16..sub * 16 + 16])
@@ -4766,9 +4822,9 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
             let mut c1: usize = 1;
             let mut c2: usize = 0;
             let mut count: u8 = 0;
-            while sig_mask != 0 {
-                let j = (15 - sig_mask.leading_zeros()) as usize;
-                sig_mask ^= 1u16 << j;
+            while rev_mask != 0 {
+                let r = (rev_mask.trailing_zeros() & 15) as usize;
+                rev_mask &= rev_mask.wrapping_sub(1);
                 count += 1;
                 let gt1 = match st.decode_bin_branchy(cabac_win, pos, &mut one_ctx[c1.min(4)]) {
                     Ok(b) => b,
@@ -4803,11 +4859,11 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                     sig_val = -sig_val;
                 }
                 if SCALED {
-                    let scan_idx = (scan16[j] & 15) as usize;
-                    let mul = custom_scan[j] as i64;
+                    let scan_idx = (scan16[r] & 15) as usize;
+                    let mul = custom_scan[r] as i64;
                     coeff[scan_idx] = (((sig_val as i64 * mul) + 8) >> 4) as i16;
                 } else {
-                    let packed = scan_mul[j];
+                    let packed = scan_mul[r];
                     let scan_idx = ((packed >> 16) & 15) as usize;
                     let mul = (packed as u16) as i32;
                     coeff[scan_idx] = sig_val.wrapping_mul(mul) as i16;
