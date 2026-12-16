@@ -493,12 +493,12 @@ use crate::safe::pool::Id;
 // Picture Memory Lifecycle Functions
 // ============================================================================
 
+const MAX_ZEROED_PLANE_BYTES: usize = 1usize << 30;
+
 /// `len` bytes of `fill`, or `None` if the allocation fails.
 ///
 /// `try_reserve_exact` reports an allocation failure, which every caller tests for,
 /// rather than aborting the process as `vec![fill; len]` would.
-const MAX_ZEROED_PLANE_BYTES: usize = 1usize << 30;
-
 #[cfg_attr(not(test), allow(dead_code))]
 fn try_filled(len: usize, fill: u8) -> Option<Vec<u8>> {
     let mut buf = Vec::new();

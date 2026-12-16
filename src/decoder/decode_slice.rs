@@ -1629,21 +1629,17 @@ fn weight_span_slow(
 }
 
 #[inline(never)]
-fn weight_span_i16<const W: usize, const H: usize>(
+fn weight_span_i16<const W: usize>(
     dst: &mut PlaneCursorMut<'_>,
+    h: usize,
     w: i16,
     round: i16,
     shift: u32,
     off: i16,
 ) {
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if let Some((dh, dt)) = d.split_rows_mut::<W, H>() {
-        for out in dh {
-            weight_row_i16(out, w, round, shift, off);
-        }
-        weight_row_i16(dt, w, round, shift, off);
-    } else {
-        weight_span_slow(dst, W, H, shift as i32, w as i32, off as i32);
+    for y in 0..h {
+        let out = dst.row_mut(y as isize, 0, W).first_chunk_mut::<W>().unwrap();
+        weight_row_i16(out, w, round, shift, off);
     }
 }
 
@@ -1668,17 +1664,10 @@ fn weight_span(
             0
         };
         let (w, s, o) = (iWoc as i16, iLog2denom as u32, iOoc as i16);
-        match (bw, bh) {
-            (16, 16) => weight_span_i16::<16, 16>(dst, w, round, s, o),
-            (16, 8) => weight_span_i16::<16, 8>(dst, w, round, s, o),
-            (8, 16) => weight_span_i16::<8, 16>(dst, w, round, s, o),
-            (8, 8) => weight_span_i16::<8, 8>(dst, w, round, s, o),
-            (8, 4) => weight_span_i16::<8, 4>(dst, w, round, s, o),
-            (4, 8) => weight_span_i16::<4, 8>(dst, w, round, s, o),
-            (4, 4) => weight_span_i16::<4, 4>(dst, w, round, s, o),
-            (4, 2) => weight_span_i16::<4, 2>(dst, w, round, s, o),
-            (2, 4) => weight_span_i16::<2, 4>(dst, w, round, s, o),
-            (2, 2) => weight_span_i16::<2, 2>(dst, w, round, s, o),
+        match bw {
+            16 => weight_span_i16::<16>(dst, bh, w, round, s, o),
+            8 => weight_span_i16::<8>(dst, bh, w, round, s, o),
+            4 => weight_span_i16::<4>(dst, bh, w, round, s, o),
             _ => weight_span_slow(dst, bw, bh, iLog2denom, iWoc, iOoc),
         }
     } else {
@@ -1735,6 +1724,21 @@ fn bi_weight_row_u16_s6<const W: usize>(out: &mut [u8; W], src: &[u8], w1: u16, 
 }
 
 #[inline(never)]
+fn bi_weight_scratch_u16_s6_rt<const W: usize>(
+    dst: &mut PlaneCursorMut<'_>,
+    src: &[u8],
+    h: usize,
+    src_stride: usize,
+    w1: u16,
+    w2: u16,
+) {
+    for y in 0..h {
+        let out = dst.row_mut(y as isize, 0, W).first_chunk_mut::<W>().unwrap();
+        bi_weight_row_u16_s6(out, &src[y * src_stride..], w1, w2);
+    }
+}
+
+#[inline(always)]
 fn bi_weight_scratch_u16_s6<
     const W: usize,
     const H: usize,
@@ -1746,12 +1750,8 @@ fn bi_weight_scratch_u16_s6<
     w1: u16,
     w2: u16,
 ) {
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if let Some((dh, dt)) = d.split_rows_mut::<W, H>() {
-        for (out, srow) in dh.zip(src.chunks_exact(SRC_STRIDE)) {
-            bi_weight_row_u16_s6(out, srow, w1, w2);
-        }
-        bi_weight_row_u16_s6(dt, &src[(H - 1) * SRC_STRIDE..], w1, w2);
+    if W >= 4 {
+        bi_weight_scratch_u16_s6_rt::<W>(dst, src, H, SRC_STRIDE, w1, w2);
     } else {
         bi_weight_scratch_slow(dst, src, W, H, SRC_STRIDE, 32, 6, w1 as i32, w2 as i32, 0);
     }
@@ -4218,113 +4218,7 @@ pub fn ParseIntra4x4Mode(
     pBsAux: &mut BsCursor,
     pCurDqLayer: &mut DqLayerState,
 ) -> i32 {
-    let dq: &mut DqLayerState = pCurDqLayer;
-    let iMbXy = dq.iMbXyIndex as usize;
-    let mut iSampleAvail = [0i32; 30];
-    let uiNeighAvail;
-    let mut uiCode = 0u32;
-    let mut iCode = 0i32;
-
-    pCtx.eIntraPredConstraint
-        .MapNxNNeighToSample(pNeighAvail, &mut iSampleAvail);
-
-    uiNeighAvail = ((iSampleAvail[6] << 2) | (iSampleAvail[0] << 1) | (iSampleAvail[1])) as u8;
-
-    let pps_entropy = pCtx
-        .pps_of(dq.sLayerInfo.pps_id)
-        .is_some_and(|p| p.bEntropyCodingModeFlag);
-
-    let pIntra4x4FinalMode = dq.grid.intra4x4_final_mode.get_mut(iMbXy);
-    for i in 0..16 {
-        let iPrevIntra4x4PredMode;
-        if pps_entropy {
-            let ret = ParseIntraPredModeLumaCabac(pCtx, &mut iCode);
-            if ret != ERR_NONE {
-                return ret;
-            }
-            iPrevIntra4x4PredMode = iCode;
-        } else {
-            let ret = BsGetOneBit(buf, &mut *pBsAux, &mut uiCode);
-            if ret != 0 {
-                return ret as i32;
-            }
-            iPrevIntra4x4PredMode = uiCode as i32;
-        }
-        let kiPredMode = PredIntra4x4Mode(pIntraPredMode, i);
-
-        let mut iBestMode;
-        if pps_entropy {
-            if iPrevIntra4x4PredMode == -1 {
-                iBestMode = kiPredMode as i8;
-            } else {
-                iBestMode = (iPrevIntra4x4PredMode
-                    + if iPrevIntra4x4PredMode >= kiPredMode {
-                        1
-                    } else {
-                        0
-                    }) as i8;
-            }
-        } else {
-            if iPrevIntra4x4PredMode != 0 {
-                iBestMode = kiPredMode as i8;
-            } else {
-                let ret = BsGetBits(buf, &mut *pBsAux, 3, &mut uiCode);
-                if ret != 0 {
-                    return ret;
-                }
-                iBestMode =
-                    (uiCode as i32 + if (uiCode as i32) >= kiPredMode { 1 } else { 0 }) as i8;
-            }
-        }
-
-        let iFinalMode = CheckIntraNxNPredMode(&iSampleAvail, &mut iBestMode, i, false);
-        if iFinalMode == GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INVALID_INTRA4X4_MODE) {
-            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_I4x4_PRED_MODE);
-        }
-
-        pIntra4x4FinalMode[g_kuiScan4[i as usize] as usize] = iFinalMode as i8;
-        pIntraPredMode[g_kuiScan8[i as usize] as usize] = iBestMode;
-        iSampleAvail[g_kCache30ScanIdx[i as usize] as usize] = 1;
-    }
-
-    let dst_modes = dq.grid.intra_pred_mode.get_mut(iMbXy);
-    dst_modes[0] = pIntraPredMode[1 + 8 * 4];
-    dst_modes[1] = pIntraPredMode[2 + 8 * 4];
-    dst_modes[2] = pIntraPredMode[3 + 8 * 4];
-    dst_modes[3] = pIntraPredMode[4 + 8 * 4];
-    dst_modes[4] = pIntraPredMode[4 + 8 * 1];
-    dst_modes[5] = pIntraPredMode[4 + 8 * 2];
-    dst_modes[6] = pIntraPredMode[4 + 8 * 3];
-
-    if pCtx.uiChromaFormatIdc() == 0 {
-        return ERR_NONE;
-    }
-
-    if pps_entropy {
-        let ret = ParseIntraPredModeChromaCabac(pCtx, dq, &*pDec, uiNeighAvail, &mut iCode);
-        if ret != ERR_NONE {
-            return ret;
-        }
-        if iCode > MAX_PRED_MODE_ID_CHROMA {
-            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_I_CHROMA_PRED_MODE);
-        }
-        *dq.grid.chroma_pred_mode.get_mut(iMbXy) = iCode as i8;
-    } else {
-        let ret = BsGetUe(buf, &mut *pBsAux, &mut uiCode);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if uiCode > MAX_PRED_MODE_ID_CHROMA as u32 {
-            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_I_CHROMA_PRED_MODE);
-        }
-        *dq.grid.chroma_pred_mode.get_mut(iMbXy) = uiCode as i8;
-    }
-
-    let pChromaPredMode = dq.grid.chroma_pred_mode.get_mut(iMbXy);
-    if *pChromaPredMode == -1 || CheckIntraChromaPredMode(uiNeighAvail, pChromaPredMode) != 0 {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_I_CHROMA_PRED_MODE);
-    }
-    ERR_NONE
+    parse_intra_nxn_mode(pCtx, pDec, pNeighAvail, pIntraPredMode, buf, pBsAux, pCurDqLayer, false)
 }
 
 pub fn ParseIntra8x8Mode(
@@ -4336,28 +4230,57 @@ pub fn ParseIntra8x8Mode(
     pBsAux: &mut BsCursor,
     pCurDqLayer: &mut DqLayerState,
 ) -> i32 {
-    let dq: &mut DqLayerState = pCurDqLayer;
+    parse_intra_nxn_mode(pCtx, pDec, pNeighAvail, pIntraPredMode, buf, pBsAux, pCurDqLayer, true)
+}
+
+/// Copies the bottom-row and right-column intra modes into `dq.grid.intra_pred_mode[iMbXy]`.
+/// Entries `1..3` feed the left-neighbour cache of the next macroblock
+/// (`WelsFillCacheConstrain0IntraNxN` reads `[3]`).
+#[inline(always)]
+fn store_intra_pred_mode_border(dq: &mut DqLayerState, iMbXy: usize, pIntraPredMode: &[i8; 48]) {
+    let dst_modes = dq.grid.intra_pred_mode.get_mut(iMbXy);
+    dst_modes[0] = pIntraPredMode[1 + 8 * 4];
+    dst_modes[1] = pIntraPredMode[2 + 8 * 4];
+    dst_modes[2] = pIntraPredMode[3 + 8 * 4];
+    dst_modes[3] = pIntraPredMode[4 + 8 * 4];
+    dst_modes[4] = pIntraPredMode[4 + 8 * 1];
+    dst_modes[5] = pIntraPredMode[4 + 8 * 2];
+    dst_modes[6] = pIntraPredMode[4 + 8 * 3];
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_intra_nxn_mode(
+    pCtx: &mut SliceCtx<'_>,
+    pDec: &mut SPicture,
+    pNeighAvail: &mut SWelsNeighAvail,
+    pIntraPredMode: &mut [i8; 48],
+    buf: &[u8],
+    pBsAux: &mut BsCursor,
+    dq: &mut DqLayerState,
+    is_8x8: bool,
+) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
     let mut iSampleAvail = [0i32; 30];
-    let uiNeighAvail;
     let mut uiCode = 0u32;
     let mut iCode = 0i32;
 
     pCtx.eIntraPredConstraint
         .MapNxNNeighToSample(pNeighAvail, &mut iSampleAvail);
 
-    uiNeighAvail = ((iSampleAvail[5] << 3)
-        | (iSampleAvail[6] << 2)
-        | (iSampleAvail[0] << 1)
-        | (iSampleAvail[1])) as u8;
-    *dq.grid.intra_nxn_avail_flag.get_mut(iMbXy) = uiNeighAvail;
+    let mut uiNeighAvail = ((iSampleAvail[6] << 2) | (iSampleAvail[0] << 1) | iSampleAvail[1]) as u8;
+    if is_8x8 {
+        uiNeighAvail |= (iSampleAvail[5] << 3) as u8;
+        *dq.grid.intra_nxn_avail_flag.get_mut(iMbXy) = uiNeighAvail;
+    }
 
     let pps_entropy = pCtx
         .pps_of(dq.sLayerInfo.pps_id)
         .is_some_and(|p| p.bEntropyCodingModeFlag);
 
     let pIntra4x4FinalMode = dq.grid.intra4x4_final_mode.get_mut(iMbXy);
-    for i in 0..4usize {
+    let count = if is_8x8 { 4usize } else { 16usize };
+    for i in 0..count {
         let iPrevIntra4x4PredMode;
         if pps_entropy {
             let ret = ParseIntraPredModeLumaCabac(pCtx, &mut iCode);
@@ -4372,7 +4295,8 @@ pub fn ParseIntra8x8Mode(
             }
             iPrevIntra4x4PredMode = uiCode as i32;
         }
-        let kiPredMode = PredIntra4x4Mode(pIntraPredMode, (i << 2) as i32);
+        let blk_idx = if is_8x8 { i << 2 } else { i };
+        let kiPredMode = PredIntra4x4Mode(pIntraPredMode, blk_idx as i32);
 
         let mut iBestMode;
         if pps_entropy {
@@ -4380,49 +4304,34 @@ pub fn ParseIntra8x8Mode(
                 iBestMode = kiPredMode as i8;
             } else {
                 iBestMode = (iPrevIntra4x4PredMode
-                    + if iPrevIntra4x4PredMode >= kiPredMode {
-                        1
-                    } else {
-                        0
-                    }) as i8;
+                    + if iPrevIntra4x4PredMode >= kiPredMode { 1 } else { 0 })
+                    as i8;
             }
+        } else if iPrevIntra4x4PredMode != 0 {
+            iBestMode = kiPredMode as i8;
         } else {
-            if iPrevIntra4x4PredMode != 0 {
-                iBestMode = kiPredMode as i8;
-            } else {
-                let ret = BsGetBits(buf, &mut *pBsAux, 3, &mut uiCode);
-                if ret != 0 {
-                    return ret;
-                }
-                iBestMode =
-                    (uiCode as i32 + if (uiCode as i32) >= kiPredMode { 1 } else { 0 }) as i8;
+            let ret = BsGetBits(buf, &mut *pBsAux, 3, &mut uiCode);
+            if ret != 0 {
+                return ret;
             }
+            iBestMode =
+                (uiCode as i32 + if (uiCode as i32) >= kiPredMode { 1 } else { 0 }) as i8;
         }
 
-        let iFinalMode =
-            CheckIntraNxNPredMode(&iSampleAvail, &mut iBestMode, (i << 2) as i32, true);
+        let iFinalMode = CheckIntraNxNPredMode(&iSampleAvail, &mut iBestMode, blk_idx as i32, is_8x8);
         if iFinalMode == GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INVALID_INTRA4X4_MODE) {
             return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_I4x4_PRED_MODE);
         }
 
-        for j in 0..4usize {
-            pIntra4x4FinalMode[g_kuiScan4[(i << 2) + j] as usize] = iFinalMode as i8;
-            pIntraPredMode[g_kuiScan8[(i << 2) + j] as usize] = iBestMode;
-            iSampleAvail[g_kCache30ScanIdx[(i << 2) + j] as usize] = 1;
+        let span = if is_8x8 { 4usize } else { 1usize };
+        for j in 0..span {
+            pIntra4x4FinalMode[g_kuiScan4[blk_idx + j] as usize] = iFinalMode as i8;
+            pIntraPredMode[g_kuiScan8[blk_idx + j] as usize] = iBestMode;
+            iSampleAvail[g_kCache30ScanIdx[blk_idx + j] as usize] = 1;
         }
     }
 
-    // `ST32 (&pIntraPredMode[iMbXy][0], LD32 (&pIntraPredMode[1 + 8 * 4]))` copies
-    // four modes, not one; entries 1..3 feed the left-neighbour cache of the next
-    // macroblock (WelsFillCacheConstrain0IntraNxN reads [3]).
-    let dst_modes = dq.grid.intra_pred_mode.get_mut(iMbXy);
-    dst_modes[0] = pIntraPredMode[1 + 8 * 4];
-    dst_modes[1] = pIntraPredMode[2 + 8 * 4];
-    dst_modes[2] = pIntraPredMode[3 + 8 * 4];
-    dst_modes[3] = pIntraPredMode[4 + 8 * 4];
-    dst_modes[4] = pIntraPredMode[4 + 8 * 1];
-    dst_modes[5] = pIntraPredMode[4 + 8 * 2];
-    dst_modes[6] = pIntraPredMode[4 + 8 * 3];
+    store_intra_pred_mode_border(dq, iMbXy, pIntraPredMode);
 
     if pCtx.uiChromaFormatIdc() == 0 {
         return ERR_NONE;
@@ -4585,14 +4494,7 @@ fn parse_intra_nxn_mode_cabac<const IS_8X8: bool>(
     ctxs[ipr_base] = c0;
     ctxs[ipr_base + 1] = c1;
 
-    let dst_modes = dq.grid.intra_pred_mode.get_mut(iMbXy);
-    dst_modes[0] = pIntraPredMode[1 + 8 * 4];
-    dst_modes[1] = pIntraPredMode[2 + 8 * 4];
-    dst_modes[2] = pIntraPredMode[3 + 8 * 4];
-    dst_modes[3] = pIntraPredMode[4 + 8 * 4];
-    dst_modes[4] = pIntraPredMode[4 + 8 * 1];
-    dst_modes[5] = pIntraPredMode[4 + 8 * 2];
-    dst_modes[6] = pIntraPredMode[4 + 8 * 3];
+    store_intra_pred_mode_border(dq, iMbXy, pIntraPredMode);
 
     if chroma_idc == 0 {
         st.store(engine);

@@ -1777,34 +1777,34 @@ pub fn mc_chroma_uv<S: RefSamples + Copy>(
 // Cold by construction — malformed input only — so the spelling favours soundness over
 // speed: `at` per sample where the two-cursor form hoists a row.
 
-/// The six horizontal taps the 6-tap filter reads for output column `x` of row `y`.
-#[inline(always)]
-fn taps_h(p: &PlaneCursorMut<'_>, x: isize, y: isize) -> [u8; 6] {
-    [
-        p.at(x - 2, y),
-        p.at(x - 1, y),
-        p.at(x, y),
-        p.at(x + 1, y),
-        p.at(x + 2, y),
-        p.at(x + 3, y),
-    ]
+/// Evaluates the 6-tap filter centered at `(x, y)` stepping by `(step_x, step_y)`.
+/// Kept `#[cold] #[inline(never)]` so the same-plane error-concealment path stays tiny.
+#[cold]
+#[inline(never)]
+fn filter_tap6(src: &PlaneCursor<'_>, x: isize, y: isize, step_x: isize, step_y: isize) -> i32 {
+    let t: [u8; 6] = std::array::from_fn(|k| {
+        let d = k as isize - 2;
+        src.at(x + d * step_x, y + d * step_y)
+    });
+    filter_input_8bit(&t)
 }
 
-/// The six vertical taps, for the same output sample.
-#[inline(always)]
-fn taps_v(p: &PlaneCursorMut<'_>, x: isize, y: isize) -> [u8; 6] {
-    [
-        p.at(x, y - 2),
-        p.at(x, y - 1),
-        p.at(x, y),
-        p.at(x, y + 1),
-        p.at(x, y + 2),
-        p.at(x, y + 3),
-    ]
+#[cold]
+#[inline(never)]
+fn filter_cen_row(src: &PlaneCursor<'_>, sx: isize, sy: isize, width: usize, out: &mut [u8]) {
+    let mut iTmp = [0i16; 17 + 5];
+    for (j, t) in iTmp[..width + 5].iter_mut().enumerate() {
+        *t = filter_tap6(src, sx + j as isize - 2, sy, 0, 1) as i16;
+    }
+    for (dx, o) in out[..width].iter_mut().enumerate() {
+        let w: &[i16; 6] = iTmp[dx..][..6].try_into().unwrap();
+        *o = WelsClip1((hor_filter_input_16bit(w) + 512) >> 10);
+    }
 }
 
 /// [`mc_copy`]'s same-plane form — `McCopy_c` when source and destination are one
 /// allocation. The width narrowing is [`copy_width`]'s.
+#[cold]
 #[inline(never)]
 fn same_copy(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
     let w = copy_width(width);
@@ -1813,81 +1813,124 @@ fn same_copy(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, hei
     }
 }
 
-/// [`mc_hor_ver20`]'s same-plane form.
+/// Same-plane 1D 6-tap filter: `(step_x, step_y) = (1, 0)` for `mc_hor_ver20`,
+/// `(0, 1)` for `mc_hor_ver02`.
+#[cold]
 #[inline(never)]
-fn same_hor_ver20(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
-    for dy in 0..height as isize {
-        for dx in 0..width as isize {
-            let t = taps_h(p, sx + dx, sy + dy);
-            p.set(dx, dy, WelsClip1((filter_input_8bit(&t) + 16) >> 5));
-        }
-    }
-}
-
-/// [`mc_hor_ver02`]'s same-plane form.
-#[inline(never)]
-fn same_hor_ver02(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
-    for dy in 0..height as isize {
-        for dx in 0..width as isize {
-            let t = taps_v(p, sx + dx, sy + dy);
-            p.set(dx, dy, WelsClip1((filter_input_8bit(&t) + 16) >> 5));
-        }
-    }
-}
-
-/// [`mc_hor_ver22`]'s same-plane form. The `iTmp` row is refilled per output row,
-/// which puts each row's reads before that row's writes and each row's writes before
-/// the next row's reads.
-#[inline(never)]
-fn same_hor_ver22(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
-    let mut iTmp = [0i16; 17 + 5];
-    let n = width + 5;
-    for dy in 0..height as isize {
-        for (j, t) in iTmp[..n].iter_mut().enumerate() {
-            let taps = taps_v(p, sx + j as isize - 2, sy + dy);
-            *t = filter_input_8bit(&taps) as i16;
-        }
-        for dx in 0..width {
-            let w: &[i16; 6] = iTmp[dx..][..6].try_into().unwrap();
-            p.set(
-                dx as isize,
-                dy,
-                WelsClip1((hor_filter_input_16bit(w) + 512) >> 10),
-            );
-        }
-    }
-}
-
-/// [`pixel_avg`]'s same-plane form for the quarter-pel kernels whose *first* input
-/// is the source picture itself — `(0,1)`, `(0,3)`, `(1,0)`, `(3,0)`. The other
-/// eight average two scratch surfaces and need nothing from here.
-#[inline(never)]
-fn same_avg_with_src(
+fn same_filter_1d(
     p: &mut PlaneCursorMut<'_>,
     sx: isize,
     sy: isize,
-    b: &[u8; 256],
     width: usize,
     height: usize,
+    step_x: isize,
+    step_y: isize,
 ) {
     for dy in 0..height as isize {
         for dx in 0..width as isize {
-            let a = p.at(sx + dx, sy + dy) as u32;
-            let v = ((a + (b[(dy as usize) * 16 + dx as usize] as u32) + 1) >> 1) as u8;
+            let v = WelsClip1((filter_tap6(&p.as_ref(), sx + dx, sy + dy, step_x, step_y) + 16) >> 5);
             p.set(dx, dy, v);
         }
     }
 }
 
-/// A read cursor on the source window, for the phases that only read.
-#[inline(always)]
-fn same_src<'p>(p: &'p PlaneCursorMut<'_>, sx: isize, sy: isize) -> PlaneCursor<'p> {
-    p.as_ref().advance(sx, sy)
+#[cfg(test)]
+fn same_hor_ver20(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
+    same_filter_1d(p, sx, sy, width, height, 1, 0);
+}
+
+/// [`mc_hor_ver22`]'s same-plane form. Each row's reads finish into `row` before that
+/// row's writes, matching C++ `McHorVer22_c`'s `iTmp` ordering.
+#[cold]
+#[inline(never)]
+fn same_hor_ver22(p: &mut PlaneCursorMut<'_>, sx: isize, sy: isize, width: usize, height: usize) {
+    let mut row = [0u8; 17];
+    for dy in 0..height as isize {
+        filter_cen_row(&p.as_ref(), sx, sy + dy, width, &mut row);
+        p.row_mut(dy, 0, width).copy_from_slice(&row[..width]);
+    }
+}
+
+#[derive(Copy, Clone)]
+enum SameFilter {
+    Hor,
+    Ver,
+    Cen,
+}
+
+impl SameFilter {
+    #[cold]
+    #[inline(never)]
+    fn apply(self, src: &PlaneCursor<'_>, dst: &mut [u8; 256], w: usize, h: usize) {
+        match self {
+            Self::Hor | Self::Ver => {
+                let (stx, sty) = if matches!(self, Self::Hor) { (1, 0) } else { (0, 1) };
+                for dy in 0..h {
+                    for dx in 0..w {
+                        dst[dy * 16 + dx] =
+                            WelsClip1((filter_tap6(src, dx as isize, dy as isize, stx, sty) + 16) >> 5);
+                    }
+                }
+            }
+            Self::Cen => {
+                for dy in 0..h {
+                    filter_cen_row(src, 0, dy as isize, w, &mut dst[dy * 16..]);
+                }
+            }
+        }
+    }
+}
+
+/// Composite same-plane quarter-pel arm: both averaged inputs go through 16-stride
+/// scratch via `filter_tap6` so this error-concealment path does not pull SIMD shape
+/// dispatch or auto-vectorized `*_any` loops into the decoder binary.
+#[cold]
+#[inline(never)]
+fn same_avg_two(
+    p: &mut PlaneCursorMut<'_>,
+    src_off: (isize, isize),
+    size: (usize, usize),
+    fa: (SameFilter, isize, isize),
+    fb: (SameFilter, isize, isize),
+) {
+    let (mut a, mut b) = (scratch(), scratch());
+    let src = p.as_ref().advance(src_off.0, src_off.1);
+    fa.0.apply(&src.advance(fa.1, fa.2), &mut a, size.0, size.1);
+    fb.0.apply(&src.advance(fb.1, fb.2), &mut b, size.0, size.1);
+    for dy in 0..size.1 {
+        for dx in 0..size.0 {
+            let i = dy * 16 + dx;
+            p.set(dx as isize, dy as isize, ((a[i] as u32 + b[i] as u32 + 1) >> 1) as u8);
+        }
+    }
+}
+
+/// Same-plane quarter-pel arm averaging the source picture against one scratch surface.
+#[cold]
+#[inline(never)]
+fn same_avg_src(
+    p: &mut PlaneCursorMut<'_>,
+    src_off: (isize, isize),
+    size: (usize, usize),
+    f: SameFilter,
+    adx: isize,
+    ady: isize,
+) {
+    let mut t = scratch();
+    f.apply(&p.as_ref().advance(src_off.0, src_off.1), &mut t, size.0, size.1);
+    for dy in 0..size.1 {
+        for dx in 0..size.0 {
+            let a = p.at(src_off.0 + adx + dx as isize, src_off.1 + ady + dy as isize) as u32;
+            p.set(dx as isize, dy as isize, ((a + t[dy * 16 + dx] as u32 + 1) >> 1) as u8);
+        }
+    }
 }
 
 /// [`mc_luma`]'s same-plane form — the same sixteen arms in the same order.
 ///
 /// `(sx, sy)` is the source anchor relative to `p`'s own, in samples.
+#[cold]
+#[inline(never)]
 pub fn mc_luma_same(
     p: &mut PlaneCursorMut<'_>,
     sx: isize,
@@ -1897,69 +1940,31 @@ pub fn mc_luma_same(
     width: usize,
     height: usize,
 ) {
-    // The eight composite arms: both averaged inputs are 16-stride scratch, so the
-    // source reads finish inside `hor`/`ver`/`ctr` and the destination writes come
-    // after — the two-cursor kernels are reused verbatim, through a shared borrow.
-    macro_rules! avg_two {
-        ($fa:ident($dxa:expr, $dya:expr), $fb:ident($dxb:expr, $dyb:expr)) => {{
-            let (mut a, mut b) = (scratch(), scratch());
-            {
-                let src = same_src(p, sx, sy);
-                $fa(
-                    &src.advance($dxa, $dya),
-                    &mut PlaneCursorMut::new(&mut a, 0, 16),
-                    width,
-                    height,
-                );
-                $fb(
-                    &src.advance($dxb, $dyb),
-                    &mut PlaneCursorMut::new(&mut b, 0, 16),
-                    width,
-                    height,
-                );
-            }
-            pixel_avg(
-                p,
-                &PlaneCursor::new(&a, 0, 16),
-                &PlaneCursor::new(&b, 0, 16),
-                width,
-                height,
-            );
-        }};
-    }
-    // The four arms that average the source picture against one scratch surface.
-    macro_rules! avg_src {
-        ($f:ident, $adx:expr, $ady:expr) => {{
-            let mut t = scratch();
-            {
-                let src = same_src(p, sx, sy);
-                $f(&src, &mut PlaneCursorMut::new(&mut t, 0, 16), width, height);
-            }
-            same_avg_with_src(p, sx + $adx, sy + $ady, &t, width, height);
-        }};
-    }
-
+    use SameFilter::{Cen as C, Hor as H, Ver as V};
+    let (s, sz) = ((sx, sy), (width, height));
     match ((mv_x & 0x03) as u8, (mv_y & 0x03) as u8) {
         (0, 0) => same_copy(p, sx, sy, width, height),
-        (0, 1) => avg_src!(mc_hor_ver02, 0, 0),
-        (0, 2) => same_hor_ver02(p, sx, sy, width, height),
-        (0, 3) => avg_src!(mc_hor_ver02, 0, 1),
-        (1, 0) => avg_src!(mc_hor_ver20, 0, 0),
-        (1, 1) => avg_two!(mc_hor_ver20(0, 0), mc_hor_ver02(0, 0)),
-        (1, 2) => avg_two!(mc_hor_ver02(0, 0), mc_hor_ver22(0, 0)),
-        (1, 3) => avg_two!(mc_hor_ver20(0, 1), mc_hor_ver02(0, 0)),
-        (2, 0) => same_hor_ver20(p, sx, sy, width, height),
-        (2, 1) => avg_two!(mc_hor_ver20(0, 0), mc_hor_ver22(0, 0)),
+        (0, 1) => same_avg_src(p, s, sz, V, 0, 0),
+        (0, 2) => same_filter_1d(p, sx, sy, width, height, 0, 1),
+        (0, 3) => same_avg_src(p, s, sz, V, 0, 1),
+        (1, 0) => same_avg_src(p, s, sz, H, 0, 0),
+        (1, 1) => same_avg_two(p, s, sz, (H, 0, 0), (V, 0, 0)),
+        (1, 2) => same_avg_two(p, s, sz, (V, 0, 0), (C, 0, 0)),
+        (1, 3) => same_avg_two(p, s, sz, (H, 0, 1), (V, 0, 0)),
+        (2, 0) => same_filter_1d(p, sx, sy, width, height, 1, 0),
+        (2, 1) => same_avg_two(p, s, sz, (H, 0, 0), (C, 0, 0)),
         (2, 2) => same_hor_ver22(p, sx, sy, width, height),
-        (2, 3) => avg_two!(mc_hor_ver20(0, 1), mc_hor_ver22(0, 0)),
-        (3, 0) => avg_src!(mc_hor_ver20, 1, 0),
-        (3, 1) => avg_two!(mc_hor_ver20(0, 0), mc_hor_ver02(1, 0)),
-        (3, 2) => avg_two!(mc_hor_ver02(1, 0), mc_hor_ver22(0, 0)),
-        _ => avg_two!(mc_hor_ver20(0, 1), mc_hor_ver02(1, 0)),
+        (2, 3) => same_avg_two(p, s, sz, (H, 0, 1), (C, 0, 0)),
+        (3, 0) => same_avg_src(p, s, sz, H, 1, 0),
+        (3, 1) => same_avg_two(p, s, sz, (H, 0, 0), (V, 1, 0)),
+        (3, 2) => same_avg_two(p, s, sz, (V, 1, 0), (C, 0, 0)),
+        _ => same_avg_two(p, s, sz, (H, 0, 1), (V, 1, 0)),
     }
 }
 
 /// [`mc_chroma`]'s same-plane form.
+#[cold]
+#[inline(never)]
 pub fn mc_chroma_same(
     p: &mut PlaneCursorMut<'_>,
     sx: isize,
