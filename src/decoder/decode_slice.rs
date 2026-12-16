@@ -6799,6 +6799,7 @@ pub(crate) fn WelsDecodeAndConstructSlice(
         let reader = &mut nal.sNalData.sVclNal.sSliceBitsRead;
         let err = InitCabacDecEngineFromBS(&mut pCtx.sCabacDecEngine, reader, &pCtx.sRawData);
         if err != ERR_NONE {
+            dq.grid.ensure_full_tcoeff();
             let con_ret = WelsTargetSliceConstruction(pCtx, dq);
             return Some((err, con_ret));
         }

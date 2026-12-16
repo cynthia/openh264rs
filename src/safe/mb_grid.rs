@@ -85,6 +85,16 @@ impl<T: Clone> MbArray<T> {
             dims,
         }
     }
+
+    /// Grows the backing buffer to cover `dims` if currently shorter, leaving existing
+    /// entries untouched.
+    pub(crate) fn ensure_len(&mut self, dims: MbDims, value: T) {
+        let want = dims.count();
+        if self.data.len() < want {
+            self.data.resize(want, value);
+            self.dims = dims;
+        }
+    }
 }
 
 #[cold]
@@ -508,8 +518,7 @@ pub struct MbGrid {
 }
 
 impl MbGrid {
-    /// A grid over `dims` with every array zero-filled.
-    pub fn new(dims: MbDims) -> Self {
+    fn with_tcoeff_dims(dims: MbDims, tcoeff_dims: MbDims) -> Self {
         Self {
             dims,
             direct: MbArray::new(dims, [0; 16]),
@@ -523,7 +532,7 @@ impl MbGrid {
             ],
             cbf_dc: MbArray::new(dims, 0),
             nzc: MbArray::new(dims, [0; 24]),
-            scaled_tcoeff: MbArray::new(dims, [0; 384]),
+            scaled_tcoeff: MbArray::new(tcoeff_dims, [0; 384]),
             intra_pred_mode: MbArray::new(dims, [0; 8]),
             intra4x4_final_mode: MbArray::new(dims, [0; 16]),
             intra_nxn_avail_flag: MbArray::new(dims, 0),
@@ -534,6 +543,32 @@ impl MbGrid {
             mb_correctly_decoded_flag: MbArray::new(dims, false),
             mb_ref_concealed_flag: MbArray::new(dims, false),
         }
+    }
+
+    /// A grid over `dims` with every array zero-filled.
+    #[cfg(test)]
+    pub fn new(dims: MbDims) -> Self {
+        Self::with_tcoeff_dims(dims, dims)
+    }
+
+    /// A grid over `dims` whose `scaled_tcoeff` starts with only one macroblock row for
+    /// row-pipelined decoding, avoiding multi-megabyte startup initialization until a
+    /// non-row-reuse fallback calls [`ensure_full_tcoeff`](Self::ensure_full_tcoeff).
+    pub(crate) fn new_row_tcoeff(dims: MbDims) -> Self {
+        let tcoeff_dims = if dims.count() > 0 {
+            MbDims::new(dims.mb_width(), 1)
+        } else {
+            MbDims::none()
+        };
+        Self::with_tcoeff_dims(dims, tcoeff_dims)
+    }
+
+    /// Materializes the full-picture `scaled_tcoeff` array when a caller enters a path
+    /// that does not use row-level reuse (`tcoeff_row_reuse == false`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_full_tcoeff(&mut self) {
+        self.scaled_tcoeff.ensure_len(self.dims, [0; 384]);
     }
 
     /// The dimensions every array in this grid is addressed by — the allocation's, fixed
@@ -548,6 +583,26 @@ impl MbGrid {
 #[cfg(test)]
 mod f77_instrument_tests {
     use super::*;
+
+    #[test]
+    fn row_tcoeff_starts_at_one_row_and_grows_to_full_grid() {
+        let dims = MbDims::new(4, 3);
+        let mut g = MbGrid::new_row_tcoeff(dims);
+        assert_eq!(g.dims(), dims);
+        assert_eq!(g.scaled_tcoeff.as_slice().len(), 4);
+        assert_eq!(g.nzc.as_slice().len(), 12);
+        g.scaled_tcoeff.get_mut(2)[17] = -42;
+        g.ensure_full_tcoeff();
+        assert_eq!(g.scaled_tcoeff.as_slice().len(), 12);
+        assert_eq!(g.scaled_tcoeff.dims(), dims);
+        assert_eq!(g.scaled_tcoeff.get(2)[17], -42);
+        assert!(g.scaled_tcoeff.get(11).iter().all(|&v| v == 0));
+
+        let mut empty = MbGrid::new_row_tcoeff(MbDims::none());
+        assert_eq!(empty.scaled_tcoeff.as_slice().len(), 0);
+        empty.ensure_full_tcoeff();
+        assert_eq!(empty.scaled_tcoeff.as_slice().len(), 0);
+    }
 
     #[test]
     #[should_panic(expected = "grid ")]

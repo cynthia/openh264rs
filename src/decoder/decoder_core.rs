@@ -223,9 +223,9 @@ impl DqLayerState {
         }
     }
 
-    pub fn for_grid(dims: MbDims) -> Self {
+    fn from_grid(grid: MbGrid) -> Self {
         Self {
-            grid: MbGrid::new(dims),
+            grid,
             sLayerInfo: SLayerInfo::default(),
             iMbX: 0,
             iMbY: 0,
@@ -246,6 +246,15 @@ impl DqLayerState {
             uiLayerDqId: 0,
             bi_pred_scratch: crate::decoder::decode_slice::BiPredScratch::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_grid(dims: MbDims) -> Self {
+        Self::from_grid(MbGrid::new(dims))
+    }
+
+    pub(crate) fn for_grid_row_tcoeff(dims: MbDims) -> Self {
+        Self::from_grid(MbGrid::new_row_tcoeff(dims))
     }
 }
 
@@ -405,7 +414,10 @@ pub fn WelsTargetSliceConstruction(
 ) -> i32 {
     {
         match pCurDqLayer {
-            Some(dq) => crate::decoder::decode_slice::WelsTargetSliceConstruction(pCtx, dq),
+            Some(dq) => {
+                dq.grid.ensure_full_tcoeff();
+                crate::decoder::decode_slice::WelsTargetSliceConstruction(pCtx, dq)
+            }
             None => ERR_NONE,
         }
     }
@@ -421,6 +433,7 @@ pub fn WelsDecodeSlice(
     {
         match pCurDqLayer {
             Some(dq) => {
+                dq.grid.ensure_full_tcoeff();
                 crate::decoder::decode_slice::WelsDecodeSlice(pCtx, dq, bFreshSlice, pCurNal)
             }
             None => ERR_NONE,
@@ -2261,25 +2274,32 @@ pub fn ParseSliceHeaderSyntaxs(
     pBs: &mut BsCursor,
     kbExtensionFlag: bool,
 ) -> i32 {
-    let last = match pCtx.access_unit.as_deref() {
-        None => return ERR_INFO_INVALID_PTR,
-        Some(au) if au.uiAvailUnitsNum == 0 => return ERR_INFO_OUT_OF_MEMORY,
-        Some(au) => (au.uiAvailUnitsNum - 1) as usize,
+    // Move the boxed `SAccessUnit` out transiently so `parse_slice_header_into` writes
+    // straight into the NAL node without copying the ~4.9 KiB `SSliceHeaderExt` twice.
+    // `parse_slice_header_into` never touches `pCtx.access_unit`.
+    let Some(mut au) = pCtx.access_unit.take() else {
+        return ERR_INFO_INVALID_PTR;
     };
-    let (mut ext, mut hdr) = match cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(last)) {
+    if au.uiAvailUnitsNum == 0 {
+        pCtx.access_unit = Some(au);
+        return ERR_INFO_OUT_OF_MEMORY;
+    }
+    let last = (au.uiAvailUnitsNum - 1) as usize;
+    let iRet = match au.node_mut(last) {
         Some(nal) => {
             nal.sNalData.sVclNal.bSliceHeaderExtFlag = kbExtensionFlag;
-            (nal.sNalData.sVclNal.sSliceHeaderExt, nal.sNalHeaderExt)
+            parse_slice_header_into(
+                pCtx,
+                kiRbspStart,
+                pBs,
+                kbExtensionFlag,
+                &mut nal.sNalData.sVclNal.sSliceHeaderExt,
+                &mut nal.sNalHeaderExt,
+            )
         }
-        None => return ERR_INFO_INVALID_PTR,
+        None => ERR_INFO_INVALID_PTR,
     };
-    let iRet = parse_slice_header_into(pCtx, kiRbspStart, pBs, kbExtensionFlag, &mut ext, &mut hdr);
-    // Unconditional on `iRet`: `WelsParseOneNal`'s error arms read the node
-    // afterwards and expect the fields written before the failure.
-    if let Some(nal) = cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(last)) {
-        nal.sNalData.sVclNal.sSliceHeaderExt = ext;
-        nal.sNalHeaderExt = hdr;
-    }
+    pCtx.access_unit = Some(au);
     iRet
 }
 
@@ -2964,7 +2984,7 @@ pub fn InitialDqLayersContext(
             ((kiMaxHeight + 15) >> 4) as usize,
         );
 
-        pCtx.pDqLayersList = Some(Box::new(DqLayerState::for_grid(dims)));
+        pCtx.pDqLayersList = Some(Box::new(DqLayerState::for_grid_row_tcoeff(dims)));
 
         pCtx.bInitialDqLayersMem = true;
         pCtx.iPicWidthReq = kiMaxWidth;
@@ -3789,48 +3809,59 @@ pub fn WelsDecodeBs(
     pCtx.iErrorCode
 }
 
-pub fn InitDqLayerInfo(
-    pCtx: &mut SWelsDecoderContext,
+/// Populates `pDqLayer.sLayerInfo` and slice metadata straight from `pNalUnit`, copying
+/// `sSliceHeaderExt` into `pDqLayer` once instead of through a temporary `SLayerInfo`.
+fn init_dq_layer_info_from_nal(
+    pCtx: &SWelsDecoderContext,
     pDqLayer: Option<&mut DqLayerState>,
-    pLayerInfo: &SLayerInfo,
     pNalUnit: Option<&SNalUnit>,
 ) {
-    {
-        let Some(pDqLayer) = pDqLayer else {
-            return;
-        };
-        let Some(pNalUnit) = pNalUnit else {
-            return;
-        };
-        let pNalHdrExt = &pNalUnit.sNalHeaderExt;
-        let pShExt = &pNalUnit.sNalData.sVclNal.sSliceHeaderExt;
-        let pSh = &pShExt.sSliceHeader;
-        let kuiQualityId = pNalHdrExt.uiQualityId;
+    let Some(pDqLayer) = pDqLayer else {
+        return;
+    };
+    let Some(pNalUnit) = pNalUnit else {
+        return;
+    };
+    let pNalHdrExt = &pNalUnit.sNalHeaderExt;
+    let pShExt = &pNalUnit.sNalData.sVclNal.sSliceHeaderExt;
+    let pSh = &pShExt.sSliceHeader;
+    let kuiQualityId = pNalHdrExt.uiQualityId;
 
-        pDqLayer.sLayerInfo = *pLayerInfo;
-        pDqLayer.iMbWidth = pSh.iMbWidth;
-        pDqLayer.iMbHeight = pSh.iMbHeight;
-        pDqLayer.bUseWeightPredictionFlag = false;
-        pDqLayer.bUseWeightedBiPredIdc = false;
+    pDqLayer.sLayerInfo.sNalHeaderExt = *pNalHdrExt;
+    pDqLayer.sLayerInfo.sps_ref = pSh.sps_ref;
+    pDqLayer.sLayerInfo.pps_id = pSh.pps_id;
+    pDqLayer.sLayerInfo.subset_sps_id = pShExt.subset_sps_id;
+    let slice = &mut pDqLayer.sLayerInfo.sSliceInLayer;
+    slice.sSliceHeaderExt = *pShExt;
+    slice.iLastMbQp = pSh.iSliceQp;
+    slice.iMbSkipRun = 0;
+    slice.iTotalMbInCurSlice = 0;
+    slice.bSliceHeaderExtFlag = pNalUnit.sNalData.sVclNal.bSliceHeaderExtFlag;
+    slice.eSliceType = pSh.eSliceType as u8;
+    slice.uiPadding = [0; 2];
+    slice.iLastDeltaQp = 0;
+    slice.iMvScale = [[0; MAX_DPB_COUNT]; LIST_A];
 
-        if kuiQualityId == BASE_QUALITY_ID {
-            // Base quality only: at a quality-enhancement slice these three are not
-            // written and keep the base slice's values.
-            pDqLayer.sRefPicListReordering = Some(pSh.pRefPicListReordering);
-            pDqLayer.sRefPicMarking = Some(pSh.sRefMarking);
-            if let Some((bWeightedPredFlag, uiWeightedBipredIdc)) =
-                pps_of(&pCtx.sSpsPpsCtx, pSh.pps_id)
-                    .map(|pps| (pps.bWeightedPredFlag, pps.uiWeightedBipredIdc))
-            {
-                pDqLayer.bUseWeightPredictionFlag = bWeightedPredFlag;
-                pDqLayer.bUseWeightedBiPredIdc = uiWeightedBipredIdc != 0;
-                if bWeightedPredFlag || uiWeightedBipredIdc != 0 {
-                    pDqLayer.sPredWeightTable = Some(pSh.sPredWeightTable);
-                }
+    pDqLayer.iMbWidth = pSh.iMbWidth;
+    pDqLayer.iMbHeight = pSh.iMbHeight;
+    pDqLayer.bUseWeightPredictionFlag = false;
+    pDqLayer.bUseWeightedBiPredIdc = false;
+
+    if kuiQualityId == BASE_QUALITY_ID {
+        pDqLayer.sRefPicListReordering = Some(pSh.pRefPicListReordering);
+        pDqLayer.sRefPicMarking = Some(pSh.sRefMarking);
+        if let Some((bWeightedPredFlag, uiWeightedBipredIdc)) =
+            pps_of(&pCtx.sSpsPpsCtx, pSh.pps_id)
+                .map(|pps| (pps.bWeightedPredFlag, pps.uiWeightedBipredIdc))
+        {
+            pDqLayer.bUseWeightPredictionFlag = bWeightedPredFlag;
+            pDqLayer.bUseWeightedBiPredIdc = uiWeightedBipredIdc != 0;
+            if bWeightedPredFlag || uiWeightedBipredIdc != 0 {
+                pDqLayer.sPredWeightTable = Some(pSh.sPredWeightTable);
             }
         }
-        pDqLayer.uiLayerDqId = pNalHdrExt.uiLayerDqId;
     }
+    pDqLayer.uiLayerDqId = pNalHdrExt.uiLayerDqId;
 }
 
 pub fn WelsDqLayerDecodeStart(
@@ -3934,7 +3965,6 @@ pub fn DecodeCurrentAccessUnit(
         let mut bFreshSliceAvailable;
 
         while iIdx <= iEndIdx {
-            let mut pLayerInfo = SLayerInfo::default();
             // `GetThreadCount` is 0, so this is always `true`; the condition states
             // the rule that only multi-threaded decoding reuses a started picture.
             let isNewFrame = if iThreadCount > 1 {
@@ -4071,44 +4101,34 @@ pub fn DecodeCurrentAccessUnit(
                     break;
                 };
                 let hdr_ext = nal.sNalHeaderExt;
-                let pShExt = nal.sNalData.sVclNal.sSliceHeaderExt;
-                let pSh = pShExt.sSliceHeader;
-                let bSliceHeaderExtFlag = nal.sNalData.sVclNal.bSliceHeaderExtFlag;
+                let sh_ref = &nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
+                let sh_frame_num = sh_ref.iFrameNum;
+                let sh_poc = sh_ref.iPicOrderCnt;
+                let sh_slice_type = sh_ref.eSliceType;
+                let iPpsId = sh_ref.iPpsId;
+                let sh_pps_id = sh_ref.pps_id;
+                let sh_sps_ref = sh_ref.sps_ref;
+                let sh_mb_w = sh_ref.iMbWidth;
+                let sh_mb_h = sh_ref.iMbHeight;
+                let sh_direct_spatial = sh_ref.iDirectSpatialMvPredFlag;
 
                 let iCurrIdQ = hdr_ext.uiQualityId as i16;
                 let iCurrIdD = hdr_ext.uiDependencyId as i16;
                 // The frame_num update below wants the *last* slice header's value.
-                iLastSliceFrameNum = pSh.iFrameNum;
-                pCtx.pLastDecPicInfo.iCurPicFrameNum = pSh.iFrameNum;
+                iLastSliceFrameNum = sh_frame_num;
+                pCtx.pLastDecPicInfo.iCurPicFrameNum = sh_frame_num;
                 pCtx.bRPLRError = false;
                 let bReconstructSlice =
                     CheckSliceNeedReconstruct(hdr_ext.uiLayerDqId, kuiTargetLayerDqId);
 
-                pLayerInfo.sNalHeaderExt = hdr_ext;
-                let stamp = (
-                    pSh.iFrameNum,
-                    pSh.iPicOrderCnt,
-                    hdr_ext.bIdrFlag,
-                    pSh.eSliceType,
-                );
                 if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                    pDec.iFrameNum = stamp.0;
-                    pDec.iFramePoc = stamp.1;
-                    pDec.bIdrFlag = stamp.2;
-                    pDec.eSliceType = stamp.3;
+                    pDec.iFrameNum = sh_frame_num;
+                    pDec.iFramePoc = sh_poc;
+                    pDec.bIdrFlag = hdr_ext.bIdrFlag;
+                    pDec.eSliceType = sh_slice_type;
                 }
 
-                pLayerInfo.sSliceInLayer.sSliceHeaderExt = pShExt;
-                pLayerInfo.sSliceInLayer.bSliceHeaderExtFlag = bSliceHeaderExtFlag;
-                pLayerInfo.sSliceInLayer.eSliceType = pSh.eSliceType as u8;
-
-                pLayerInfo.sSliceInLayer.iLastMbQp = pSh.iSliceQp;
-
                 pCtx.uiNalRefIdc = hdr_ext.sNalUnitHeader.uiNalRefIdc;
-                let iPpsId = pSh.iPpsId;
-                pLayerInfo.pps_id = pSh.pps_id;
-                pLayerInfo.sps_ref = pSh.sps_ref;
-                pLayerInfo.subset_sps_id = pShExt.subset_sps_id;
 
                 // FMO activation. The id indexes `sFmoList`; the slice header parse
                 // has already rejected `iPpsId >= MAX_PPS_COUNT`, so the entry exists.
@@ -4124,8 +4144,8 @@ pub fn DecodeCurrentAccessUnit(
                 } = &mut *pCtx;
                 iRet = FmoParamUpdate(
                     fmo_of_mut(sFmoList, Some(iPpsId)),
-                    sps_of(sSpsPpsCtx, pLayerInfo.sps_ref),
-                    pps_of(sSpsPpsCtx, pLayerInfo.pps_id),
+                    sps_of(sSpsPpsCtx, sh_sps_ref),
+                    pps_of(sSpsPpsCtx, sh_pps_id),
                     iActiveFmoNum,
                 );
                 if iRet != ERR_NONE {
@@ -4148,20 +4168,20 @@ pub fn DecodeCurrentAccessUnit(
                 }
 
                 bFreshSliceAvailable = iCurrIdD != iLastIdD || iCurrIdQ != iLastIdQ;
-                WelsDqLayerDecodeStart(pCtx, pNalCur, pLayerInfo.sps_ref, pLayerInfo.pps_id);
+                WelsDqLayerDecodeStart(pCtx, pNalCur, sh_sps_ref, sh_pps_id);
 
                 if iLastIdD < 0 || iLastIdD == iCurrIdD {
-                    let nal_copy = pNalCur
-                        .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
-                        .copied();
-                    InitDqLayerInfo(pCtx, dq_cur.as_deref_mut(), &pLayerInfo, nal_copy.as_ref());
+                    let au_take = pCtx.access_unit.take();
+                    let nal_ref = pNalCur.and_then(|i| au_take.as_deref().and_then(|au| au.node(i)));
+                    init_dq_layer_info_from_nal(pCtx, dq_cur.as_deref_mut(), nal_ref);
+                    pCtx.access_unit = au_take;
 
-                    let mb_w = pSh.iMbWidth.max(0) as usize;
-                    let mb_h = pSh.iMbHeight.max(0) as usize;
+                    let mb_w = sh_mb_w.max(0) as usize;
+                    let mb_h = sh_mb_h.max(0) as usize;
                     let mb_total = mb_w.saturating_mul(mb_h);
                     let grid_ok = dq_cur.as_deref().is_some_and(|dq| {
-                        pSh.iMbWidth > 0
-                            && pSh.iMbHeight > 0
+                        sh_mb_w > 0
+                            && sh_mb_h > 0
                             && mb_w <= dq.grid.dims().mb_width()
                             && mb_h <= dq.grid.dims().mb_height()
                             && mb_total <= dq.grid.slice_idc.as_slice().len()
@@ -4170,8 +4190,8 @@ pub fn DecodeCurrentAccessUnit(
                     let pic_ok = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).is_some_and(|pic| {
                         mb_total <= pic.pMbType.as_slice().len()
                             && (parse_only
-                                || ((pSh.iMbWidth << 4) <= pic.iWidthInPixel
-                                    && (pSh.iMbHeight << 4) <= pic.iHeightInPixel))
+                                || ((sh_mb_w << 4) <= pic.iWidthInPixel
+                                    && (sh_mb_h << 4) <= pic.iHeightInPixel))
                     });
                     if !grid_ok || !pic_ok {
                         pCtx.iErrorCode |= dsBitstreamError;
@@ -4202,8 +4222,8 @@ pub fn DecodeCurrentAccessUnit(
                         let iPrevFrameNum = pCtx.pLastDecPicInfo.iPrevFrameNum;
                         let wrap = (1i32 << uiLog2MaxFrameNum) - 1;
                         if !kbIdrFlag
-                            && pSh.iFrameNum != iPrevFrameNum
-                            && pSh.iFrameNum != ((iPrevFrameNum + 1) & wrap)
+                            && sh_frame_num != iPrevFrameNum
+                            && sh_frame_num != ((iPrevFrameNum + 1) & wrap)
                         {
                             WelsLog(
                                 pCtx.sLogCtx,
@@ -4230,7 +4250,7 @@ pub fn DecodeCurrentAccessUnit(
                             pCtx,
                             dq_cur.as_deref_mut(),
                             pCtx.uiNalRefIdc,
-                            pSh.iPicOrderCnt,
+                            sh_poc,
                         );
                         if iRet != ERR_NONE {
                             pCtx.bRPLRError = true;
@@ -4256,7 +4276,7 @@ pub fn DecodeCurrentAccessUnit(
                         }
                     }
 
-                    if pSh.eSliceType == B_SLICE && pSh.iDirectSpatialMvPredFlag == 0 {
+                    if sh_slice_type == B_SLICE && sh_direct_spatial == 0 {
                         ComputeColocatedTemporalScaling(pCtx, dq_cur.as_deref_mut());
                     }
 
@@ -4491,30 +4511,20 @@ pub fn CheckAndFinishLastPic(
     let mut bAuBoundaryFlag = false;
 
     if IS_VCL_NAL(pCtx.sCurNalHead.eNalUnitType, 1) {
-        let sps_ref = match pCtx.access_unit.as_deref() {
-            Some(au) => au
-                .node(au.uiEndPos as usize)
-                .and_then(|n| n.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader.sps_ref),
-            None => return false,
-        };
-        let cur_nal = pCtx
-            .access_unit
-            .as_deref()
-            .and_then(|au| au.node(au.uiEndPos as usize))
-            .copied();
-        let last = Some((
-            pCtx.pLastDecPicInfo.sLastNalHdrExt,
-            pCtx.pLastDecPicInfo.sLastSliceHeader,
-        ));
-        if let (Some(pCurNal), Some((last_hdr, last_sh))) = (cur_nal.as_ref(), last) {
-            bAuBoundaryFlag = pCtx.iTotalNumMbRec != 0
-                && CheckAccessUnitBoundaryExt(
-                    sps_of(&pCtx.sSpsPpsCtx, sps_ref),
-                    &last_hdr,
-                    &pCurNal.sNalHeaderExt,
-                    &last_sh,
-                    &pCurNal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader,
-                );
+        if pCtx.iTotalNumMbRec != 0
+            && let Some(pCurNal) = pCtx
+                .access_unit
+                .as_deref()
+                .and_then(|au| au.node(au.uiEndPos as usize))
+        {
+            let cur_sh = &pCurNal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
+            bAuBoundaryFlag = CheckAccessUnitBoundaryExt(
+                sps_of(&pCtx.sSpsPpsCtx, cur_sh.sps_ref),
+                &pCtx.pLastDecPicInfo.sLastNalHdrExt,
+                &pCurNal.sNalHeaderExt,
+                &pCtx.pLastDecPicInfo.sLastSliceHeader,
+                cur_sh,
+            );
         }
     } else {
         if pCtx.sCurNalHead.eNalUnitType == NAL_UNIT_AU_DELIMITER
