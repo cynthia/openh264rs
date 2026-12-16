@@ -794,6 +794,93 @@ simd_entry! {
         }
     }
 
+    #[target_feature(enable = "avx2")]
+    fn idct_res_add_pred_avx2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 16],
+        _token: Avx2Token,
+    ) {
+        let r01 = ld8_i16(&rs[..8]);
+        let r23 = ld8_i16(&rs[8..]);
+        let (c0, c1, c2, c3) = transpose4(r01, _mm_srli_si128::<8>(r01), r23, _mm_srli_si128::<8>(r23));
+
+        let t0 = _mm_add_epi16(c0, c2);
+        let t1 = _mm_sub_epi16(c0, c2);
+        let t2 = _mm_sub_epi16(_mm_srai_epi16::<1>(c1), c3);
+        let t3 = _mm_add_epi16(c1, _mm_srai_epi16::<1>(c3));
+
+        let s0 = _mm_add_epi16(t0, t3);
+        let s1 = _mm_add_epi16(t1, t2);
+        let s2 = _mm_sub_epi16(t1, t2);
+        let s3 = _mm_sub_epi16(t0, t3);
+
+        let (g0, g1, g2, g3) = transpose4(s0, s1, s2, s3);
+        let v0 = _mm_add_epi32(_mm_cvtepi16_epi32(g0), _mm_set1_epi32(32));
+        let v4 = _mm_cvtepi16_epi32(g1);
+        let v8 = _mm_cvtepi16_epi32(g2);
+        let v12 = _mm_cvtepi16_epi32(g3);
+
+        let t1a = _mm_add_epi32(v0, v8);
+        let t2a = _mm_add_epi32(v4, _mm_srai_epi32::<1>(v12));
+        let res0 = _mm_packs_epi32(_mm_srai_epi32::<6>(_mm_add_epi32(t1a, t2a)), v0);
+        let res3 = _mm_packs_epi32(_mm_srai_epi32::<6>(_mm_sub_epi32(t1a, t2a)), v0);
+
+        let t1b = _mm_sub_epi32(v0, v8);
+        let t2b = _mm_sub_epi32(_mm_srai_epi32::<1>(v4), v12);
+        let res1 = _mm_packs_epi32(_mm_srai_epi32::<6>(_mm_add_epi32(t1b, t2b)), v0);
+        let res2 = _mm_packs_epi32(_mm_srai_epi32::<6>(_mm_sub_epi32(t1b, t2b)), v0);
+
+        let mut s = pred.span_mut::<4, 4>(0, 0);
+        for (dy, res) in [res0, res1, res2, res3].into_iter().enumerate() {
+            let row = s.row_mut::<4>(dy, 0);
+            let p = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(i32::from_ne_bytes(*row)));
+            let sum = _mm_add_epi16(p, res);
+            *row = _mm_cvtsi128_si32(_mm_packus_epi16(sum, sum)).to_ne_bytes();
+        }
+    }
+
+    /// 128-bit VEX/AVX2 8x8 inverse integer DCT (High Profile / FRExt). Uses only `__m128i`
+    /// so LLVM emits non-destructive 3-operand VEX ops (eliminating ~55 SSE2 `movdqa` copies)
+    /// and `vpmovzxbw` loads without needing `vzeroupper`.
+    #[target_feature(enable = "avx2")]
+    fn idct_res_add_pred8x8_avx2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        _token: Avx2Token,
+    ) {
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+        let rows = [
+            ld8_i16(&rs[0..8]),
+            ld8_i16(&rs[8..16]),
+            ld8_i16(&rs[16..24]),
+            ld8_i16(&rs[24..32]),
+            ld8_i16(&rs[32..40]),
+            ld8_i16(&rs[40..48]),
+            ld8_i16(&rs[48..56]),
+            ld8_i16(&rs[56..64]),
+        ];
+        let tmp_t = idct8_1d_i16(transpose8x8_i16(rows));
+        let out = idct8_1d_i16(transpose8x8_i16(tmp_t));
+
+        let round32 = _mm_set1_epi16(32);
+        let top_rows = [
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[0], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[1], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[2], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[3], round32)),
+        ];
+        let bot_rows = [
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[4], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[5], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[6], round32)),
+            _mm_srai_epi16::<6>(_mm_adds_epi16(out[7], round32)),
+        ];
+        let mut top = s.window_mut::<8>(0, 4);
+        add_res_4x8_avx2(&mut top, top_rows);
+        let mut bot = s.window_mut::<8>(4, 4);
+        add_res_4x8_avx2(&mut bot, bot_rows);
+    }
+
     #[target_feature(enable = "sse2")]
     fn idct_res_add_pred8x8_sse2(
         pred: &mut PlaneCursorMut<'_>,
@@ -929,12 +1016,36 @@ pub fn dct_four_4x4<A: SampleCursor, B: SampleCursor>(dct: &mut [i16; 64], pix1:
 // Inverse 4x4 Integer DCT & Prediction Addition
 // ============================================================================
 
+#[cold]
+#[inline(never)]
+fn idct_res_add_pred_fallback(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
+    if let Some(token) = Avx2Token::try_new_enabled() {
+        idct_res_add_pred_avx2(pred, rs, token);
+    } else {
+        idct_res_add_pred_sse2(pred, rs, sse2_token());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn idct_res_add_pred8x8_fallback(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    if let Some(token) = Avx2Token::try_new_enabled() {
+        idct_res_add_pred8x8_avx2(pred, rs, token);
+    } else {
+        idct_res_add_pred8x8_sse2(pred, rs, sse2_token());
+    }
+}
+
 /// 4x4 inverse integer DCT of `rs`, added to `pred` and saturated to `[0, 255]` in place.
 ///
 /// C++: `IdctResAddPred_sse2`, `codec/common/x86/dct.asm`.
 #[inline(always)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
-    idct_res_add_pred_sse2(pred, rs, sse2_token());
+    if let Some(token) = Avx2Token::try_fast_enabled() {
+        idct_res_add_pred_avx2(pred, rs, token);
+    } else {
+        idct_res_add_pred_fallback(pred, rs);
+    }
 }
 
 /// Four 4x4 inverse integer DCTs forming an 8x8 quadrant, skipped per `nzc`/DC, using
@@ -977,7 +1088,11 @@ pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc
 /// 8x8 inverse integer DCT of `rs`, added to `pred` and saturated to `[0, 255]` in place.
 #[inline(always)]
 pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
-    idct_res_add_pred8x8_sse2(pred, rs, sse2_token());
+    if let Some(token) = Avx2Token::try_fast_enabled() {
+        idct_res_add_pred8x8_avx2(pred, rs, token);
+    } else {
+        idct_res_add_pred8x8_fallback(pred, rs);
+    }
 }
 
 /// 4x4 IDCT with separate source prediction cursor.

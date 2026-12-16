@@ -13,7 +13,7 @@
 
 use super::lanes::{ld4, ld8, ld16, st4, st8, st8_i16, st16};
 use super::{sse2_token, ssse3_token};
-use crate::common::mc::mc_luma_with;
+use crate::common::mc::{luma_frac_shaped, mc_luma_with};
 use crate::common::mc::{
     McLeaves, WelsClip1, avg_shaped, cen_shaped, chroma_shaped, filter_input_8bit, g_kuiABCD,
     hor_filter_input_16bit, hor_shaped, mc_copy, ver_shaped,
@@ -201,6 +201,8 @@ fn avg_block<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
 }
 
 /// The run-time-shape twin — cold; see [`McLeaves`].
+#[cold]
+#[inline(never)]
 fn avg_any<A: RefSamples, B: RefSamples>(
     dst: &mut PlaneCursorMut<'_>,
     a: &A,
@@ -351,6 +353,8 @@ simd_entry! {
 }
 
 /// The run-time-shape twin — cold; see [`McLeaves`].
+#[cold]
+#[inline(never)]
 fn chroma_any<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -699,13 +703,9 @@ fn filter_6tap_intermediate_avx2(
     _mm256_add_epi16(p05, _mm256_add_epi16(x, _mm256_slli_epi16::<2>(x)))
 }
 
-/// Vectorized horizontal 6-tap Wiener filter on 16 samples (`sr[0..21]`) using AVX2,
-/// returning 16 rounded and clipped `u8` samples in one `xmm` register.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn filter_6tap_16px_avx2_u8<V: RowSampleView<21>>(sr: V) -> __m128i {
-    let r0 = ld16(&sr.sub::<16>(0));
-    let r_hi = _mm_srli_si128::<3>(ld16(&sr.sub::<16>(5)));
+fn filter_6tap_16px_avx2_i16_raw(r0: __m128i, r_hi: __m128i) -> __m256i {
     let raw = _mm256_set_m128i(r_hi, r0);
 
     let mask_01 =
@@ -725,12 +725,123 @@ fn filter_6tap_16px_avx2_u8<V: RowSampleView<21>>(sr: V) -> __m128i {
     let m23 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(raw, mask_23), coeff_23);
     let m45 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(raw, mask_45), coeff_45);
 
-    let sum = _mm256_add_epi16(_mm256_add_epi16(m01, m45), m23);
+    _mm256_add_epi16(_mm256_add_epi16(m01, m45), m23)
+}
+
+/// Vectorized horizontal 6-tap Wiener filter on 16 samples (`sr[0..21]`) using AVX2,
+/// returning 16 exact unclipped `i16` sums in `[-2550, 10710]` (zero overflow).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_6tap_16px_avx2_i16<V: RowSampleView<21>>(sr: V) -> __m256i {
+    let r0 = ld16(&sr.sub::<16>(0));
+    let r_hi = _mm_srli_si128::<3>(ld16(&sr.sub::<16>(5)));
+    filter_6tap_16px_avx2_i16_raw(r0, r_hi)
+}
+
+/// Vectorized horizontal 6-tap Wiener filter on 16 samples (`sr[0..21]`) using AVX2,
+/// optionally averaging with `sr[AVG..AVG+16]` (`AVG` in `{2, 3}`) directly from the
+/// already-loaded `r0`/`r_hi` vectors via `vpalignr` with no third memory load.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_6tap_16px_avx2_u8_avg<const AVG: usize, V: RowSampleView<21>>(sr: V) -> __m128i {
+    const { assert!(AVG == 0 || AVG == 2 || AVG == 3, "AVG must be 0, 2, or 3") };
+    let r0 = ld16(&sr.sub::<16>(0));
+    let r_hi = _mm_srli_si128::<3>(ld16(&sr.sub::<16>(5)));
+    let sum = filter_6tap_16px_avx2_i16_raw(r0, r_hi);
     let shifted = _mm256_srai_epi16::<5>(_mm256_add_epi16(sum, _mm256_set1_epi16(16)));
-    _mm_packus_epi16(
+    let res16 = _mm_packus_epi16(
         _mm256_castsi256_si128(shifted),
         _mm256_extracti128_si256::<1>(shifted),
+    );
+    if AVG == 2 {
+        _mm_avg_epu8(res16, _mm_alignr_epi8::<2>(_mm_srli_si128::<8>(r_hi), r0))
+    } else if AVG == 3 {
+        _mm_avg_epu8(res16, _mm_alignr_epi8::<3>(_mm_srli_si128::<8>(r_hi), r0))
+    } else {
+        res16
+    }
+}
+
+/// Vectorized horizontal 6-tap Wiener filter on 16 samples (`sr[0..21]`) using AVX2,
+/// returning 16 rounded and clipped `u8` samples in one `xmm` register.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_6tap_16px_avx2_u8<V: RowSampleView<21>>(sr: V) -> __m128i {
+    filter_6tap_16px_avx2_u8_avg::<0, V>(sr)
+}
+
+/// Vertical 6-tap filter on six rows of 16 unclipped `i16` horizontal intermediates
+/// (each in `[-2550, 10710]`, so symmetric pair sums stay in `[-5100, 21420]`), fusing
+/// the `+512` rounding bias into `vpmaddwd` and packing to 16 `u8`s in linear order `0..15`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ver_6tap_16px_i16_avx2(
+    t0: __m256i,
+    t1: __m256i,
+    t2: __m256i,
+    t3: __m256i,
+    t4: __m256i,
+    t5: __m256i,
+) -> __m128i {
+    let t05 = _mm256_add_epi16(t0, t5);
+    let t14 = _mm256_add_epi16(t1, t4);
+    let t23 = _mm256_add_epi16(t2, t3);
+
+    let c_1_m5 = _mm256_broadcastsi128_si256(_mm_setr_epi16(1, -5, 1, -5, 1, -5, 1, -5));
+    let c_10 = _mm256_set1_epi16(10);
+    let bias = _mm256_set1_epi32(512);
+
+    let lo = _mm256_srai_epi32::<10>(_mm256_add_epi32(
+        _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_unpacklo_epi16(t05, t14), c_1_m5),
+            _mm256_madd_epi16(_mm256_unpacklo_epi16(t23, t23), c_10),
+        ),
+        bias,
+    ));
+    let hi = _mm256_srai_epi32::<10>(_mm256_add_epi32(
+        _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_unpackhi_epi16(t05, t14), c_1_m5),
+            _mm256_madd_epi16(_mm256_unpackhi_epi16(t23, t23), c_10),
+        ),
+        bias,
+    ));
+    let p16 = _mm256_packs_epi32(lo, hi);
+    _mm_packus_epi16(
+        _mm256_castsi256_si128(p16),
+        _mm256_extracti128_si256::<1>(p16),
     )
+}
+
+/// 128-bit VEX/AVX2 vertical 6-tap filter on six rows of 8 unclipped `i16` horizontal
+/// intermediates (no `ymm` usage, so no `vzeroupper` is emitted).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ver_6tap_8px_i16_avx2(
+    t0: __m128i,
+    t1: __m128i,
+    t2: __m128i,
+    t3: __m128i,
+    t4: __m128i,
+    t5: __m128i,
+) -> __m128i {
+    let t05 = _mm_add_epi16(t0, t5);
+    let t14 = _mm_add_epi16(t1, t4);
+    let t23 = _mm_add_epi16(t2, t3);
+
+    let c_1_m5 = _mm_setr_epi16(1, -5, 1, -5, 1, -5, 1, -5);
+    let c_20_512 = _mm_setr_epi16(20, 512, 20, 512, 20, 512, 20, 512);
+    let ones = _mm_set1_epi16(1);
+
+    let lo = _mm_srai_epi32::<10>(_mm_add_epi32(
+        _mm_madd_epi16(_mm_unpacklo_epi16(t05, t14), c_1_m5),
+        _mm_madd_epi16(_mm_unpacklo_epi16(t23, ones), c_20_512),
+    ));
+    let hi = _mm_srai_epi32::<10>(_mm_add_epi32(
+        _mm_madd_epi16(_mm_unpackhi_epi16(t05, t14), c_1_m5),
+        _mm_madd_epi16(_mm_unpackhi_epi16(t23, ones), c_20_512),
+    ));
+    let p16 = _mm_packs_epi32(lo, hi);
+    _mm_packus_epi16(p16, p16)
 }
 
 /// Vectorized horizontal 6-tap filter on 8 `i16` intermediates using AVX2 `vpmaddwd`.
@@ -932,19 +1043,49 @@ simd_entry! {
         {
             for out in dh {
                 let sr = sh.next().expect("hor_avx2 head row");
-                let mut res16 = filter_6tap_16px_avx2_u8(sr);
-                if AVG != 0 {
-                    res16 = _mm_avg_epu8(res16, ld16(&sr.sub::<16>(AVG)));
-                }
-                st16(out, res16);
+                st16(out, filter_6tap_16px_avx2_u8_avg::<AVG, _>(sr));
             }
-            let mut res16 = filter_6tap_16px_avx2_u8(st);
-            if AVG != 0 {
-                res16 = _mm_avg_epu8(res16, ld16(&st.sub::<16>(AVG)));
-            }
-            st16(dt, res16);
+            st16(dt, filter_6tap_16px_avx2_u8_avg::<AVG, _>(st));
         } else {
             hor_narrow::<S, 16, 21, H, AVG>(src, dst);
+        }
+    }
+
+    /// 128-bit VEX/AVX2 horizontal 6-tap filter for `W = 8, SW = 13` (no `ymm`, zero
+    /// `vzeroupper`), reusing `raw` via `vpsrldq` for quarter-pel `AVG` without reloading.
+    #[target_feature(enable = "avx2")]
+    fn hor_block_avx2_8x<S: RefSamples + Copy, const H: usize, const AVG: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        _token: Avx2Token,
+    ) {
+        const { assert!(AVG == 0 || AVG == 2 || AVG == 3, "AVG must be 0, 2, or 3") };
+        let s = src.span::<13, H>(0, -2);
+        let mut d = dst.span_mut::<8, H>(0, 0);
+        if let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<13, H>(), d.split_rows_mut::<8, H>())
+        {
+            let round16 = _mm_set1_epi16(16);
+            let run = |out: &mut [u8; 8], sr: <S::Span<'_> as BlockRows>::View<'_, 13>| {
+                let raw = _mm_unpacklo_epi64(
+                    ld8(&sr.sub::<8>(0)),
+                    _mm_srli_si128::<3>(ld8(&sr.sub::<8>(5))),
+                );
+                let sh16 = _mm_srai_epi16::<5>(_mm_add_epi16(filter_6tap_8px(raw), round16));
+                let mut res8 = _mm_packus_epi16(sh16, sh16);
+                if AVG == 2 {
+                    res8 = _mm_avg_epu8(res8, _mm_srli_si128::<2>(raw));
+                } else if AVG == 3 {
+                    res8 = _mm_avg_epu8(res8, _mm_srli_si128::<3>(raw));
+                }
+                st8(out, res8);
+            };
+            for out in dh {
+                run(out, sh.next().expect("hor_avx2_8 head row"));
+            }
+            run(dt, st);
+        } else {
+            hor_narrow::<S, 8, 13, H, AVG>(src, dst);
         }
     }
 
@@ -995,6 +1136,11 @@ fn hor_block_fallback<
         && let Some(token) = Avx2Token::try_new_enabled()
     {
         hor_block_avx2_16x::<S, H, AVG>(src, dst, token)
+    } else if W == 8
+        && SW == 13
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        hor_block_avx2_8x::<S, H, AVG>(src, dst, token)
     } else {
         hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
     }
@@ -1017,12 +1163,20 @@ fn hor_block_dispatch<
         } else {
             hor_block_fallback::<S, W, SW, H, AVG>(src, dst)
         }
+    } else if W == 8 && SW == 13 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            hor_block_avx2_8x::<S, H, AVG>(src, dst, token)
+        } else {
+            hor_block_fallback::<S, W, SW, H, AVG>(src, dst)
+        }
     } else {
         hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
     }
 }
 
 /// The run-time-shape twin — cold, and scalar; see [`McLeaves`].
+#[cold]
+#[inline(never)]
 fn hor_any<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -1186,6 +1340,64 @@ simd_entry! {
             }
             st16(dt, both);
         }
+    }
+
+    /// 128-bit VEX/AVX2 vertical 6-tap filter for `W = 8` (no `ymm`, zero `vzeroupper`).
+    #[target_feature(enable = "avx2")]
+    fn ver_lanes_avx2_8x<
+        S: RefSamples + Copy,
+        const H: usize,
+        const SH: usize,
+        const AVG: usize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        _token: Avx2Token,
+    ) {
+        const { assert!(AVG == 0 || AVG == 2 || AVG == 3, "AVG must be 0, 2, or 3") };
+        let s = src.span::<8, SH>(-2, 0);
+        let mut d = dst.span_mut::<8, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_rows::<8, SH>(), d.split_rows_mut::<8, H>())
+        else {
+            ver_narrow::<S, 8, H, SH, AVG>(src, dst);
+            return;
+        };
+        let mut next_raw = || ld8(&sh.next().expect("ver_avx2_8 src row"));
+        let (raw0, raw1, mut raw2, mut raw3, mut raw4) =
+            (next_raw(), next_raw(), next_raw(), next_raw(), next_raw());
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+            _mm_cvtepu8_epi16(raw0),
+            _mm_cvtepu8_epi16(raw1),
+            _mm_cvtepu8_epi16(raw2),
+            _mm_cvtepu8_epi16(raw3),
+            _mm_cvtepu8_epi16(raw4),
+        );
+        for out in dh {
+            let raw5 = next_raw();
+            let r5 = _mm_cvtepu8_epi16(raw5);
+            let w = filter_6tap_vertical_words(r0, r1, r2, r3, r4, r5);
+            let mut res8 = _mm_packus_epi16(w, w);
+            if AVG == 2 {
+                res8 = _mm_avg_epu8(res8, raw2);
+            } else if AVG == 3 {
+                res8 = _mm_avg_epu8(res8, raw3);
+            }
+            st8(out, res8);
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            if AVG != 0 {
+                (raw2, raw3, raw4) = (raw3, raw4, raw5);
+            }
+        }
+        let r5 = _mm_cvtepu8_epi16(ld8(&st()));
+        let w = filter_6tap_vertical_words(r0, r1, r2, r3, r4, r5);
+        let mut res8 = _mm_packus_epi16(w, w);
+        if AVG == 2 {
+            res8 = _mm_avg_epu8(res8, raw2);
+        } else if AVG == 3 {
+            res8 = _mm_avg_epu8(res8, raw3);
+        }
+        st8(dt, res8);
     }
 }
 
@@ -1374,6 +1586,10 @@ fn ver_block_fallback<
         && let Some(token) = Avx2Token::try_new_enabled()
     {
         ver_lanes_avx2_16x::<S, H, SH, AVG>(src, dst, token)
+    } else if W == 8
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        ver_lanes_avx2_8x::<S, H, SH, AVG>(src, dst, token)
     } else {
         ver_block_sse2::<S, W, H, SH, AVG>(src, dst, sse2_token())
     }
@@ -1398,12 +1614,20 @@ fn ver_block<
         } else {
             ver_block_fallback::<S, W, H, SH, AVG>(src, dst)
         }
+    } else if W == 8 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            ver_lanes_avx2_8x::<S, H, SH, AVG>(src, dst, token)
+        } else {
+            ver_block_fallback::<S, W, H, SH, AVG>(src, dst)
+        }
     } else {
         ver_block_sse2::<S, W, H, SH, AVG>(src, dst, sse2_token())
     }
 }
 
 /// The run-time-shape twin — cold, and scalar; see [`McLeaves`].
+#[cold]
+#[inline(never)]
 fn ver_any<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -1826,11 +2050,53 @@ simd_entry! {
             return;
         };
 
-        let load_lo = |sr: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m256i {
-            _mm256_cvtepu8_epi16(ld16(&sr.sub::<16>(0)))
-        };
-        let load_hi = |sr: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m128i {
-            _mm_cvtepu8_epi16(ld8(&sr.sub::<8>(13)))
+        if MODE == 0 || MODE == 2 {
+            // Horizontal-first 6-tap: collapses each 21-byte row into one 16x`i16` `ymm`
+            // (eliminating the 6x/row upper-overlap reload and `t_hi_ov`), fuses `+512` into
+            // `vpmaddwd`, and for `MODE == 2` reuses `t2`/`t3` directly as the horizontal half-pel.
+            let mut t0 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+            let mut t1 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+            let mut t2 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+            let mut t3 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+            let mut t4 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+
+            let emit = |out: &mut [u8; 16],
+                        a0: __m256i,
+                        a1: __m256i,
+                        a2: __m256i,
+                        a3: __m256i,
+                        a4: __m256i,
+                        a5: __m256i| {
+                let mut res16 = ver_6tap_16px_i16_avx2(a0, a1, a2, a3, a4, a5);
+                if MODE == 2 {
+                    let th = if hy { a3 } else { a2 };
+                    let sh16 = _mm256_srai_epi16::<5>(_mm256_add_epi16(th, _mm256_set1_epi16(16)));
+                    let hor16 = _mm_packus_epi16(
+                        _mm256_castsi256_si128(sh16),
+                        _mm256_extracti128_si256::<1>(sh16),
+                    );
+                    res16 = _mm_avg_epu8(res16, hor16);
+                }
+                st16(out, res16);
+            };
+
+            for out in dh {
+                let t5 = filter_6tap_16px_avx2_i16(sh.next().expect("cen_avx2_16 row"));
+                emit(out, t0, t1, t2, t3, t4, t5);
+                (t0, t1, t2, t3, t4) = (t1, t2, t3, t4, t5);
+            }
+            let t5 = filter_6tap_16px_avx2_i16(st);
+            emit(dt, t0, t1, t2, t3, t4, t5);
+            return;
+        }
+
+        // Horizontal-first for `MODE == 1` (`ver` at `sr[2..18]`) and `MODE == 3` (`sr[3..19]`):
+        // keep only the 5 `t0..t4` `ymm` intermediates live (zero vector spills) and reload the
+        // L1d-hot `sr[2..18]` / `sr[3..19]` rows via `raw0..raw4` views instead of running two
+        // `hor_filter_8px_16bit_avx2` passes + `vpshufd`.
+        let load_ver = |sr: <S::Span<'_> as BlockRows>::View<'_, 21>| -> __m256i {
+            let off = const { if MODE == 1 { 2 } else { 3 } };
+            _mm256_cvtepu8_epi16(ld16(&sr.sub::<16>(off)))
         };
 
         let mut raw0 = sh.next().expect("cen_avx2_16 row");
@@ -1838,81 +2104,52 @@ simd_entry! {
         let mut raw2 = sh.next().expect("cen_avx2_16 row");
         let mut raw3 = sh.next().expect("cen_avx2_16 row");
         let mut raw4 = sh.next().expect("cen_avx2_16 row");
-        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
-            load_lo(raw0),
-            load_lo(raw1),
-            load_lo(raw2),
-            load_lo(raw3),
-            load_lo(raw4),
-        );
+        let mut t0 = filter_6tap_16px_avx2_i16(raw0);
+        let mut t1 = filter_6tap_16px_avx2_i16(raw1);
+        let mut t2 = filter_6tap_16px_avx2_i16(raw2);
+        let mut t3 = filter_6tap_16px_avx2_i16(raw3);
+        let mut t4 = filter_6tap_16px_avx2_i16(raw4);
 
-        let filter_and_store = |out: &mut [u8; 16],
-                                t_lo: __m256i,
-                                t_hi_ov: __m128i,
-                                raw_h: <S::Span<'_> as BlockRows>::View<'_, 21>| {
-            let t0 = _mm256_castsi256_si128(t_lo);
-            let t1 = _mm256_extracti128_si256::<1>(t_lo);
-            let t2 = _mm_srli_si128::<6>(t_hi_ov);
-            let t04 = _mm_alignr_epi8::<8>(t1, t0);
-            let t12 = _mm_alignr_epi8::<8>(t2, t1);
-            let s_lo =
-                hor_filter_8px_16bit_avx2(_mm256_set_m128i(t04, t0), _mm256_set_m128i(t1, t04));
-            let s_hi =
-                hor_filter_8px_16bit_avx2(_mm256_set_m128i(t12, t1), _mm256_set_m128i(t2, t12));
-            let p16 = _mm256_packs_epi32(s_lo, s_hi);
-            let p8 = _mm_packus_epi16(
-                _mm256_castsi256_si128(p16),
-                _mm256_extracti128_si256::<1>(p16),
+        let emit = |out: &mut [u8; 16],
+                    a0: __m256i,
+                    a1: __m256i,
+                    a2: __m256i,
+                    a3: __m256i,
+                    a4: __m256i,
+                    a5: __m256i,
+                    s0: <S::Span<'_> as BlockRows>::View<'_, 21>,
+                    s1: <S::Span<'_> as BlockRows>::View<'_, 21>,
+                    s2: <S::Span<'_> as BlockRows>::View<'_, 21>,
+                    s3: <S::Span<'_> as BlockRows>::View<'_, 21>,
+                    s4: <S::Span<'_> as BlockRows>::View<'_, 21>,
+                    s5: <S::Span<'_> as BlockRows>::View<'_, 21>| {
+            let cen16 = ver_6tap_16px_i16_avx2(a0, a1, a2, a3, a4, a5);
+            let vw = filter_6tap_vertical_avx2(
+                load_ver(s0),
+                load_ver(s1),
+                load_ver(s2),
+                load_ver(s3),
+                load_ver(s4),
+                load_ver(s5),
             );
-            let mut res16 = _mm_shuffle_epi32::<0xD8>(p8);
-            if MODE == 1 || MODE == 3 {
-                let (v_lo, v_hi) = if MODE == 1 {
-                    (_mm_alignr_epi8::<4>(t1, t0), _mm_alignr_epi8::<4>(t2, t1))
-                } else {
-                    (_mm_alignr_epi8::<6>(t1, t0), _mm_alignr_epi8::<6>(t2, t1))
-                };
-                let v = _mm256_set_m128i(v_hi, v_lo);
-                let sv = _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
-                let ver16 = _mm_packus_epi16(
-                    _mm256_castsi256_si128(sv),
-                    _mm256_extracti128_si256::<1>(sv),
-                );
-                res16 = _mm_avg_epu8(res16, ver16);
-            } else if MODE == 2 {
-                res16 = _mm_avg_epu8(res16, filter_6tap_16px_avx2_u8(raw_h));
-            }
-            st16(out, res16);
+            let ver16 = _mm_packus_epi16(
+                _mm256_castsi256_si128(vw),
+                _mm256_extracti128_si256::<1>(vw),
+            );
+            st16(out, _mm_avg_epu8(cen16, ver16));
         };
 
         for out in dh {
             let raw5 = sh.next().expect("cen_avx2_16 row");
-            let r5 = load_lo(raw5);
-            let t_lo = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
-            let t_hi_ov = filter_6tap_intermediate_8_samples(
-                load_hi(raw0),
-                load_hi(raw1),
-                load_hi(raw2),
-                load_hi(raw3),
-                load_hi(raw4),
-                load_hi(raw5),
+            let t5 = filter_6tap_16px_avx2_i16(raw5);
+            emit(
+                out, t0, t1, t2, t3, t4, t5, raw0, raw1, raw2, raw3, raw4, raw5,
             );
-            let raw_h = if hy { raw3 } else { raw2 };
-            filter_and_store(out, t_lo, t_hi_ov, raw_h);
-            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            (t0, t1, t2, t3, t4) = (t1, t2, t3, t4, t5);
             (raw0, raw1, raw2, raw3, raw4) = (raw1, raw2, raw3, raw4, raw5);
         }
-        let r5 = load_lo(st);
-        let t_lo = filter_6tap_intermediate_avx2(r0, r1, r2, r3, r4, r5);
-        let t_hi_ov = filter_6tap_intermediate_8_samples(
-            load_hi(raw0),
-            load_hi(raw1),
-            load_hi(raw2),
-            load_hi(raw3),
-            load_hi(raw4),
-            load_hi(st),
-        );
-        let raw_h = if hy { raw3 } else { raw2 };
-        filter_and_store(dt, t_lo, t_hi_ov, raw_h);
+        let t5 = filter_6tap_16px_avx2_i16(st);
+        emit(dt, t0, t1, t2, t3, t4, t5, raw0, raw1, raw2, raw3, raw4, st);
     }
 
     /// AVX2 `McHorVer22` (and fused `McHorVer12/21/32/23`) for `W = 8, SW = 13`.
@@ -1945,6 +2182,39 @@ simd_entry! {
             let bt = ld8(&sr.sub::<8>(5));
             _mm_unpacklo_epi64(b0, _mm_srli_si128::<3>(bt))
         };
+
+        if MODE == 0 || MODE == 2 {
+            let mut t0 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+            let mut t1 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+            let mut t2 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+            let mut t3 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+            let mut t4 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+
+            let emit = |out: &mut [u8; 8],
+                        a0: __m128i,
+                        a1: __m128i,
+                        a2: __m128i,
+                        a3: __m128i,
+                        a4: __m128i,
+                        a5: __m128i| {
+                let mut res8 = ver_6tap_8px_i16_avx2(a0, a1, a2, a3, a4, a5);
+                if MODE == 2 {
+                    let th = if hy { a3 } else { a2 };
+                    let sh16 = _mm_srai_epi16::<5>(_mm_add_epi16(th, _mm_set1_epi16(16)));
+                    res8 = _mm_avg_epu8(res8, _mm_packus_epi16(sh16, sh16));
+                }
+                st8(out, res8);
+            };
+
+            for out in dh {
+                let t5 = filter_6tap_8px(load_raw13(sh.next().expect("cen_avx2_8 row")));
+                emit(out, t0, t1, t2, t3, t4, t5);
+                (t0, t1, t2, t3, t4) = (t1, t2, t3, t4, t5);
+            }
+            let t5 = filter_6tap_8px(load_raw13(st));
+            emit(dt, t0, t1, t2, t3, t4, t5);
+            return;
+        }
 
         let mut raw0 = load_raw13(sh.next().expect("cen_avx2_8 row"));
         let mut raw1 = load_raw13(sh.next().expect("cen_avx2_8 row"));
@@ -2073,6 +2343,86 @@ simd_entry! {
         );
         let hor16 = filter_6tap_16px_avx2_u8(if hy { v3 } else { v2 });
         st16(dt, _mm_avg_epu8(hor16, ver16));
+    }
+
+    /// 128-bit VEX/AVX2 fused `McHorVer11/13/31/33` for `W = 8, SW = 13` (no `ymm`, zero
+    /// `vzeroupper`). Replaces four `(VX, HY)` SSSE3 instantiations with a single `(-2, -2)`
+    /// span and loads each 13-byte row once, sharing it between the vertical and horizontal taps.
+    #[target_feature(enable = "avx2")]
+    fn diag_block_avx2_8x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        vx: bool,
+        hy: bool,
+        _token: Avx2Token,
+    ) {
+        const { assert!(SH == H + 5 && H >= 1, "invalid diag_block_avx2_8x params") };
+        let s = src.span::<13, SH>(-2, -2);
+        let mut d = dst.span_mut::<8, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<13, SH>(), d.split_rows_mut::<8, H>())
+        else {
+            match (vx, hy) {
+                (false, false) => diag_narrow::<S, 8, 13, H, SH, 0, 0>(src, dst),
+                (false, true) => diag_narrow::<S, 8, 13, H, SH, 0, 1>(src, dst),
+                (true, false) => diag_narrow::<S, 8, 13, H, SH, 1, 0>(src, dst),
+                (true, true) => diag_narrow::<S, 8, 13, H, SH, 1, 1>(src, dst),
+            }
+            return;
+        };
+
+        let load_raw13 = |sr: <S::Span<'_> as BlockRows>::View<'_, 13>| -> __m128i {
+            _mm_unpacklo_epi64(
+                ld8(&sr.sub::<8>(0)),
+                _mm_srli_si128::<3>(ld8(&sr.sub::<8>(5))),
+            )
+        };
+        let to_ver = |raw: __m128i| -> __m128i {
+            _mm_cvtepu8_epi16(if vx {
+                _mm_srli_si128::<3>(raw)
+            } else {
+                _mm_srli_si128::<2>(raw)
+            })
+        };
+
+        let raw0 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+        let raw1 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+        let mut raw2 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+        let mut raw3 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+        let mut raw4 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+            to_ver(raw0),
+            to_ver(raw1),
+            to_ver(raw2),
+            to_ver(raw3),
+            to_ver(raw4),
+        );
+        let round16 = _mm_set1_epi16(16);
+
+        let emit = |out: &mut [u8; 8],
+                    a0: __m128i,
+                    a1: __m128i,
+                    a2: __m128i,
+                    a3: __m128i,
+                    a4: __m128i,
+                    a5: __m128i,
+                    raw_h: __m128i| {
+            let vw = filter_6tap_vertical_words(a0, a1, a2, a3, a4, a5);
+            let ver8 = _mm_packus_epi16(vw, vw);
+            let hw = _mm_srai_epi16::<5>(_mm_add_epi16(filter_6tap_8px(raw_h), round16));
+            let hor8 = _mm_packus_epi16(hw, hw);
+            st8(out, _mm_avg_epu8(hor8, ver8));
+        };
+
+        for out in dh {
+            let raw5 = load_raw13(sh.next().expect("diag_avx2_8 row"));
+            let r5 = to_ver(raw5);
+            emit(out, r0, r1, r2, r3, r4, r5, if hy { raw3 } else { raw2 });
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+            (raw2, raw3, raw4) = (raw3, raw4, raw5);
+        }
+        let r5 = to_ver(load_raw13(st));
+        emit(dt, r0, r1, r2, r3, r4, r5, if hy { raw3 } else { raw2 });
     }
 
     /// `McHorVer22` (and fused `McHorVer12/21/32/23` when `MODE != 0`) over one const-shape
@@ -2295,6 +2645,11 @@ fn diag_block_fallback<
         && let Some(token) = Avx2Token::try_new_enabled()
     {
         diag_block_avx2_16x::<S, H, SH>(src, dst, VX != 0, HY != 0, token)
+    } else if W == 8
+        && SW == 13
+        && let Some(token) = Avx2Token::try_new_enabled()
+    {
+        diag_block_avx2_8x::<S, H, SH>(src, dst, VX != 0, HY != 0, token)
     } else {
         diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
     }
@@ -2319,6 +2674,12 @@ fn diag_block_dispatch<
         } else {
             diag_block_fallback::<S, W, SW, H, SH, VX, HY>(src, dst)
         }
+    } else if W == 8 && SW == 13 {
+        if let Some(token) = Avx2Token::try_fast_enabled() {
+            diag_block_avx2_8x::<S, H, SH>(src, dst, VX != 0, HY != 0, token)
+        } else {
+            diag_block_fallback::<S, W, SW, H, SH, VX, HY>(src, dst)
+        }
     } else {
         diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
     }
@@ -2326,6 +2687,8 @@ fn diag_block_dispatch<
 
 /// The run-time-shape twin — cold; see [`McLeaves`]. The `width <= 17` contract is what
 /// sizes `iTmp`.
+#[cold]
+#[inline(never)]
 fn cen_any<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -2511,7 +2874,7 @@ impl McLeaves for Sse2Leaves {
     }
 }
 
-/// Public safe entry point for SSE2 luma quarter-pel MC.
+/// Public safe entry point for SSE2/AVX2 luma quarter-pel MC.
 #[inline(always)]
 pub fn mc_luma<S: RefSamples + Copy>(
     src: &S,
@@ -2521,7 +2884,8 @@ pub fn mc_luma<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    if (mv_x & 0x03) == 0 && (mv_y & 0x03) == 0 {
+    let q = (((mv_x & 0x03) << 2) | (mv_y & 0x03)) as usize;
+    if q == 0 {
         match (width, height) {
             (16, 16) => copy_block_simd::<16, 16, S>(src, dst),
             (16, 8) => copy_block_simd::<16, 8, S>(src, dst),
@@ -2534,19 +2898,101 @@ pub fn mc_luma<S: RefSamples + Copy>(
         }
         return;
     }
-    mc_luma_frac(src, dst, mv_x, mv_y, width, height)
+    match (width, height) {
+        (16, 16) => mc_luma_frac_16x::<S, 16, 21>(src, dst, q),
+        (16, 8) => mc_luma_frac_16x::<S, 8, 13>(src, dst, q),
+        (8, 16) => mc_luma_frac_8x::<S, 16, 21>(src, dst, q),
+        (8, 8) => mc_luma_frac_8x::<S, 8, 13>(src, dst, q),
+        (8, 4) => mc_luma_frac_8x::<S, 4, 9>(src, dst, q),
+        (4, 8) => mc_luma_frac_4x::<S, 8, 13>(src, dst, q),
+        (4, 4) => mc_luma_frac_4x::<S, 4, 9>(src, dst, q),
+        _ => mc_luma_with::<Sse2Leaves, S>(src, dst, mv_x, mv_y, width, height),
+    }
 }
 
-#[inline(always)]
-fn mc_luma_frac<S: RefSamples + Copy>(
+#[cold]
+#[inline(never)]
+fn mc_luma_frac_fallback<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
-    mv_x: i16,
-    mv_y: i16,
-    width: usize,
-    height: usize,
+    q: usize,
 ) {
-    mc_luma_with::<Sse2Leaves, S>(src, dst, mv_x, mv_y, width, height)
+    luma_frac_shaped::<Sse2Leaves, S, W, SW, H, SH>(src, dst, q);
+}
+
+#[inline(never)]
+fn mc_luma_frac_16x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    q: usize,
+) {
+    let Some(token) = Avx2Token::try_fast_enabled() else {
+        mc_luma_frac_fallback::<S, 16, 21, H, SH>(src, dst, q);
+        return;
+    };
+    match q {
+        1 => ver_lanes_avx2_16x::<S, H, SH, 2>(src, dst, token),
+        2 => ver_lanes_avx2_16x::<S, H, SH, 0>(src, dst, token),
+        3 => ver_lanes_avx2_16x::<S, H, SH, 3>(src, dst, token),
+        4 => hor_block_avx2_16x::<S, H, 2>(src, dst, token),
+        5 => diag_block_avx2_16x::<S, H, SH>(src, dst, false, false, token),
+        6 => cen_block_avx2_16x::<S, H, SH, 1>(src, dst, false, token),
+        7 => diag_block_avx2_16x::<S, H, SH>(src, dst, false, true, token),
+        8 => hor_block_avx2_16x::<S, H, 0>(src, dst, token),
+        9 => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, false, token),
+        10 => cen_block_avx2_16x::<S, H, SH, 0>(src, dst, false, token),
+        11 => cen_block_avx2_16x::<S, H, SH, 2>(src, dst, true, token),
+        12 => hor_block_avx2_16x::<S, H, 3>(src, dst, token),
+        13 => diag_block_avx2_16x::<S, H, SH>(src, dst, true, false, token),
+        14 => cen_block_avx2_16x::<S, H, SH, 3>(src, dst, false, token),
+        15 => diag_block_avx2_16x::<S, H, SH>(src, dst, true, true, token),
+        _ => {}
+    }
+}
+
+#[inline(never)]
+fn mc_luma_frac_8x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    q: usize,
+) {
+    let Some(token) = Avx2Token::try_fast_enabled() else {
+        mc_luma_frac_fallback::<S, 8, 13, H, SH>(src, dst, q);
+        return;
+    };
+    match q {
+        1 => ver_lanes_avx2_8x::<S, H, SH, 2>(src, dst, token),
+        2 => ver_lanes_avx2_8x::<S, H, SH, 0>(src, dst, token),
+        3 => ver_lanes_avx2_8x::<S, H, SH, 3>(src, dst, token),
+        4 => hor_block_avx2_8x::<S, H, 2>(src, dst, token),
+        5 => diag_block_avx2_8x::<S, H, SH>(src, dst, false, false, token),
+        6 => cen_block_avx2_8x::<S, H, SH, 1>(src, dst, false, token),
+        7 => diag_block_avx2_8x::<S, H, SH>(src, dst, false, true, token),
+        8 => hor_block_avx2_8x::<S, H, 0>(src, dst, token),
+        9 => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, false, token),
+        10 => cen_block_avx2_8x::<S, H, SH, 0>(src, dst, false, token),
+        11 => cen_block_avx2_8x::<S, H, SH, 2>(src, dst, true, token),
+        12 => hor_block_avx2_8x::<S, H, 3>(src, dst, token),
+        13 => diag_block_avx2_8x::<S, H, SH>(src, dst, true, false, token),
+        14 => cen_block_avx2_8x::<S, H, SH, 3>(src, dst, false, token),
+        15 => diag_block_avx2_8x::<S, H, SH>(src, dst, true, true, token),
+        _ => {}
+    }
+}
+
+#[inline(never)]
+fn mc_luma_frac_4x<S: RefSamples + Copy, const H: usize, const SH: usize>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    q: usize,
+) {
+    luma_frac_shaped::<Sse2Leaves, S, 4, 9, H, SH>(src, dst, q);
 }
 
 // ============================================================================

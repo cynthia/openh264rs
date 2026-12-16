@@ -43,8 +43,7 @@ use crate::decoder::decoder_context::{PicRefs, SliceCtx};
 use super::bit_stream::InitReadBits;
 use super::cabac_decoder::{
     CabacState, InitCabacDecEngineFromBS, RestoreCabacDecEngineToBS, SWelsCabacCtx,
-    WELS_CONTEXT_COUNT, decode_bin_fast as DecodeBinCabac,
-    decode_terminate_fast as DecodeTerminateCabac,
+    WELS_CONTEXT_COUNT,
 };
 use crate::decoder::bit_stream::BsReader;
 
@@ -940,97 +939,68 @@ pub fn ParseMBTypeISliceCabac(
     pNeighAvail: &SWelsNeighAvail,
     uiBinVal: &mut u32,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
     *uiBinVal = 0;
     let cabac_win = pCtx.rbsp;
     let pBinCtx = NEW_CTX_OFFSET_MB_TYPE_I as usize;
-
     let iIdxA = (pNeighAvail.iLeftAvail != 0
         && (pNeighAvail.iLeftType != MB_TYPE_INTRA4x4 && pNeighAvail.iLeftType != MB_TYPE_INTRA8x8))
-        as i32;
+        as usize;
     let iIdxB = (pNeighAvail.iTopAvail != 0
         && (pNeighAvail.iTopType != MB_TYPE_INTRA4x4 && pNeighAvail.iTopType != MB_TYPE_INTRA8x8))
-        as i32;
-    let iCtxInc = iIdxA + iIdxB;
+        as usize;
+    let mb_ctx: &mut [SWelsCabacCtx; 8] = (&mut pCtx.pCabacCtx[pBinCtx..pBinCtx + 8])
+        .try_into()
+        .unwrap();
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let pos = &mut engine.pos;
 
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + iCtxInc as usize],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-    *uiBinVal = uiCode;
-
-    if *uiBinVal != 0 {
-        err = DecodeTerminateCabac(cabac_win, &mut *pCtx.sCabacDecEngine, &mut uiCode);
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode == 1 {
-            *uiBinVal = 25; // I_PCM
-        } else {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 3],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiBinVal = 1 + uiCode * 12;
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 4],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                err = DecodeBinCabac(
-                    cabac_win,
-                    &mut *pCtx.sCabacDecEngine,
-                    &mut pCtx.pCabacCtx[pBinCtx + 5],
-                    &mut uiCode,
-                );
-                if err != ERR_NONE {
+    macro_rules! bin_br {
+        ($i:expr) => {
+            match st.decode_bin_branchy(cabac_win, pos, &mut mb_ctx[$i]) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
                     return err;
                 }
-                *uiBinVal += 4;
-                if uiCode != 0 {
-                    *uiBinVal += 4;
+            }
+        };
+    }
+    macro_rules! bin_bl {
+        ($i:expr) => {
+            match st.decode_bin(cabac_win, pos, &mut mb_ctx[$i]) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
                 }
             }
+        };
+    }
 
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 6],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
+    let b0 = bin_br!(iIdxA + iIdxB);
+    if b0 != 0 {
+        let term = match st.decode_terminate(cabac_win, pos) {
+            Ok(b) => b,
+            Err(err) => {
+                *uiBinVal = b0;
+                st.store(engine);
                 return err;
             }
-            *uiBinVal += uiCode << 1;
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 7],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
+        };
+        if term == 1 {
+            *uiBinVal = 25; // I_PCM
+        } else {
+            let mut val = 1 + bin_bl!(3) * 12;
+            if bin_br!(4) != 0 {
+                val += 4 + (bin_br!(5) << 2);
             }
-            *uiBinVal += uiCode;
+            val += bin_bl!(6) << 1;
+            val += bin_bl!(7);
+            *uiBinVal = val;
         }
     }
+    st.store(engine);
     ERR_NONE
 }
 
@@ -1040,143 +1010,113 @@ pub fn ParseMBTypePSliceCabac(
     _pNeighAvail: &SWelsNeighAvail,
     uiMbType: &mut u32,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
     *uiMbType = 0;
     let cabac_win = pCtx.rbsp;
-    let pBinCtx = NEW_CTX_OFFSET_SKIP as usize;
+    let base = NEW_CTX_OFFSET_SKIP as usize + 3;
+    let mb_ctx: &mut [SWelsCabacCtx; 7] = (&mut pCtx.pCabacCtx[base..base + 7])
+        .try_into()
+        .unwrap();
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let pos = &mut engine.pos;
 
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + 3],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-
-    if uiCode != 0 {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 6],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode != 0 {
-            err = DecodeTerminateCabac(cabac_win, &mut *pCtx.sCabacDecEngine, &mut uiCode);
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                *uiMbType = 30; // MB_TYPE_INTRA_PCM
-                return ERR_NONE;
-            }
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 7],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType = 6 + uiCode * 12;
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 8],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                *uiMbType += 4;
-                err = DecodeBinCabac(
-                    cabac_win,
-                    &mut *pCtx.sCabacDecEngine,
-                    &mut pCtx.pCabacCtx[pBinCtx + 8],
-                    &mut uiCode,
-                );
-                if err != ERR_NONE {
+    macro_rules! bin_br {
+        ($c:expr) => {
+            match st.decode_bin_branchy(cabac_win, pos, $c) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
                     return err;
                 }
-                if uiCode != 0 {
-                    *uiMbType += 4;
+            }
+        };
+    }
+
+    if bin_br!(&mut mb_ctx[0]) != 0 {
+        if bin_br!(&mut mb_ctx[3]) != 0 {
+            let term = match st.decode_terminate(cabac_win, pos) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
                 }
+            };
+            if term != 0 {
+                *uiMbType = 30; // MB_TYPE_INTRA_PCM
+                st.store(engine);
+                return ERR_NONE;
             }
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 9],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
+            let b7 = match st.decode_bin(cabac_win, pos, &mut mb_ctx[4]) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
+                }
+            };
+            let mut val = 6 + b7 * 12;
+            let mut c8 = mb_ctx[5];
+            let b8a = match st.decode_bin_branchy(cabac_win, pos, &mut c8) {
+                Ok(b) => b,
+                Err(err) => {
+                    mb_ctx[5] = c8;
+                    st.store(engine);
+                    return err;
+                }
+            };
+            if b8a != 0 {
+                let b8b = match st.decode_bin(cabac_win, pos, &mut c8) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        mb_ctx[5] = c8;
+                        st.store(engine);
+                        return err;
+                    }
+                };
+                val += 4 + (b8b << 2);
             }
-            *uiMbType += uiCode << 1;
-
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 9],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType += uiCode;
+            mb_ctx[5] = c8;
+            let mut c9 = mb_ctx[6];
+            let b9a = match st.decode_bin(cabac_win, pos, &mut c9) {
+                Ok(b) => b,
+                Err(err) => {
+                    mb_ctx[6] = c9;
+                    st.store(engine);
+                    return err;
+                }
+            };
+            let b9b = match st.decode_bin(cabac_win, pos, &mut c9) {
+                Ok(b) => b,
+                Err(err) => {
+                    mb_ctx[6] = c9;
+                    st.store(engine);
+                    return err;
+                }
+            };
+            mb_ctx[6] = c9;
+            *uiMbType = val + (b9a << 1) + b9b;
         } else {
             *uiMbType = 5; // Intra 4x4
         }
+    } else if bin_br!(&mut mb_ctx[1]) != 0 {
+        let b = match st.decode_bin(cabac_win, pos, &mut mb_ctx[3]) {
+            Ok(b) => b,
+            Err(err) => {
+                st.store(engine);
+                return err;
+            }
+        };
+        *uiMbType = 2 - b;
     } else {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 4],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode != 0 {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 6],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
+        let b = match st.decode_bin(cabac_win, pos, &mut mb_ctx[2]) {
+            Ok(b) => b,
+            Err(err) => {
+                st.store(engine);
                 return err;
             }
-            if uiCode != 0 {
-                *uiMbType = 1;
-            } else {
-                *uiMbType = 2;
-            }
-        } else {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                *uiMbType = 3;
-            } else {
-                *uiMbType = 0;
-            }
-        }
+        };
+        *uiMbType = b * 3;
     }
+    st.store(engine);
     ERR_NONE
 }
 
@@ -1186,119 +1126,122 @@ pub fn ParseMBTypeBSliceCabac(
     pNeighAvail: &SWelsNeighAvail,
     uiMbType: &mut u32,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
     *uiMbType = 0;
     let cabac_win = pCtx.rbsp;
-    let pBinCtx = 27;
+    let iIdxA = (pNeighAvail.iLeftAvail != 0 && !IS_DIRECT(pNeighAvail.iLeftType)) as usize;
+    let iIdxB = (pNeighAvail.iTopAvail != 0 && !IS_DIRECT(pNeighAvail.iTopType)) as usize;
+    let mb_ctx: &mut [SWelsCabacCtx; 6] = (&mut pCtx.pCabacCtx[27..33]).try_into().unwrap();
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let pos = &mut engine.pos;
 
-    let iIdxA = (pNeighAvail.iLeftAvail != 0 && !IS_DIRECT(pNeighAvail.iLeftType)) as i32;
-    let iIdxB = (pNeighAvail.iTopAvail != 0 && !IS_DIRECT(pNeighAvail.iTopType)) as i32;
-    let iCtxInc = iIdxA + iIdxB;
-
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + iCtxInc as usize],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
+    macro_rules! bin_br {
+        ($c:expr) => {
+            match st.decode_bin_branchy(cabac_win, pos, $c) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
+                }
+            }
+        };
     }
 
-    if uiCode == 0 {
+    if bin_br!(&mut mb_ctx[iIdxA + iIdxB]) == 0 {
         *uiMbType = 0; // Bi_Direct
-    } else {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 3],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
+        st.store(engine);
+        return ERR_NONE;
+    }
+    if bin_br!(&mut mb_ctx[3]) == 0 {
+        let b = match st.decode_bin(cabac_win, pos, &mut mb_ctx[5]) {
+            Ok(b) => b,
+            Err(err) => {
+                st.store(engine);
+                return err;
+            }
+        };
+        *uiMbType = 1 + b; // 16x16 L0L1
+        st.store(engine);
+        return ERR_NONE;
+    }
+    let b4 = match st.decode_bin(cabac_win, pos, &mut mb_ctx[4]) {
+        Ok(b) => b,
+        Err(err) => {
+            st.store(engine);
             return err;
         }
-        if uiCode == 0 {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
+    };
+    let mut c5 = mb_ctx[5];
+    macro_rules! bin_c5 {
+        () => {
+            match st.decode_bin(cabac_win, pos, &mut c5) {
+                Ok(b) => b,
+                Err(err) => {
+                    mb_ctx[5] = c5;
+                    st.store(engine);
+                    return err;
+                }
             }
-            *uiMbType = 1 + uiCode; // 16x16 L0L1
-        } else {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 4],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType = uiCode << 3;
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType |= uiCode << 2;
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType |= uiCode << 1;
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType |= uiCode;
-
-            if *uiMbType < 8 {
-                *uiMbType += 3;
-                return ERR_NONE;
-            } else if *uiMbType == 13 {
-                *uiMbType = DecodeCabacIntraMbType(pCtx, pNeighAvail, 32) + 23;
-                return ERR_NONE;
-            } else if *uiMbType == 14 {
-                *uiMbType = 11; // Bi8x16
-                return ERR_NONE;
-            } else if *uiMbType == 15 {
-                *uiMbType = 22; // 8x8
-                return ERR_NONE;
-            }
-
-            *uiMbType <<= 1;
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 5],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *uiMbType |= uiCode;
-            *uiMbType -= 4;
-        }
+        };
     }
+    let val = (b4 << 3) | (bin_c5!() << 2) | (bin_c5!() << 1) | bin_c5!();
+    if val < 8 {
+        mb_ctx[5] = c5;
+        st.store(engine);
+        *uiMbType = val + 3;
+        return ERR_NONE;
+    } else if val == 13 {
+        mb_ctx[5] = c5;
+        st.store(engine);
+        *uiMbType = DecodeCabacIntraMbType(pCtx, pNeighAvail, 32) + 23;
+        return ERR_NONE;
+    } else if val == 14 {
+        mb_ctx[5] = c5;
+        st.store(engine);
+        *uiMbType = 11; // Bi8x16
+        return ERR_NONE;
+    } else if val == 15 {
+        mb_ctx[5] = c5;
+        st.store(engine);
+        *uiMbType = 22; // 8x8
+        return ERR_NONE;
+    }
+    let b5d = bin_c5!();
+    mb_ctx[5] = c5;
+    st.store(engine);
+    *uiMbType = ((val << 1) | b5d) - 4;
     ERR_NONE
+}
+
+#[inline(always)]
+pub(crate) fn parse_transform_size_8x8_flag_with_st(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    pCurDqLayer: &DqLayerState,
+    pNeighAvail: &SWelsNeighAvail,
+) -> Result<bool, i32> {
+    let pBinCtx = NEW_CTX_OFFSET_TS_8x8_FLAG as usize;
+    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
+    let iMbWidth = pCurDqLayer.iMbWidth as usize;
+
+    let iIdxA = if pNeighAvail.iLeftAvail != 0 {
+        *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy - 1) as usize
+    } else {
+        0
+    };
+    let iIdxB = if pNeighAvail.iTopAvail != 0 {
+        *pCurDqLayer
+            .grid
+            .transform_size8x8_flag
+            .get(iMbXy - iMbWidth) as usize
+    } else {
+        0
+    };
+    let ts_ctx: &mut [SWelsCabacCtx; 3] = (&mut ctxs[pBinCtx..pBinCtx + 3]).try_into().unwrap();
+    st.decode_bin_branchy(cabac_win, pos, &mut ts_ctx[iIdxA + iIdxB])
+        .map(|b| b != 0)
 }
 
 #[inline]
@@ -1308,245 +1251,229 @@ pub fn ParseTransformSize8x8FlagCabac(
     pNeighAvail: &SWelsNeighAvail,
     bTransformSize8x8Flag: &mut bool,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
-    let cabac_win = pCtx.rbsp;
-    let pBinCtx = NEW_CTX_OFFSET_TS_8x8_FLAG as usize;
-    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
-    let iMbWidth = pCurDqLayer.iMbWidth as usize;
-
-    let iIdxA = if pNeighAvail.iLeftAvail != 0 {
-        *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy - 1) as i32
-    } else {
-        0
-    };
-    let iIdxB = if pNeighAvail.iTopAvail != 0 {
-        *pCurDqLayer
-            .grid
-            .transform_size8x8_flag
-            .get(iMbXy - iMbWidth) as i32
-    } else {
-        0
-    };
-    let iCtxInc = iIdxA + iIdxB;
-
-    let err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + iCtxInc as usize],
-        &mut uiCode,
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let res = parse_transform_size_8x8_flag_with_st(
+        &mut st,
+        pCtx.rbsp,
+        &mut engine.pos,
+        &mut *pCtx.pCabacCtx,
+        pCurDqLayer,
+        pNeighAvail,
     );
-    if err != ERR_NONE {
-        return err;
+    st.store(engine);
+    match res {
+        Ok(flag) => {
+            *bTransformSize8x8Flag = flag;
+            ERR_NONE
+        }
+        Err(err) => err,
     }
-    *bTransformSize8x8Flag = uiCode != 0;
-    ERR_NONE
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn ParseSubMBTypeCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
     uiSubMbType: &mut u32,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
     let cabac_win = pCtx.rbsp;
-    let pBinCtx = NEW_CTX_OFFSET_SUBMB_TYPE as usize;
+    let base = NEW_CTX_OFFSET_SUBMB_TYPE as usize;
+    let sub_ctx: &mut [SWelsCabacCtx; 3] = (&mut pCtx.pCabacCtx[base..base + 3])
+        .try_into()
+        .unwrap();
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let pos = &mut engine.pos;
 
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
+    macro_rules! bin_br {
+        ($i:expr) => {
+            match st.decode_bin_branchy(cabac_win, pos, &mut sub_ctx[$i]) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
+                }
+            }
+        };
     }
-    if uiCode != 0 {
+
+    if bin_br!(0) != 0 {
         *uiSubMbType = 0;
-    } else {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 1],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode != 0 {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 2],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
+    } else if bin_br!(1) != 0 {
+        let b2 = match st.decode_bin(cabac_win, pos, &mut sub_ctx[2]) {
+            Ok(b) => b,
+            Err(err) => {
+                st.store(engine);
                 return err;
             }
-            *uiSubMbType = 3 - uiCode;
-        } else {
-            *uiSubMbType = 1;
-        }
+        };
+        *uiSubMbType = 3 - b2;
+    } else {
+        *uiSubMbType = 1;
     }
+    st.store(engine);
     ERR_NONE
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn ParseBSubMBTypeCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
     uiSubMbType: &mut u32,
 ) -> i32 {
-    let mut uiCode: u32 = 0;
     let cabac_win = pCtx.rbsp;
-    let pBinCtx = NEW_CTX_OFFSET_B_SUBMB_TYPE as usize;
+    let base = NEW_CTX_OFFSET_B_SUBMB_TYPE as usize;
+    let sub_ctx: &mut [SWelsCabacCtx; 4] = (&mut pCtx.pCabacCtx[base..base + 4])
+        .try_into()
+        .unwrap();
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let pos = &mut engine.pos;
 
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
+    macro_rules! bin_br {
+        ($i:expr) => {
+            match st.decode_bin_branchy(cabac_win, pos, &mut sub_ctx[$i]) {
+                Ok(b) => b,
+                Err(err) => {
+                    st.store(engine);
+                    return err;
+                }
+            }
+        };
     }
-    if uiCode == 0 {
+
+    if bin_br!(0) == 0 {
         *uiSubMbType = 0; // B_Direct_8x8
+        st.store(engine);
         return ERR_NONE;
     }
-
-    err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + 1],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-    if uiCode == 0 {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 3],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        *uiSubMbType = 1 + uiCode; // B_L0_8x8, B_L1_8x8
-        return ERR_NONE;
-    }
-
-    *uiSubMbType = 3;
-    err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + 2],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-    if uiCode != 0 {
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pBinCtx + 3],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode != 0 {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pBinCtx + 3],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
+    if bin_br!(1) == 0 {
+        let b = match st.decode_bin(cabac_win, pos, &mut sub_ctx[3]) {
+            Ok(b) => b,
+            Err(err) => {
+                st.store(engine);
                 return err;
             }
-            *uiSubMbType = 11 + uiCode; // B_L1_4x4, B_Bi_4x4
+        };
+        *uiSubMbType = 1 + b; // B_L0_8x8, B_L1_8x8
+        st.store(engine);
+        return ERR_NONE;
+    }
+    let mut val = 3u32;
+    let b2 = bin_br!(2);
+    let mut c3 = sub_ctx[3];
+    macro_rules! bin_c3 {
+        ($fn:ident) => {
+            match st.$fn(cabac_win, pos, &mut c3) {
+                Ok(b) => b,
+                Err(err) => {
+                    sub_ctx[3] = c3;
+                    st.store(engine);
+                    return err;
+                }
+            }
+        };
+    }
+    if b2 != 0 {
+        if bin_c3!(decode_bin_branchy) != 0 {
+            let b = bin_c3!(decode_bin);
+            sub_ctx[3] = c3;
+            st.store(engine);
+            *uiSubMbType = 11 + b; // B_L1_4x4, B_Bi_4x4
             return ERR_NONE;
         }
-        *uiSubMbType += 4;
+        val = 7;
     }
-
-    err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + 3],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-    *uiSubMbType += 2 * uiCode;
-
-    err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[pBinCtx + 3],
-        &mut uiCode,
-    );
-    if err != ERR_NONE {
-        return err;
-    }
-    *uiSubMbType += uiCode;
+    let hi = bin_c3!(decode_bin);
+    let lo = bin_c3!(decode_bin);
+    sub_ctx[3] = c3;
+    st.store(engine);
+    *uiSubMbType = val + (hi << 1) + lo;
     ERR_NONE
 }
 
 #[inline(always)]
+pub(crate) fn parse_intra_luma_mode_step(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    c0: &mut SWelsCabacCtx,
+    c1: &mut SWelsCabacCtx,
+) -> Result<i32, i32> {
+    if st.decode_bin_branchy(cabac_win, pos, c0)? == 1 {
+        return Ok(-1);
+    }
+    let b0 = st.decode_bin(cabac_win, pos, c1)?;
+    let b1 = st.decode_bin(cabac_win, pos, c1)?;
+    let b2 = st.decode_bin(cabac_win, pos, c1)?;
+    Ok((b0 | (b1 << 1) | (b2 << 2)) as i32)
+}
+
+#[inline(always)]
 pub fn ParseIntraPredModeLumaCabac(pCtx: &mut SliceCtx<'_>, iBinVal: &mut i32) -> i32 {
-    let cabac_win = pCtx.rbsp;
     let ctxs = &mut *pCtx.pCabacCtx;
+    let base = NEW_CTX_OFFSET_IPR as usize;
+    let mut c0 = ctxs[base];
+    let mut c1 = ctxs[base + 1];
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
-    let pos = &mut engine.pos;
     *iBinVal = 0;
-    let first = match st.decode_bin(cabac_win, pos, &mut ctxs[NEW_CTX_OFFSET_IPR as usize]) {
-        Ok(b) => b,
-        Err(err) => {
-            st.store(engine);
-            return err;
-        }
-    };
-    if first == 1 {
-        *iBinVal = -1;
-    } else {
-        let pCtx1 = (NEW_CTX_OFFSET_IPR + 1) as usize;
-        let mut c1 = ctxs[pCtx1];
-        let b0 = match st.decode_bin(cabac_win, pos, &mut c1) {
-            Ok(b) => b,
-            Err(err) => {
-                ctxs[pCtx1] = c1;
-                st.store(engine);
-                return err;
-            }
-        };
-        let b1 = match st.decode_bin(cabac_win, pos, &mut c1) {
-            Ok(b) => b,
-            Err(err) => {
-                ctxs[pCtx1] = c1;
-                st.store(engine);
-                return err;
-            }
-        };
-        let b2 = match st.decode_bin(cabac_win, pos, &mut c1) {
-            Ok(b) => b,
-            Err(err) => {
-                ctxs[pCtx1] = c1;
-                st.store(engine);
-                return err;
-            }
-        };
-        ctxs[pCtx1] = c1;
-        *iBinVal = (b0 | (b1 << 1) | (b2 << 2)) as i32;
-    }
+    let res = parse_intra_luma_mode_step(&mut st, pCtx.rbsp, &mut engine.pos, &mut c0, &mut c1);
+    ctxs[base] = c0;
+    ctxs[base + 1] = c1;
     st.store(engine);
-    ERR_NONE
+    match res {
+        Ok(v) => {
+            *iBinVal = v;
+            ERR_NONE
+        }
+        Err(err) => err,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn parse_intra_chroma_mode_with_st(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    pCurDqLayer: &DqLayerState,
+    pDec: &SPicture,
+    uiNeighAvail: u8,
+) -> Result<i32, i32> {
+    let pMbType = &pDec.pMbType;
+    let iLeftAvail = uiNeighAvail & 0x04;
+    let iTopAvail = uiNeighAvail & 0x01;
+    let iMbXy = pCurDqLayer.iMbXyIndex;
+
+    let iIdxB = if iTopAvail != 0 {
+        let top_idx = (iMbXy - pCurDqLayer.iMbWidth) as usize;
+        let mode = *pCurDqLayer.grid.chroma_pred_mode.get(top_idx);
+        (mode > 0 && mode <= 3 && *pMbType.get(top_idx) != MB_TYPE_INTRA_PCM) as usize
+    } else {
+        0
+    };
+    let iIdxA = if iLeftAvail != 0 {
+        let left_idx = (iMbXy - 1) as usize;
+        let mode = *pCurDqLayer.grid.chroma_pred_mode.get(left_idx);
+        (mode > 0 && mode <= 3 && *pMbType.get(left_idx) != MB_TYPE_INTRA_PCM) as usize
+    } else {
+        0
+    };
+    let base = NEW_CTX_OFFSET_CIPR as usize;
+    let cipr_ctx: &mut [SWelsCabacCtx; 4] = (&mut ctxs[base..base + 4]).try_into().unwrap();
+    if st.decode_bin_branchy(cabac_win, pos, &mut cipr_ctx[iIdxA + iIdxB])? == 0 {
+        return Ok(0);
+    }
+    let mut c3 = cipr_ctx[3];
+    let res = match st.decode_bin_branchy(cabac_win, pos, &mut c3) {
+        Ok(0) => Ok(1),
+        Ok(_) => st.decode_bin(cabac_win, pos, &mut c3).map(|b2| (2 + b2) as i32),
+        Err(err) => Err(err),
+    };
+    cipr_ctx[3] = c3;
+    res
 }
 
 #[inline]
@@ -1557,79 +1484,26 @@ pub fn ParseIntraPredModeChromaCabac(
     uiNeighAvail: u8,
     iBinVal: &mut i32,
 ) -> i32 {
-    let cabac_win = pCtx.rbsp;
-    let mut uiCode: u32 = 0;
-    let pMbType = &pDec.pMbType;
-    let iLeftAvail = uiNeighAvail & 0x04;
-    let iTopAvail = uiNeighAvail & 0x01;
-    let iMbXy = pCurDqLayer.iMbXyIndex;
-
     *iBinVal = 0;
-
-    let iIdxB = if iTopAvail != 0 {
-        let top_idx = (iMbXy - pCurDqLayer.iMbWidth) as usize;
-        let mode = *pCurDqLayer.grid.chroma_pred_mode.get(top_idx);
-        (mode > 0 && mode <= 3 && *pMbType.get(top_idx) != MB_TYPE_INTRA_PCM) as i32
-    } else {
-        0
-    };
-    let iIdxA = if iLeftAvail != 0 {
-        let left_idx = (iMbXy - 1) as usize;
-        let mode = *pCurDqLayer.grid.chroma_pred_mode.get(left_idx);
-        (mode > 0 && mode <= 3 && *pMbType.get(left_idx) != MB_TYPE_INTRA_PCM) as i32
-    } else {
-        0
-    };
-    let iCtxInc = iIdxA + iIdxB;
-
-    let mut err = DecodeBinCabac(
-        cabac_win,
-        &mut *pCtx.sCabacDecEngine,
-        &mut pCtx.pCabacCtx[(NEW_CTX_OFFSET_CIPR + iCtxInc) as usize],
-        &mut uiCode,
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let res = parse_intra_chroma_mode_with_st(
+        &mut st,
+        pCtx.rbsp,
+        &mut engine.pos,
+        &mut *pCtx.pCabacCtx,
+        pCurDqLayer,
+        pDec,
+        uiNeighAvail,
     );
-    if err != ERR_NONE {
-        return err;
+    st.store(engine);
+    match res {
+        Ok(v) => {
+            *iBinVal = v;
+            ERR_NONE
+        }
+        Err(err) => err,
     }
-    *iBinVal = uiCode as i32;
-
-    if *iBinVal != 0 {
-        let mut iSym: u32 = 0;
-        err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[(NEW_CTX_OFFSET_CIPR + 3) as usize],
-            &mut iSym,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if iSym == 0 {
-            *iBinVal = (iSym + 1) as i32;
-            return ERR_NONE;
-        }
-        iSym = 0;
-        loop {
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[(NEW_CTX_OFFSET_CIPR + 3) as usize],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            iSym += 1;
-            if uiCode == 0 || iSym >= 1 {
-                break;
-            }
-        }
-        if uiCode != 0 && iSym == 1 {
-            iSym += 1;
-        }
-        *iBinVal = (iSym + 1) as i32;
-    }
-    ERR_NONE
 }
 
 // ============================================================================
@@ -1763,7 +1637,7 @@ fn parse_ref_idx_cabac_slow(
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
     let pos = &mut engine.pos;
-    let first = match st.decode_bin(cabac_win, pos, &mut ctxs[(NEW_CTX_OFFSET_REF_NO + iCtxInc) as usize]) {
+    let first = match st.decode_bin_branchy(cabac_win, pos, &mut ctxs[(NEW_CTX_OFFSET_REF_NO + iCtxInc) as usize]) {
         Ok(b) => b,
         Err(err) => {
             st.store(engine);
@@ -1867,17 +1741,20 @@ fn parse_mvd_pair_cabac(
     pMvd: &mut [i16; 2],
 ) -> i32 {
     *pMvd = [0, 0];
-    let cache_idx = g_kuiCache30ScanIdx[index as usize] as usize;
-    let ref_row = &pRefIndex[iListIdx];
-    let mvd_row = &pMvdCache[iListIdx];
+    let cache_idx = g_kuiCache30ScanIdx[(index as usize) & 15] as usize;
+    let top = cache_idx.wrapping_sub(6);
+    assert!(top < 24);
+    let list = iListIdx & 1;
+    let ref_row = &pRefIndex[list];
+    let mvd_row = &pMvdCache[list];
     let (mut sum_x, mut sum_y) = (0i32, 0i32);
-    if ref_row[cache_idx - 6] >= 0 {
-        let m = mvd_row[cache_idx - 6];
+    if ref_row[top] >= 0 {
+        let m = mvd_row[top];
         sum_x = (m[0] as i32).abs();
         sum_y = (m[1] as i32).abs();
     }
-    if ref_row[cache_idx - 1] >= 0 {
-        let m = mvd_row[cache_idx - 1];
+    if ref_row[top + 5] >= 0 {
+        let m = mvd_row[top + 5];
         sum_x += (m[0] as i32).abs();
         sum_y += (m[1] as i32).abs();
     }
@@ -2998,15 +2875,40 @@ pub fn ParseInterBMotionInfoCabac(
 // ============================================================================
 
 #[inline]
+#[allow(dead_code)]
 pub fn ParseCbpInfoCabac(
     pCtx: &mut SliceCtx<'_>,
     pNeighAvail: &SWelsNeighAvail,
     uiCbp: &mut u32,
 ) -> i32 {
-    let cabac_win = pCtx.rbsp;
     let is_mono = pCtx
         .active_sps()
         .is_some_and(|sps| sps.uiChromaFormatIdc == 0);
+    let engine = &mut *pCtx.sCabacDecEngine;
+    let mut st = CabacState::load(engine);
+    let res = parse_cbp_info_cabac_with_st(
+        &mut st,
+        pCtx.rbsp,
+        &mut engine.pos,
+        &mut *pCtx.pCabacCtx,
+        pNeighAvail,
+        is_mono,
+        uiCbp,
+    );
+    st.store(engine);
+    res
+}
+
+#[inline]
+pub(crate) fn parse_cbp_info_cabac_with_st(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    pNeighAvail: &SWelsNeighAvail,
+    is_mono: bool,
+    uiCbp: &mut u32,
+) -> i32 {
     let top_avail = pNeighAvail.iTopAvail != 0;
     let left_avail = pNeighAvail.iLeftAvail != 0;
     let top_pcm = pNeighAvail.iTopType == MB_TYPE_INTRA_PCM;
@@ -3021,9 +2923,7 @@ pub fn ParseCbpInfoCabac(
     let a_left1 = left_non_pcm & ((!left_cbp >> 3) & 1);
 
     let cbp_base = NEW_CTX_OFFSET_CBP as usize;
-    let cbp_ctx: &mut [SWelsCabacCtx; 12] = (&mut pCtx.pCabacCtx[cbp_base..cbp_base + 12])
-        .try_into()
-        .unwrap();
+    let cbp_ctx: &mut [SWelsCabacCtx; 12] = (&mut ctxs[cbp_base..cbp_base + 12]).try_into().unwrap();
     // Keep the 4 luma CBP contexts packed in one `u32` so repeated reads of `cbp_ctx[3]`
     // (all-zero CBP) or `cbp_ctx[0]` across `b0..b3` stay in a register without STLF stalls.
     let mut luma_ctx = u32::from_le_bytes([
@@ -3032,9 +2932,6 @@ pub fn ParseCbpInfoCabac(
         cbp_ctx[2].to_u8(),
         cbp_ctx[3].to_u8(),
     ]);
-    let engine = &mut *pCtx.sCabacDecEngine;
-    let mut st = CabacState::load(engine);
-    let pos = &mut engine.pos;
     macro_rules! cbp_luma_bin {
         ($idx:expr) => {{
             let sh = (($idx) & 3) * 8;
@@ -3052,7 +2949,6 @@ pub fn ParseCbpInfoCabac(
                     cbp_ctx[1] = SWelsCabacCtx::from_u8(bytes[1]);
                     cbp_ctx[2] = SWelsCabacCtx::from_u8(bytes[2]);
                     cbp_ctx[3] = SWelsCabacCtx::from_u8(bytes[3]);
-                    st.store(engine);
                     return err;
                 }
             }
@@ -3075,12 +2971,13 @@ pub fn ParseCbpInfoCabac(
         let left_c = left_cbp >> 4;
         let i_idx_b = (top_avail && (top_pcm || top_c != 0)) as usize;
         let i_idx_a = (left_avail && (left_pcm || left_c != 0)) as usize;
-        let b4 = match st.decode_bin_branchy(cabac_win, pos, &mut cbp_ctx[CTX_NUM_CBP as usize + i_idx_a + (i_idx_b << 1)]) {
+        let b4 = match st.decode_bin_branchy(
+            cabac_win,
+            pos,
+            &mut cbp_ctx[CTX_NUM_CBP as usize + i_idx_a + (i_idx_b << 1)],
+        ) {
             Ok(b) => b,
-            Err(err) => {
-                st.store(engine);
-                return err;
-            }
+            Err(err) => return err,
         };
         if b4 != 0 {
             let i_idx_b = (top_avail && (top_pcm || top_c == 2)) as usize;
@@ -3091,58 +2988,64 @@ pub fn ParseCbpInfoCabac(
                 &mut cbp_ctx[2 * CTX_NUM_CBP as usize + i_idx_a + (i_idx_b << 1)],
             ) {
                 Ok(b) => b,
-                Err(err) => {
-                    st.store(engine);
-                    return err;
-                }
+                Err(err) => return err,
             };
             *uiCbp = cbp + (1 << (4 + b5));
         }
     }
-    st.store(engine);
     ERR_NONE
 }
 
+#[inline(always)]
+pub(crate) fn parse_delta_qp_with_st(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    last_delta_qp: &mut i32,
+) -> Result<i32, i32> {
+    let pBinCtx = NEW_CTX_OFFSET_DELTA_QP as usize;
+    let iCtxInc = (*last_delta_qp != 0) as usize;
+    let first = st.decode_bin_branchy(cabac_win, pos, &mut ctxs[pBinCtx + iCtxInc])?;
+    let delta = if first != 0 {
+        let code = st.decode_unary_bin(cabac_win, pos, &mut ctxs[pBinCtx + 2..pBinCtx + 4], 1)? + 1;
+        let mag = ((code + 1) >> 1) as i32;
+        if (code & 1) == 0 { -mag } else { mag }
+    } else {
+        0
+    };
+    *last_delta_qp = delta;
+    Ok(delta)
+}
+
+#[cfg(feature = "bench-internals")]
 #[inline]
 pub fn ParseDeltaQpCabac(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     iQpDelta: &mut i32,
 ) -> i32 {
-    let cabac_win = pCtx.rbsp;
     let pCurrSlice = &mut pCurDqLayer.sLayerInfo.sSliceInLayer;
-    let pBinCtx = NEW_CTX_OFFSET_DELTA_QP as usize;
-    let iCtxInc = (pCurrSlice.iLastDeltaQp != 0) as usize;
-    let ctxs = &mut *pCtx.pCabacCtx;
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
-    let pos = &mut engine.pos;
-    let first = match st.decode_bin_branchy(cabac_win, pos, &mut ctxs[pBinCtx + iCtxInc]) {
-        Ok(b) => b,
-        Err(err) => {
-            st.store(engine);
-            *iQpDelta = 0;
-            return err;
-        }
-    };
-    let delta = if first != 0 {
-        let code = match st.decode_unary_bin(cabac_win, pos, &mut ctxs[pBinCtx + 2..pBinCtx + 4], 1) {
-            Ok(v) => v + 1,
-            Err(err) => {
-                st.store(engine);
-                *iQpDelta = 0;
-                return err;
-            }
-        };
-        let mag = ((code + 1) >> 1) as i32;
-        if (code & 1) == 0 { -mag } else { mag }
-    } else {
-        0
-    };
+    let res = parse_delta_qp_with_st(
+        &mut st,
+        pCtx.rbsp,
+        &mut engine.pos,
+        &mut *pCtx.pCabacCtx,
+        &mut pCurrSlice.iLastDeltaQp,
+    );
     st.store(engine);
-    *iQpDelta = delta;
-    pCurrSlice.iLastDeltaQp = delta;
-    ERR_NONE
+    match res {
+        Ok(delta) => {
+            *iQpDelta = delta;
+            ERR_NONE
+        }
+        Err(err) => {
+            *iQpDelta = 0;
+            err
+        }
+    }
 }
 
 /// `mb_type` is `(*pDec).pMbType`, the picture's family, not `grid.mb_type`: the
@@ -3169,6 +3072,12 @@ const _: () = {
     assert!(g_kBlockCat2CtxOffsetLast[CHROMA_DC_V as usize] == 44);
     assert!(g_kBlockCat2CtxOffsetOne[CHROMA_DC_U as usize] == 30);
     assert!(g_kBlockCat2CtxOffsetOne[CHROMA_DC_V as usize] == 30);
+    assert!(g_kuiDequantCoeff.len() == 52);
+    assert!(g_kMaxPos[CHROMA_AC_U as usize] == g_kMaxPos[CHROMA_AC_V as usize]);
+    assert!(g_kBlockCat2CtxOffsetCBF[CHROMA_AC_U as usize] == g_kBlockCat2CtxOffsetCBF[CHROMA_AC_V as usize]);
+    assert!(g_kBlockCat2CtxOffsetMap[CHROMA_AC_U as usize] == g_kBlockCat2CtxOffsetMap[CHROMA_AC_V as usize]);
+    assert!(g_kBlockCat2CtxOffsetLast[CHROMA_AC_U as usize] == g_kBlockCat2CtxOffsetLast[CHROMA_AC_V as usize]);
+    assert!(g_kBlockCat2CtxOffsetOne[CHROMA_AC_U as usize] == g_kBlockCat2CtxOffsetOne[CHROMA_AC_V as usize]);
     let mut r = 1;
     while r <= 10 {
         if r != LUMA_DC_AC_8 as usize {
@@ -3770,7 +3679,7 @@ fn parse_residual_block_cabac_ac_nonzero(
         let last_ctx = &mut last_region[last_off..last_off + i1];
         let mut reached_end = true;
         for (i, (mc, lc)) in map_ctx.iter_mut().zip(last_ctx.iter_mut()).enumerate() {
-            let sig = match st.decode_bin(cabac_win, pos, mc) {
+            let sig = match st.decode_bin_branchy(cabac_win, pos, mc) {
                 Ok(b) => b,
                 Err(err) => {
                     st.store(engine);
@@ -3779,7 +3688,7 @@ fn parse_residual_block_cabac_ac_nonzero(
             };
             if sig != 0 {
                 sig_mask |= 1u32 << i;
-                let last = match st.decode_bin(cabac_win, pos, lc) {
+                let last = match st.decode_bin_branchy(cabac_win, pos, lc) {
                     Ok(b) => b,
                     Err(err) => {
                         st.store(engine);
@@ -4067,7 +3976,7 @@ pub fn ParseResidualBlockCabac(
         NEW_CTX_OFFSET_CBF as usize + g_kBlockCat2CtxOffsetCBF[iResProp as usize] as usize + n_a + (n_b << 1);
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
-    let res = st.decode_bin(pCtx.rbsp, &mut engine.pos, &mut pCtx.pCabacCtx[ctx_offset]);
+    let res = st.decode_bin_branchy(pCtx.rbsp, &mut engine.pos, &mut pCtx.pCabacCtx[ctx_offset]);
     st.store(engine);
     let ui_cbp_bit = match res {
         Ok(b) => b,
@@ -4215,13 +4124,14 @@ pub(crate) fn ParseResidualBlocksCabacAc(
         || (pNeighAvail.iLeftAvail != 0 && pNeighAvail.iLeftType == MB_TYPE_INTRA_PCM);
     let is_dc = iResProp == I16_LUMA_DC || iResProp == CHROMA_DC_U || iResProp == CHROMA_DC_V;
 
+    let use_scaling = pCtx.bUseScalingList;
     if is_dc
         || any_pcm
-        || pCtx.bUseScalingList
         || res == 0
         || res > 10
         || res == LUMA_DC_AC_8 as usize
         || (uiQp as usize) >= g_kuiDequantCoeff.len()
+        || (use_scaling && (iMbResProperty as usize) >= pCtx.pDequant_coeff_buffer4x4.len())
         || base_idx + num_quads * 4 > 24
         || coeffs.len() < num_quads * 64
     {
@@ -4268,17 +4178,125 @@ pub(crate) fn ParseResidualBlocksCabacAc(
     }
 
     let is_intra = IS_INTRA(curr_mb_type) as usize;
-    let default_dequant = &g_kuiDequantCoeff[uiQp as usize];
+    if use_scaling {
+        return parse_residual_blocks_cabac_ac_scaled(
+            pNonZeroCountCache,
+            base_idx,
+            num_quads,
+            quad_mask,
+            zero_active_quads,
+            res,
+            i1,
+            is_intra,
+            pScanTable,
+            coeffs,
+            &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize],
+            pCtx.rbsp,
+            &mut *pCtx.pCabacCtx,
+            &mut *pCtx.sCabacDecEngine,
+        );
+    }
+    parse_residual_blocks_cabac_ac_impl::<false>(
+        pNonZeroCountCache,
+        base_idx,
+        num_quads,
+        quad_mask,
+        zero_active_quads,
+        res,
+        i1,
+        is_intra,
+        pScanTable,
+        coeffs,
+        &g_kuiDequantCoeff[uiQp as usize],
+        &[0u32; 16],
+        pCtx.rbsp,
+        &mut *pCtx.pCabacCtx,
+        &mut *pCtx.sCabacDecEngine,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_ac_scaled(
+    pNonZeroCountCache: &mut [u8; 48],
+    base_idx: usize,
+    num_quads: usize,
+    quad_mask: u8,
+    zero_active_quads: bool,
+    res: usize,
+    i1: usize,
+    is_intra: usize,
+    pScanTable: &[u8],
+    coeffs: &mut [i16],
+    custom_dequant: &[u32; 16],
+    cabac_win: &[u8],
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
+) -> i32 {
+    let i1 = i1.min(15);
+    assert!(
+        (1..=10).contains(&res)
+            && res != LUMA_DC_AC_8 as usize
+            && base_idx + num_quads * 4 <= 24
+            && coeffs.len() >= num_quads * 64
+            && pScanTable.len() > i1
+    );
+    parse_residual_blocks_cabac_ac_impl::<true>(
+        pNonZeroCountCache,
+        base_idx,
+        num_quads,
+        quad_mask,
+        zero_active_quads,
+        res,
+        i1,
+        is_intra,
+        pScanTable,
+        coeffs,
+        &[0u16; 8],
+        custom_dequant,
+        cabac_win,
+        ctxs,
+        engine,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
+    pNonZeroCountCache: &mut [u8; 48],
+    base_idx: usize,
+    num_quads: usize,
+    quad_mask: u8,
+    zero_active_quads: bool,
+    res: usize,
+    i1: usize,
+    is_intra: usize,
+    pScanTable: &[u8],
+    coeffs: &mut [i16],
+    default_dequant: &[u16; 8],
+    custom_dequant: &[u32; 16],
+    cabac_win: &[u8],
+    ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
+    engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
+) -> i32 {
     let mut scan16 = [0u8; 16];
-    scan16[..=i1].copy_from_slice(&pScanTable[..=i1]);
+    let mut scan_mul = [0u32; 16];
+    let mut custom_scan = [0u32; 16];
+    for k in 0..=i1 {
+        let s = (pScanTable[k] & 15) as usize;
+        if SCALED {
+            scan16[k] = s as u8;
+            custom_scan[k] = custom_dequant[s];
+        } else {
+            scan_mul[k] = ((s as u32) << 16) | (default_dequant[s & 0x07] as u32);
+        }
+    }
     let cbf_off = NEW_CTX_OFFSET_CBF as usize + g_kBlockCat2CtxOffsetCBF[res] as usize;
     let map_off = g_kBlockCat2CtxOffsetMap[res] as usize;
     let last_off = g_kBlockCat2CtxOffsetLast[res] as usize;
     let one_off = g_kBlockCat2CtxOffsetOne[res] as usize;
     let max_c2 = (g_kMaxC2[res] as usize).min(4);
 
-    let cabac_win = pCtx.rbsp;
-    let ctxs = &mut *pCtx.pCabacCtx;
     let (cbf_region, rest) = ctxs.split_at_mut(NEW_CTX_OFFSET_MAP as usize);
     let (map_region, rest) = rest.split_at_mut((NEW_CTX_OFFSET_LAST - NEW_CTX_OFFSET_MAP) as usize);
     let (last_region, rest) = rest.split_at_mut((NEW_CTX_OFFSET_ONE - NEW_CTX_OFFSET_LAST) as usize);
@@ -4289,7 +4307,6 @@ pub(crate) fn ParseResidualBlocksCabacAc(
     let one_ctx: &mut [SWelsCabacCtx; 5] = one_slice.try_into().unwrap();
     let abs_ctx: &mut [SWelsCabacCtx; 5] = abs_slice.try_into().unwrap();
 
-    let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
     let pos = &mut engine.pos;
 
@@ -4405,9 +4422,16 @@ pub(crate) fn ParseResidualBlocksCabacAc(
                 if sign != 0 {
                     sig_val = -sig_val;
                 }
-                let scan_idx = (scan16[j] & 15) as usize;
-                let mul = default_dequant[scan_idx & 0x07] as i32;
-                coeff[scan_idx] = sig_val.wrapping_mul(mul) as i16;
+                if SCALED {
+                    let scan_idx = (scan16[j] & 15) as usize;
+                    let mul = custom_scan[j] as i64;
+                    coeff[scan_idx] = (((sig_val as i64 * mul) + 8) >> 4) as i16;
+                } else {
+                    let packed = scan_mul[j];
+                    let scan_idx = ((packed >> 16) & 15) as usize;
+                    let mul = (packed as u16) as i32;
+                    coeff[scan_idx] = sig_val.wrapping_mul(mul) as i16;
+                }
             }
             pNonZeroCountCache[cur_nzc_idx] = count;
         }

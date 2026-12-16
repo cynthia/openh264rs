@@ -149,10 +149,19 @@ fn apply_p0q0_lt4_u8(
     *q0 = _mm_adds_epu8(_mm_subs_epu8(q0v, pos), neg);
 }
 
+macro_rules! is_all_zero_u8 {
+    (sse2, $v:expr) => {
+        _mm_movemask_epi8($v) == 0
+    };
+    (avx2, $v:expr) => {
+        _mm_testz_si128($v, $v) != 0
+    };
+}
+
 /// Applies the exact H.264 bS < 4 luma filter across 16 lanes in pure 8-bit SSE2.
 /// Expanded inline so `p2`/`q2` loads stay deferred until `active_bits != 0`.
 macro_rules! deblock_luma_lt4_vec {
-    ($p2:expr, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:expr, $alpha:expr, $beta:expr, $tc_w:expr) => {{
+    ($zmode:ident, $p2:expr, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:expr, $alpha:expr, $beta:expr, $tc_w:expr) => {{
         let (alpha, beta, tc_w) = ($alpha, $beta, $tc_w);
         let zero = _mm_setzero_si128();
         let tc_bytes = _mm_cvtsi32_si128(tc_w as i32);
@@ -163,7 +172,7 @@ macro_rules! deblock_luma_lt4_vec {
         let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
         let pass = edge_filter_mask_u8($p1, $p0, $q0, $q1, a_thr, b_thr, zero);
         let active = _mm_andnot_si128(tc_sign, pass);
-        if _mm_movemask_epi8(active) == 0 {
+        if is_all_zero_u8!($zmode, active) {
             false
         } else {
             let (p2, q2) = ($p2, $q2);
@@ -210,7 +219,7 @@ macro_rules! deblock_luma_lt4_vec {
 /// Applies the exact H.264 bS == 4 luma filter across 16 lanes in pure 8-bit SSE2.
 /// Expanded inline so `p3`/`q3` loads stay deferred until `pass != 0`.
 macro_rules! deblock_luma_eq4_vec {
-    ($p3:expr, $p2:ident, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:ident, $q3:expr, $alpha:expr, $beta:expr) => {{
+    ($zmode:ident, $p3:expr, $p2:ident, $p1:ident, $p0:ident, $q0:ident, $q1:ident, $q2:ident, $q3:expr, $alpha:expr, $beta:expr) => {{
         let (alpha, beta) = ($alpha, $beta);
         let zero = _mm_setzero_si128();
         let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
@@ -222,7 +231,7 @@ macro_rules! deblock_luma_eq4_vec {
             b_thr,
         );
         let pass = _mm_cmpeq_epi8(_mm_or_si128(fail_a, fail_b), zero);
-        if _mm_movemask_epi8(pass) == 0 {
+        if is_all_zero_u8!($zmode, pass) {
             false
         } else {
             let (p3, q3) = ($p3, $q3);
@@ -407,6 +416,7 @@ macro_rules! transpose_16x8_u8 {
 /// and Cr row `i` in dword 1 (bytes 4..7).
 /// Output: `(t0, t1, t2, t3)`, where each register `tj` contains column `j` across all 8 rows
 /// of Cb in the lower 8 bytes, and all 8 rows of Cr in the upper 8 bytes.
+#[cfg(test)]
 #[target_feature(enable = "sse2")]
 #[inline]
 fn transpose_chroma_4x8_u8(
@@ -452,33 +462,31 @@ fn transpose_chroma_4x8_u8(
 
 #[target_feature(enable = "sse2")]
 #[inline]
-fn load_16x8_rows<R: BlockRows>(
-    s: &R,
-) -> (
-    __m128i,
-    __m128i,
-    __m128i,
-    __m128i,
-    __m128i,
-    __m128i,
-    __m128i,
-    __m128i,
-) {
+fn pack_luma_quad_4x8(r0: [u8; 8], r1: [u8; 8], r2: [u8; 8], r3: [u8; 8]) -> (__m128i, __m128i) {
+    let t0 = _mm_unpacklo_epi8(
+        _mm_cvtsi64_si128(i64::from_ne_bytes(r0)),
+        _mm_cvtsi64_si128(i64::from_ne_bytes(r1)),
+    );
+    let t1 = _mm_unpacklo_epi8(
+        _mm_cvtsi64_si128(i64::from_ne_bytes(r2)),
+        _mm_cvtsi64_si128(i64::from_ne_bytes(r3)),
+    );
+    (_mm_unpacklo_epi16(t0, t1), _mm_unpackhi_epi16(t0, t1))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn load_16x8_quads<R: BlockRows>(s: &R) -> [__m128i; 8] {
     let ([q0, q1, q2, q3], st) = s.all_4_quads::<8>();
     let (a0, a1, a2, a3) = R::read_quad::<8>(q0, st);
+    let (w0, w1) = pack_luma_quad_4x8(a0, a1, a2, a3);
     let (a4, a5, a6, a7) = R::read_quad::<8>(q1, st);
+    let (w2, w3) = pack_luma_quad_4x8(a4, a5, a6, a7);
     let (b0, b1, b2, b3) = R::read_quad::<8>(q2, st);
+    let (v0, v1) = pack_luma_quad_4x8(b0, b1, b2, b3);
     let (b4, b5, b6, b7) = R::read_quad::<8>(q3, st);
-    (
-        _mm_set_epi64x(i64::from_ne_bytes(b0), i64::from_ne_bytes(a0)),
-        _mm_set_epi64x(i64::from_ne_bytes(b1), i64::from_ne_bytes(a1)),
-        _mm_set_epi64x(i64::from_ne_bytes(b2), i64::from_ne_bytes(a2)),
-        _mm_set_epi64x(i64::from_ne_bytes(b3), i64::from_ne_bytes(a3)),
-        _mm_set_epi64x(i64::from_ne_bytes(b4), i64::from_ne_bytes(a4)),
-        _mm_set_epi64x(i64::from_ne_bytes(b5), i64::from_ne_bytes(a5)),
-        _mm_set_epi64x(i64::from_ne_bytes(b6), i64::from_ne_bytes(a6)),
-        _mm_set_epi64x(i64::from_ne_bytes(b7), i64::from_ne_bytes(a7)),
-    )
+    let (v2, v3) = pack_luma_quad_4x8(b4, b5, b6, b7);
+    [w0, w1, w2, w3, v0, v1, v2, v3]
 }
 
 #[target_feature(enable = "sse2")]
@@ -506,56 +514,63 @@ fn store_chroma_2x8(s: &mut PlaneSpanMut<'_>, lo: u64, hi: u64) {
 
 #[target_feature(enable = "sse2")]
 #[inline]
+fn load_chroma_plane_4x8<R: BlockRows>(s: &R) -> (__m128i, __m128i) {
+    let ([q0, q1], st) = s.all_2_quads::<4>();
+    let (r0, r1, r2, r3) = R::read_quad::<4>(q0, st);
+    let a0 = _mm_unpacklo_epi8(
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r0)),
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r1)),
+    );
+    let a1 = _mm_unpacklo_epi8(
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r2)),
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r3)),
+    );
+    let lo = _mm_unpacklo_epi16(a0, a1);
+    let (r4, r5, r6, r7) = R::read_quad::<4>(q1, st);
+    let a2 = _mm_unpacklo_epi8(
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r4)),
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r5)),
+    );
+    let a3 = _mm_unpacklo_epi8(
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r6)),
+        _mm_cvtsi32_si128(i32::from_ne_bytes(r7)),
+    );
+    let hi = _mm_unpacklo_epi16(a2, a3);
+    (_mm_unpacklo_epi32(lo, hi), _mm_unpackhi_epi32(lo, hi))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
 fn load_chroma_4x8_transposed<R1: BlockRows, R2: BlockRows>(
     sb: &R1,
     sr: &R2,
 ) -> (__m128i, __m128i, __m128i, __m128i) {
-    let ([qb0, qb1], stb) = sb.all_2_quads::<4>();
-    let ([qr0, qr1], str_) = sr.all_2_quads::<4>();
-    let (b0, b1, b2, b3) = R1::read_quad::<4>(qb0, stb);
-    let (b4, b5, b6, b7) = R1::read_quad::<4>(qb1, stb);
-    let (r0, r1, r2, r3) = R2::read_quad::<4>(qr0, str_);
-    let (r4, r5, r6, r7) = R2::read_quad::<4>(qr1, str_);
-    let pair = |cb: [u8; 4], cr: [u8; 4]| {
-        _mm_unpacklo_epi32(
-            _mm_cvtsi32_si128(i32::from_ne_bytes(cb)),
-            _mm_cvtsi32_si128(i32::from_ne_bytes(cr)),
-        )
-    };
-    transpose_chroma_4x8_u8(
-        pair(b0, r0),
-        pair(b1, r1),
-        pair(b2, r2),
-        pair(b3, r3),
-        pair(b4, r4),
-        pair(b5, r5),
-        pair(b6, r6),
-        pair(b7, r7),
+    let (cb01, cb23) = load_chroma_plane_4x8(sb);
+    let (cr01, cr23) = load_chroma_plane_4x8(sr);
+    (
+        _mm_unpacklo_epi64(cb01, cr01),
+        _mm_unpackhi_epi64(cb01, cr01),
+        _mm_unpacklo_epi64(cb23, cr23),
+        _mm_unpackhi_epi64(cb23, cr23),
     )
 }
 
 #[target_feature(enable = "sse2")]
 #[inline]
 fn load_chroma42_4x8_transposed<R: BlockRows>(s: &R) -> (__m128i, __m128i, __m128i, __m128i) {
-    let ([q0, q1], st) = s.all_2_quads::<4>();
-    let (r0, r1, r2, r3) = R::read_quad::<4>(q0, st);
-    let (r4, r5, r6, r7) = R::read_quad::<4>(q1, st);
-    let one = |b: [u8; 4]| _mm_cvtsi32_si128(i32::from_ne_bytes(b));
-    transpose_chroma_4x8_u8(
-        one(r0),
-        one(r1),
-        one(r2),
-        one(r3),
-        one(r4),
-        one(r5),
-        one(r6),
-        one(r7),
+    let (c01, c23) = load_chroma_plane_4x8(s);
+    let z = _mm_setzero_si128();
+    (
+        _mm_unpacklo_epi64(c01, z),
+        _mm_unpackhi_epi64(c01, z),
+        _mm_unpacklo_epi64(c23, z),
+        _mm_unpackhi_epi64(c23, z),
     )
 }
 
 macro_rules! define_deblock_dir_set {
     (
-        $feat:tt, $tok:ty,
+        $feat:tt, $zmode:ident, $tok:ty,
         $lh:ident, $lv:ident,
         $eh:ident, $ev:ident,
         $clh:ident, $clv:ident,
@@ -577,6 +592,7 @@ macro_rules! define_deblock_dir_set {
                 let mut q0 = ld16(&sr.row::<16>(3, 0));
                 let mut q1 = ld16(&sr.row::<16>(4, 0));
                 if deblock_luma_lt4_vec!(
+                    $zmode,
                     ld16(&sr.row::<16>(0, 0)),
                     p1,
                     p0,
@@ -603,11 +619,28 @@ macro_rules! define_deblock_dir_set {
                 _token: $tok,
             ) {
                 let mut s = pix.span_mut::<8, 16>(0, -4);
-                let (r0, r1, r2, r3, r4, r5, r6, r7) = load_16x8_rows(&s.as_ref());
-                let (_c0, c1, mut c2, mut c3, mut c4, mut c5, c6, _c7) =
-                    transpose_16x8_u8!(r0, r1, r2, r3, r4, r5, r6, r7);
+                let [w0, w1, w2, w3, v0, v1, v2, v3] = load_16x8_quads(&s.as_ref());
+                let d1 = _mm_unpackhi_epi32(w0, w2);
+                let e1 = _mm_unpackhi_epi32(v0, v2);
+                let d2 = _mm_unpacklo_epi32(w1, w3);
+                let e2 = _mm_unpacklo_epi32(v1, v3);
+                let mut c2 = _mm_unpacklo_epi64(d1, e1);
+                let mut c3 = _mm_unpackhi_epi64(d1, e1);
+                let mut c4 = _mm_unpacklo_epi64(d2, e2);
+                let mut c5 = _mm_unpackhi_epi64(d2, e2);
 
-                if deblock_luma_lt4_vec!(c1, c2, c3, c4, c5, c6, alpha, beta, tc_w) {
+                if deblock_luma_lt4_vec!(
+                    $zmode,
+                    _mm_unpackhi_epi64(_mm_unpacklo_epi32(w0, w2), _mm_unpacklo_epi32(v0, v2)),
+                    c2,
+                    c3,
+                    c4,
+                    c5,
+                    _mm_unpacklo_epi64(_mm_unpackhi_epi32(w1, w3), _mm_unpackhi_epi32(v1, v3)),
+                    alpha,
+                    beta,
+                    tc_w
+                ) {
                     let a0 = _mm_unpacklo_epi8(c2, c3);
                     let a1 = _mm_unpackhi_epi8(c2, c3);
                     let b0 = _mm_unpacklo_epi8(c4, c5);
@@ -631,6 +664,7 @@ macro_rules! define_deblock_dir_set {
                 let mut q1 = ld16(&sr.row::<16>(5, 0));
                 let mut q2 = ld16(&sr.row::<16>(6, 0));
                 if deblock_luma_eq4_vec!(
+                    $zmode,
                     ld16(&sr.row::<16>(0, 0)),
                     p2,
                     p1,
@@ -654,11 +688,25 @@ macro_rules! define_deblock_dir_set {
             #[target_feature(enable = $feat)]
             fn $ev(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, _token: $tok) {
                 let mut s = pix.span_mut::<8, 16>(0, -4);
-                let (r0, r1, r2, r3, r4, r5, r6, r7) = load_16x8_rows(&s.as_ref());
-                let (c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, c7) =
-                    transpose_16x8_u8!(r0, r1, r2, r3, r4, r5, r6, r7);
+                let [w0, w1, w2, w3, v0, v1, v2, v3] = load_16x8_quads(&s.as_ref());
+                let d0 = _mm_unpacklo_epi32(w0, w2);
+                let e0 = _mm_unpacklo_epi32(v0, v2);
+                let d1 = _mm_unpackhi_epi32(w0, w2);
+                let e1 = _mm_unpackhi_epi32(v0, v2);
+                let d2 = _mm_unpacklo_epi32(w1, w3);
+                let e2 = _mm_unpacklo_epi32(v1, v3);
+                let d3 = _mm_unpackhi_epi32(w1, w3);
+                let e3 = _mm_unpackhi_epi32(v1, v3);
+                let c0 = _mm_unpacklo_epi64(d0, e0);
+                let mut c1 = _mm_unpackhi_epi64(d0, e0);
+                let mut c2 = _mm_unpacklo_epi64(d1, e1);
+                let mut c3 = _mm_unpackhi_epi64(d1, e1);
+                let mut c4 = _mm_unpacklo_epi64(d2, e2);
+                let mut c5 = _mm_unpackhi_epi64(d2, e2);
+                let mut c6 = _mm_unpacklo_epi64(d3, e3);
+                let c7 = _mm_unpackhi_epi64(d3, e3);
 
-                if deblock_luma_eq4_vec!(c0, c1, c2, c3, c4, c5, c6, c7, alpha, beta) {
+                if deblock_luma_eq4_vec!($zmode, c0, c1, c2, c3, c4, c5, c6, c7, alpha, beta) {
                     let (r0_out, r1_out, r2_out, r3_out, r4_out, r5_out, r6_out, r7_out) =
                         transpose_16x8_u8!(c0, c1, c2, c3, c4, c5, c6, c7);
 
@@ -824,6 +872,7 @@ macro_rules! define_deblock_dir_set {
 
 define_deblock_dir_set!(
     "sse2",
+    sse2,
     Sse2Token,
     deblock_luma_lt4_h,
     deblock_luma_lt4_v,
@@ -837,6 +886,7 @@ define_deblock_dir_set!(
 
 define_deblock_dir_set!(
     "avx2",
+    avx2,
     Avx2Token,
     deblock_luma_lt4_h_avx2,
     deblock_luma_lt4_v_avx2,

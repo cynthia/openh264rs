@@ -1441,6 +1441,69 @@ fn mc_hor_ver33_with<
     );
 }
 
+/// Fractional quarter-pel dispatch for a fixed block shape with packed 4-bit index
+/// `q = ((mv_x & 3) << 2) | (mv_y & 3)` in `1..=15`.
+///
+/// Using a single packed scalar index lets LLVM emit one jump table instead of nested
+/// 4-way tables, and omitting `q == 0` prevents duplicating `copy_block` when the caller
+/// has already handled whole-pixel vectors.
+#[inline(always)]
+pub(crate) fn luma_frac_shaped<
+    L: McLeaves,
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    q: usize,
+) {
+    match q {
+        1 => {
+            if L::FUSED_QPEL {
+                L::ver::<_, W, H, SH, 2>(src, dst)
+            } else {
+                mc_hor_ver01_with::<L, S, W, SW, H, SH>(src, dst)
+            }
+        }
+        2 => L::ver::<_, W, H, SH, 0>(src, dst),
+        3 => {
+            if L::FUSED_QPEL {
+                L::ver::<_, W, H, SH, 3>(src, dst)
+            } else {
+                mc_hor_ver03_with::<L, S, W, SW, H, SH>(src, dst)
+            }
+        }
+        4 => {
+            if L::FUSED_QPEL {
+                L::hor::<_, W, SW, H, 2>(src, dst)
+            } else {
+                mc_hor_ver10_with::<L, S, W, SW, H, SH>(src, dst)
+            }
+        }
+        5 => L::diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
+        6 => L::cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
+        7 => L::diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
+        8 => L::hor::<_, W, SW, H, 0>(src, dst),
+        9 => L::cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
+        10 => L::cen::<_, W, SW, H, SH>(src, dst),
+        11 => L::cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
+        12 => {
+            if L::FUSED_QPEL {
+                L::hor::<_, W, SW, H, 3>(src, dst)
+            } else {
+                mc_hor_ver30_with::<L, S, W, SW, H, SH>(src, dst)
+            }
+        }
+        13 => L::diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
+        14 => L::cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
+        15 => L::diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
+        _ => {}
+    }
+}
+
 /// `McLuma_c`'s `switch` on `(mv_x & 3, mv_y & 3)` at a shape fixed by the caller.
 #[inline(always)]
 fn luma_shaped<
@@ -1456,28 +1519,11 @@ fn luma_shaped<
     mv_x: i16,
     mv_y: i16,
 ) {
-    match ((mv_x & 0x03) as u8, (mv_y & 0x03) as u8) {
-        (0, 0) => copy_block::<W, H, S>(src, dst),
-        // The four `_AVERAGE_WITH_` positions, fused where the set has them.
-        (0, 1) if L::FUSED_QPEL => L::ver::<_, W, H, SH, 2>(src, dst),
-        (0, 3) if L::FUSED_QPEL => L::ver::<_, W, H, SH, 3>(src, dst),
-        (1, 0) if L::FUSED_QPEL => L::hor::<_, W, SW, H, 2>(src, dst),
-        (3, 0) if L::FUSED_QPEL => L::hor::<_, W, SW, H, 3>(src, dst),
-        (0, 1) => mc_hor_ver01_with::<L, S, W, SW, H, SH>(src, dst),
-        (0, 2) => L::ver::<_, W, H, SH, 0>(src, dst),
-        (0, 3) => mc_hor_ver03_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 0) => mc_hor_ver10_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 1) => L::diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
-        (1, 2) => L::cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
-        (1, 3) => L::diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
-        (2, 0) => L::hor::<_, W, SW, H, 0>(src, dst),
-        (2, 1) => L::cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
-        (2, 2) => L::cen::<_, W, SW, H, SH>(src, dst),
-        (2, 3) => L::cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
-        (3, 0) => mc_hor_ver30_with::<L, S, W, SW, H, SH>(src, dst),
-        (3, 1) => L::diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
-        (3, 2) => L::cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
-        _ => L::diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
+    let q = (((mv_x & 0x03) << 2) | (mv_y & 0x03)) as usize;
+    if q == 0 {
+        copy_block::<W, H, S>(src, dst);
+    } else {
+        luma_frac_shaped::<L, S, W, SW, H, SH>(src, dst, q);
     }
 }
 

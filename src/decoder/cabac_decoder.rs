@@ -876,43 +876,6 @@ impl CabacState {
     }
 }
 
-#[inline(always)]
-pub(crate) fn decode_bin_fast(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    pBinCtx: &mut SWelsCabacCtx,
-    uiBit: &mut u32,
-) -> i32 {
-    let mut st = CabacState::load(pDecEngine);
-    let res = st.decode_bin(win, &mut pDecEngine.pos, pBinCtx);
-    st.store(pDecEngine);
-    match res {
-        Ok(b) => {
-            *uiBit = b;
-            ERR_NONE
-        }
-        Err(err) => err,
-    }
-}
-
-#[inline(always)]
-pub(crate) fn decode_terminate_fast(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    uiBinVal: &mut u32,
-) -> i32 {
-    let mut st = CabacState::load(pDecEngine);
-    let res = st.decode_terminate(win, &mut pDecEngine.pos);
-    st.store(pDecEngine);
-    match res {
-        Ok(b) => {
-            *uiBinVal = b;
-            ERR_NONE
-        }
-        Err(err) => err,
-    }
-}
-
 #[cfg(any(test, feature = "bench-internals"))]
 #[inline(always)]
 pub fn DecodeBinCabac(
