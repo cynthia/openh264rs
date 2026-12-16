@@ -156,6 +156,9 @@ macro_rules! is_all_zero_u8 {
     (avx2, $v:expr) => {
         _mm_testz_si128($v, $v) != 0
     };
+    (never, $_v:expr) => {
+        false
+    };
 }
 
 /// Applies the exact H.264 bS < 4 luma filter across 16 lanes in pure 8-bit SSE2.
@@ -309,7 +312,7 @@ fn deblock_chroma_lt4_vec<const TWO_PLANES: bool>(
     alpha: i32,
     beta: i32,
     tc_w: u32,
-) -> u32 {
+) {
     let zero = _mm_setzero_si128();
     let tc_bytes = _mm_cvtsi32_si128(tc_w as i32);
     let tc_x2 = _mm_unpacklo_epi8(tc_bytes, tc_bytes);
@@ -323,41 +326,31 @@ fn deblock_chroma_lt4_vec<const TWO_PLANES: bool>(
     let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
     let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, a_thr, b_thr, zero);
     let active = _mm_and_si128(pass, tc_gt_0);
-    let active_bits = (_mm_movemask_epi8(active) as u32) & if TWO_PLANES { 0xFFFF } else { 0x00FF };
-    if active_bits == 0 {
-        return 0;
-    }
     let tc_i = _mm_and_si128(tc_x2_full, active);
     let one = _mm_set1_epi8(1);
     let all_ones = _mm_cmpeq_epi32(zero, zero);
     apply_p0q0_lt4_u8(p1, p0, q0, q1, tc_i, one, all_ones);
-    active_bits
 }
 
 #[target_feature(enable = "sse2")]
 #[inline]
-fn deblock_chroma_eq4_vec<const TWO_PLANES: bool>(
+fn deblock_chroma_eq4_vec(
     p1: __m128i,
     p0: &mut __m128i,
     q0: &mut __m128i,
     q1: __m128i,
     alpha: i32,
     beta: i32,
-) -> u32 {
+) {
     let zero = _mm_setzero_si128();
     let a_thr = _mm_set1_epi8((alpha.min(256) - 1) as i8);
     let b_thr = _mm_set1_epi8((beta.min(256) - 1) as i8);
     let pass = edge_filter_mask_u8(p1, *p0, *q0, q1, a_thr, b_thr, zero);
-    let pass_bits = (_mm_movemask_epi8(pass) as u32) & if TWO_PLANES { 0xFFFF } else { 0x00FF };
-    if pass_bits == 0 {
-        return 0;
-    }
     let one = _mm_set1_epi8(1);
     let p0_cand = _mm_avg_epu8(p1, avg_down_u8(*p0, q1, one));
     let q0_cand = _mm_avg_epu8(q1, avg_down_u8(*q0, p1, one));
     *p0 = select_u8(pass, p0_cand, *p0);
     *q0 = select_u8(pass, q0_cand, *q0);
-    pass_bits
 }
 
 // ============================================================================
@@ -489,6 +482,7 @@ fn load_16x8_quads<R: BlockRows>(s: &R) -> [__m128i; 8] {
     [w0, w1, w2, w3, v0, v1, v2, v3]
 }
 
+
 #[target_feature(enable = "sse2")]
 #[inline]
 fn store_luma_4x4(s: &mut PlaneSpanMut<'_>, y0: usize, v: __m128i) {
@@ -511,6 +505,8 @@ fn store_chroma_2x8(s: &mut PlaneSpanMut<'_>, lo: u64, hi: u64) {
     *s.row_mut::<2>(6, 1) = ((hi >> 32) as u16).to_ne_bytes();
     *s.row_mut::<2>(7, 1) = ((hi >> 48) as u16).to_ne_bytes();
 }
+
+
 
 #[target_feature(enable = "sse2")]
 #[inline]
@@ -591,8 +587,8 @@ macro_rules! define_deblock_dir_set {
                 let mut p0 = ld16(&sr.row::<16>(2, 0));
                 let mut q0 = ld16(&sr.row::<16>(3, 0));
                 let mut q1 = ld16(&sr.row::<16>(4, 0));
-                if deblock_luma_lt4_vec!(
-                    $zmode,
+                deblock_luma_lt4_vec!(
+                    never,
                     ld16(&sr.row::<16>(0, 0)),
                     p1,
                     p0,
@@ -602,12 +598,11 @@ macro_rules! define_deblock_dir_set {
                     alpha,
                     beta,
                     tc_w
-                ) {
-                    st16(s.row_mut::<16>(1, 0), p1);
-                    st16(s.row_mut::<16>(2, 0), p0);
-                    st16(s.row_mut::<16>(3, 0), q0);
-                    st16(s.row_mut::<16>(4, 0), q1);
-                }
+                );
+                st16(s.row_mut::<16>(1, 0), p1);
+                st16(s.row_mut::<16>(2, 0), p0);
+                st16(s.row_mut::<16>(3, 0), q0);
+                st16(s.row_mut::<16>(4, 0), q1);
             }
 
             #[target_feature(enable = $feat)]
@@ -746,17 +741,13 @@ macro_rules! define_deblock_dir_set {
                 let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(r2), i64::from_ne_bytes(b2));
                 let q1 = _mm_set_epi64x(i64::from_ne_bytes(r3), i64::from_ne_bytes(b3));
 
-                let bits = deblock_chroma_lt4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w);
-                if (bits & 0x00FF) != 0 {
-                    *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
-                    *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
-                }
-                if (bits & 0xFF00) != 0 {
-                    *sr.row_mut::<8>(1, 0) =
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
-                    *sr.row_mut::<8>(2, 0) =
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
-                }
+                deblock_chroma_lt4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w);
+                *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+                *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
+                *sr.row_mut::<8>(1, 0) =
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
+                *sr.row_mut::<8>(2, 0) =
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
             }
 
             #[target_feature(enable = $feat)]
@@ -776,23 +767,19 @@ macro_rules! define_deblock_dir_set {
                 let (t0, mut t1, mut t2, t3) =
                     load_chroma_4x8_transposed(&sb.as_ref(), &sr.as_ref());
 
-                let bits = deblock_chroma_lt4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
-                if (bits & 0x00FF) != 0 {
-                    let v = _mm_unpacklo_epi8(t1, t2);
-                    store_chroma_2x8(
-                        &mut sb,
-                        _mm_cvtsi128_si64(v) as u64,
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-                    );
-                }
-                if (bits & 0xFF00) != 0 {
-                    let v = _mm_unpackhi_epi8(t1, t2);
-                    store_chroma_2x8(
-                        &mut sr,
-                        _mm_cvtsi128_si64(v) as u64,
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-                    );
-                }
+                deblock_chroma_lt4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
+                let vb = _mm_unpacklo_epi8(t1, t2);
+                store_chroma_2x8(
+                    &mut sb,
+                    _mm_cvtsi128_si64(vb) as u64,
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(vb)) as u64,
+                );
+                let vr = _mm_unpackhi_epi8(t1, t2);
+                store_chroma_2x8(
+                    &mut sr,
+                    _mm_cvtsi128_si64(vr) as u64,
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(vr)) as u64,
+                );
             }
 
             #[target_feature(enable = $feat)]
@@ -819,17 +806,13 @@ macro_rules! define_deblock_dir_set {
                 let mut q0 = _mm_set_epi64x(i64::from_ne_bytes(r2), i64::from_ne_bytes(b2));
                 let q1 = _mm_set_epi64x(i64::from_ne_bytes(r3), i64::from_ne_bytes(b3));
 
-                let bits = deblock_chroma_eq4_vec::<true>(p1, &mut p0, &mut q0, q1, alpha, beta);
-                if (bits & 0x00FF) != 0 {
-                    *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
-                    *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
-                }
-                if (bits & 0xFF00) != 0 {
-                    *sr.row_mut::<8>(1, 0) =
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
-                    *sr.row_mut::<8>(2, 0) =
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
-                }
+                deblock_chroma_eq4_vec(p1, &mut p0, &mut q0, q1, alpha, beta);
+                *sb.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+                *sb.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
+                *sr.row_mut::<8>(1, 0) =
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(p0)).to_ne_bytes();
+                *sr.row_mut::<8>(2, 0) =
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(q0)).to_ne_bytes();
             }
 
             #[target_feature(enable = $feat)]
@@ -848,23 +831,19 @@ macro_rules! define_deblock_dir_set {
                 let (t0, mut t1, mut t2, t3) =
                     load_chroma_4x8_transposed(&sb.as_ref(), &sr.as_ref());
 
-                let bits = deblock_chroma_eq4_vec::<true>(t0, &mut t1, &mut t2, t3, alpha, beta);
-                if (bits & 0x00FF) != 0 {
-                    let v = _mm_unpacklo_epi8(t1, t2);
-                    store_chroma_2x8(
-                        &mut sb,
-                        _mm_cvtsi128_si64(v) as u64,
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-                    );
-                }
-                if (bits & 0xFF00) != 0 {
-                    let v = _mm_unpackhi_epi8(t1, t2);
-                    store_chroma_2x8(
-                        &mut sr,
-                        _mm_cvtsi128_si64(v) as u64,
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-                    );
-                }
+                deblock_chroma_eq4_vec(t0, &mut t1, &mut t2, t3, alpha, beta);
+                let vb = _mm_unpacklo_epi8(t1, t2);
+                store_chroma_2x8(
+                    &mut sb,
+                    _mm_cvtsi128_si64(vb) as u64,
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(vb)) as u64,
+                );
+                let vr = _mm_unpackhi_epi8(t1, t2);
+                store_chroma_2x8(
+                    &mut sr,
+                    _mm_cvtsi128_si64(vr) as u64,
+                    _mm_cvtsi128_si64(_mm_srli_si128::<8>(vr)) as u64,
+                );
             }
         }
     };
@@ -898,6 +877,7 @@ define_deblock_dir_set!(
     deblock_chroma_eq4_v_avx2
 );
 
+
 simd_entry! {
 
     #[target_feature(enable = "sse2")]
@@ -918,10 +898,9 @@ simd_entry! {
         let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r1));
         let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r2));
         let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r3));
-        if deblock_chroma_lt4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w) != 0 {
-            *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
-            *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
-        }
+        deblock_chroma_lt4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w);
+        *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+        *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
     }
 
     #[target_feature(enable = "sse2")]
@@ -934,14 +913,13 @@ simd_entry! {
     ) {
         let mut s = cbcr.span_mut::<4, 8>(0, -2);
         let (t0, mut t1, mut t2, t3) = load_chroma42_4x8_transposed(&s.as_ref());
-        if deblock_chroma_lt4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w) != 0 {
-            let v = _mm_unpacklo_epi8(t1, t2);
-            store_chroma_2x8(
-                &mut s,
-                _mm_cvtsi128_si64(v) as u64,
-                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-            );
-        }
+        deblock_chroma_lt4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
+        let v = _mm_unpacklo_epi8(t1, t2);
+        store_chroma_2x8(
+            &mut s,
+            _mm_cvtsi128_si64(v) as u64,
+            _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+        );
     }
 
     #[target_feature(enable = "sse2")]
@@ -961,10 +939,9 @@ simd_entry! {
         let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r1));
         let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(r2));
         let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(r3));
-        if deblock_chroma_eq4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta) != 0 {
-            *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
-            *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
-        }
+        deblock_chroma_eq4_vec(p1, &mut p0, &mut q0, q1, alpha, beta);
+        *s.row_mut::<8>(1, 0) = _mm_cvtsi128_si64(p0).to_ne_bytes();
+        *s.row_mut::<8>(2, 0) = _mm_cvtsi128_si64(q0).to_ne_bytes();
     }
 
     #[target_feature(enable = "sse2")]
@@ -976,14 +953,13 @@ simd_entry! {
     ) {
         let mut s = cbcr.span_mut::<4, 8>(0, -2);
         let (t0, mut t1, mut t2, t3) = load_chroma42_4x8_transposed(&s.as_ref());
-        if deblock_chroma_eq4_vec::<false>(t0, &mut t1, &mut t2, t3, alpha, beta) != 0 {
-            let v = _mm_unpacklo_epi8(t1, t2);
-            store_chroma_2x8(
-                &mut s,
-                _mm_cvtsi128_si64(v) as u64,
-                _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
-            );
-        }
+        deblock_chroma_eq4_vec(t0, &mut t1, &mut t2, t3, alpha, beta);
+        let v = _mm_unpacklo_epi8(t1, t2);
+        store_chroma_2x8(
+            &mut s,
+            _mm_cvtsi128_si64(v) as u64,
+            _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64,
+        );
     }
 }
 
@@ -2719,6 +2695,61 @@ mod tests {
                 }
                 assert_eq!(cba, cbb);
                 assert_eq!(cra, crb);
+            }
+        }
+    }
+
+    #[test]
+    fn deblock_vertical_u32_and_branchless_match_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        let stride = 32usize;
+        let center = 4 * stride + 8;
+        let vals: [i8; 4] = [-1, 0, 1, 7];
+        for &t0 in &vals {
+            for &t1 in &vals {
+                for &t2 in &vals {
+                    for &t3 in &vals {
+                        let tc = [t0, t1, t2, t3];
+                        let tc_w = pack_tc(&tc);
+                        let base: Vec<u8> = (0..stride * 24).map(|_| next_u8()).collect();
+                        let base2: Vec<u8> = (0..stride * 24).map(|_| next_u8()).collect();
+                        let alpha = match next_u8() & 3 {
+                            0 => 1,
+                            1 => 255,
+                            2 => 256,
+                            _ => (next_u8() as i32) + 1,
+                        };
+                        let beta = (next_u8() % 20) as i32 + 1;
+
+                        let (mut a, mut b) = (base.clone(), base.clone());
+                        deblock_luma_lt4_scalar(&mut PlaneCursorMut::new(&mut a, center, stride), 1, stride as isize, alpha, beta, &tc);
+                        deblock_luma_lt4_v_u32(&mut PlaneCursorMut::new(&mut b, center, stride), alpha, beta, tc_w);
+                        assert_eq!(a, b, "luma_v tc={tc:?} a={alpha} b={beta}");
+
+                        let (mut a, mut b) = (base.clone(), base.clone());
+                        deblock_luma_lt4_scalar(&mut PlaneCursorMut::new(&mut a, center, stride), stride as isize, 1, alpha, beta, &tc);
+                        deblock_luma_lt4_h_u32(&mut PlaneCursorMut::new(&mut b, center, stride), alpha, beta, tc_w);
+                        assert_eq!(a, b, "luma_h tc={tc:?} a={alpha} b={beta}");
+
+                        let (mut cba, mut cra, mut cbb, mut crb) =
+                            (base.clone(), base2.clone(), base.clone(), base2.clone());
+                        deblock_chroma_lt4_scalar(&mut PlaneCursorMut::new(&mut cba, center, stride), &mut PlaneCursorMut::new(&mut cra, center, stride), 1, stride as isize, alpha, beta, &tc);
+                        deblock_chroma_lt4_v_u32(&mut PlaneCursorMut::new(&mut cbb, center, stride), &mut PlaneCursorMut::new(&mut crb, center, stride), alpha, beta, tc_w);
+                        assert_eq!(cba, cbb, "chroma_v cb tc={tc:?}");
+                        assert_eq!(cra, crb, "chroma_v cr tc={tc:?}");
+
+                        let (mut cba, mut cra, mut cbb, mut crb) =
+                            (base.clone(), base2.clone(), base.clone(), base2.clone());
+                        deblock_chroma_lt4_scalar(&mut PlaneCursorMut::new(&mut cba, center, stride), &mut PlaneCursorMut::new(&mut cra, center, stride), stride as isize, 1, alpha, beta, &tc);
+                        deblock_chroma_lt4_h_u32(&mut PlaneCursorMut::new(&mut cbb, center, stride), &mut PlaneCursorMut::new(&mut crb, center, stride), alpha, beta, tc_w);
+                        assert_eq!(cba, cbb, "chroma_h cb tc={tc:?}");
+                        assert_eq!(cra, crb, "chroma_h cr tc={tc:?}");
+                    }
+                }
             }
         }
     }
