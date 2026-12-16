@@ -1879,68 +1879,60 @@ struct Neigh16x16 {
 #[inline(always)]
 fn load_neigh_16x16(
     na: &SWelsNeighAvail,
-    ref_s: &[[i8; 16]],
-    mv_s: &[[[i16; 2]; 16]],
-    mvd_s: &[[[i16; 2]; 16]],
+    ref_p: &[[i8; 16]],
+    mv_p: &[[[i16; 2]; 16]],
+    mvd_p: &[[[i16; 2]; 16]],
     mb_xy: usize,
     mb_w: usize,
 ) -> Neigh16x16 {
-    assert!(mb_xy < ref_s.len() && mb_xy < mv_s.len() && mb_xy < mvd_s.len());
     let mut sum_x = 0i32;
     let mut sum_y = 0i32;
-    let (ref_a, mv_a) = if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-        let lx = mb_xy - 1;
-        let r = ref_s[lx][3];
+    let (ref_a, mv_a) = if na.iLeftAvail == 0 {
+        (REF_NOT_AVAIL, [0, 0])
+    } else if !IS_INTER(na.iLeftType) {
+        (REF_NOT_IN_LIST, [0, 0])
+    } else if let Some(lx) = mb_xy.checked_sub(1) {
+        let r = ref_p[lx][3];
         if r >= 0 {
-            let m = mvd_s[lx][3];
+            let m = mvd_p[lx][3];
             sum_x += (m[0] as i32).abs();
             sum_y += (m[1] as i32).abs();
         }
-        (r, mv_s[lx][3])
+        (r, mv_p[lx][3])
     } else {
-        let r = if na.iLeftAvail == 0 {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
-        (r, [0, 0])
+        (REF_NOT_AVAIL, [0, 0])
     };
-    let (ref_b, mv_b) = if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-        let tx = mb_xy - mb_w;
-        let r = ref_s[tx][12];
+    let (ref_b, mv_b) = if na.iTopAvail == 0 {
+        (REF_NOT_AVAIL, [0, 0])
+    } else if !IS_INTER(na.iTopType) {
+        (REF_NOT_IN_LIST, [0, 0])
+    } else if let Some(tx) = mb_w.checked_sub(1).and_then(|w1| mb_xy.checked_sub(w1 + 1)) {
+        let r = ref_p[tx][12];
         if r >= 0 {
-            let m = mvd_s[tx][12];
+            let m = mvd_p[tx][12];
             sum_x += (m[0] as i32).abs();
             sum_y += (m[1] as i32).abs();
         }
-        (r, mv_s[tx][12])
+        (r, mv_p[tx][12])
     } else {
-        let r = if na.iTopAvail == 0 {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
-        (r, [0, 0])
+        (REF_NOT_AVAIL, [0, 0])
     };
-    let (mut ref_d, mut mv_d) = if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
-        let rtx = mb_xy + 1 - mb_w;
-        (ref_s[rtx][12], mv_s[rtx][12])
+    let (mut ref_d, mut mv_d) = if na.iRightTopAvail == 0 {
+        (REF_NOT_AVAIL, [0, 0])
+    } else if !IS_INTER(na.iRightTopType) {
+        (REF_NOT_IN_LIST, [0, 0])
+    } else if let Some(rtx) = mb_w.checked_sub(2).and_then(|w2| mb_xy.checked_sub(w2 + 1)) {
+        (ref_p[rtx][12], mv_p[rtx][12])
     } else {
-        let r = if na.iRightTopAvail == 0 {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
-        (r, [0, 0])
+        (REF_NOT_AVAIL, [0, 0])
     };
-    if ref_d == REF_NOT_AVAIL {
-        if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
-            let ltx = mb_xy - 1 - mb_w;
-            ref_d = ref_s[ltx][15];
-            mv_d = mv_s[ltx][15];
-        } else if na.iLeftTopAvail != 0 {
+    if ref_d == REF_NOT_AVAIL && na.iLeftTopAvail != 0 {
+        if !IS_INTER(na.iLeftTopType) {
             ref_d = REF_NOT_IN_LIST;
             mv_d = [0, 0];
+        } else if let Some(ltx) = mb_w.checked_add(1).and_then(|w1| mb_xy.checked_sub(w1)) {
+            ref_d = ref_p[ltx][15];
+            mv_d = mv_p[ltx][15];
         }
     }
     Neigh16x16 {
@@ -1999,14 +1991,13 @@ pub(crate) fn parse_inter_p_16x16_cabac(
         .uiRefCount[0];
     let mb_xy = dq.iMbXyIndex as usize;
     let mb_w = dq.iMbWidth as usize;
-    let n = load_neigh_16x16(
-        na,
-        pDec.pRefIndex[LIST_0].as_slice(),
-        pDec.pMv[LIST_0].as_slice(),
-        dq.grid.mvd[LIST_0].as_slice(),
-        mb_xy,
-        mb_w,
-    );
+    let n = {
+        let rs = pDec.pRefIndex[LIST_0].as_slice();
+        let ms = pDec.pMv[LIST_0].as_slice();
+        let ds = dq.grid.mvd[LIST_0].as_slice();
+        assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
+        load_neigh_16x16(na, &rs[..mb_xy], &ms[..mb_xy], &ds[..mb_xy], mb_xy, mb_w)
+    };
 
     let ctx_inc = (n.ref_a > 0) as usize + (((n.ref_b > 0) as usize) << 1);
     let mut iref: i8;
@@ -2067,9 +2058,13 @@ pub(crate) fn parse_inter_p_16x16_cabac(
     };
     st.store(engine);
     let mv = [mvp[0].wrapping_add(mvd[0]), mvp[1].wrapping_add(mvd[1])];
-    *pDec.pRefIndex[LIST_0].get_mut(mb_xy) = [iref; 16];
-    *pDec.pMv[LIST_0].get_mut(mb_xy) = [mv; 16];
-    *dq.grid.mvd[LIST_0].get_mut(mb_xy) = [mvd; 16];
+    let rs = pDec.pRefIndex[LIST_0].as_mut_slice();
+    let ms = pDec.pMv[LIST_0].as_mut_slice();
+    let ds = dq.grid.mvd[LIST_0].as_mut_slice();
+    assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
+    rs[mb_xy] = [iref; 16];
+    ms[mb_xy] = [mv; 16];
+    ds[mb_xy] = [mvd; 16];
     ERR_NONE
 }
 
@@ -2093,18 +2088,23 @@ pub(crate) fn parse_inter_b_16x16_cabac(
         .uiRefCount;
     let mb_xy = dq.iMbXyIndex as usize;
     let mb_w = dq.iMbWidth as usize;
-    let dir_s = dq.grid.direct.as_slice();
-    let dir_a = if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-        assert!(mb_xy <= dir_s.len());
-        dir_s[mb_xy - 1][3]
+    let (dir_a, dir_b) = if ref_count[0] != 1 || ref_count[1] != 1 {
+        let dir_p = &dq.grid.direct.as_slice()[..mb_xy];
+        let da = if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
+            mb_xy.checked_sub(1).map_or(0, |i| dir_p[i][3])
+        } else {
+            0
+        };
+        let db = if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
+            mb_w.checked_sub(1)
+                .and_then(|w1| mb_xy.checked_sub(w1 + 1))
+                .map_or(0, |i| dir_p[i][12])
+        } else {
+            0
+        };
+        (da, db)
     } else {
-        0
-    };
-    let dir_b = if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-        assert!(mb_xy <= dir_s.len());
-        dir_s[mb_xy - mb_w][12]
-    } else {
-        0
+        (0, 0)
     };
     let active = [IS_DIR(mb_type, 0, LIST_0), IS_DIR(mb_type, 0, LIST_1)];
     let mut neigh = [Neigh16x16::default(); LIST_A];
@@ -2116,14 +2116,13 @@ pub(crate) fn parse_inter_b_16x16_cabac(
         if !active[list] {
             continue;
         }
-        let n = load_neigh_16x16(
-            na,
-            pDec.pRefIndex[list].as_slice(),
-            pDec.pMv[list].as_slice(),
-            dq.grid.mvd[list].as_slice(),
-            mb_xy,
-            mb_w,
-        );
+        let n = {
+            let rs = pDec.pRefIndex[list].as_slice();
+            let ms = pDec.pMv[list].as_slice();
+            let ds = dq.grid.mvd[list].as_slice();
+            assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
+            load_neigh_16x16(na, &rs[..mb_xy], &ms[..mb_xy], &ds[..mb_xy], mb_xy, mb_w)
+        };
         neigh[list] = n;
         let ctx_inc = ((n.ref_a > 0 && dir_a == 0) as usize)
             + (((n.ref_b > 0 && dir_b == 0) as usize) << 1);
@@ -2180,9 +2179,13 @@ pub(crate) fn parse_inter_b_16x16_cabac(
         } else {
             ([0, 0], [0, 0])
         };
-        *pDec.pRefIndex[list].get_mut(mb_xy) = [iref[list]; 16];
-        *pDec.pMv[list].get_mut(mb_xy) = [mv; 16];
-        *dq.grid.mvd[list].get_mut(mb_xy) = [mvd; 16];
+        let rs = pDec.pRefIndex[list].as_mut_slice();
+        let ms = pDec.pMv[list].as_mut_slice();
+        let ds = dq.grid.mvd[list].as_mut_slice();
+        assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
+        rs[mb_xy] = [iref[list]; 16];
+        ms[mb_xy] = [mv; 16];
+        ds[mb_xy] = [mvd; 16];
     }
     st.store(engine);
     ERR_NONE
@@ -3901,8 +3904,9 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
     let mut st = CabacState::load(engine);
     let pos = &mut engine.pos;
 
-    let mut nz_j = [0u8; 64];
-    let mut nz_v = [0i32; 64];
+    // `decode_exp_bypass_cold` returns at most 65,534 (`|sig_val| <= 65,550 < 2^17`), so
+    // `(sig_val << 6) | scan_pos` fits in 24 signed bits with 8 bits of headroom.
+    let mut nz_packed = [0i32; 64];
     for q in 0..4usize {
         let z_base = q * 4;
         if (quad_mask & (1 << q)) == 0 {
@@ -3983,23 +3987,21 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
             if sign != 0 {
                 sig_val = -sig_val;
             }
-            let slot = count & 63;
-            nz_j[slot] = (63 - r) as u8;
-            nz_v[slot] = sig_val;
+            nz_packed[count & 63] = sig_val.wrapping_shl(6) | ((63 - r) as i32);
             count += 1;
         }
         let coeff: &mut [i16; 64] = (&mut coeffs256[q * 64..q * 64 + 64]).try_into().unwrap();
         coeff.fill(0);
         let n = count.min(64);
         if hi_qp {
-            for k in 0..n {
-                let i = (scan[(nz_j[k] & 63) as usize] & 63) as usize;
-                coeff[i] = nz_v[k].wrapping_mul(pDeQuantMul[i] as i32).wrapping_shl(shift_hi) as i16;
+            for &p in &nz_packed[..n] {
+                let i = (scan[(p & 63) as usize] & 63) as usize;
+                coeff[i] = (p >> 6).wrapping_mul(pDeQuantMul[i] as i32).wrapping_shl(shift_hi) as i16;
             }
         } else {
-            for k in 0..n {
-                let i = (scan[(nz_j[k] & 63) as usize] & 63) as usize;
-                let prod = nz_v[k].wrapping_mul(pDeQuantMul[i] as i32);
+            for &p in &nz_packed[..n] {
+                let i = (scan[(p & 63) as usize] & 63) as usize;
+                let prod = (p >> 6).wrapping_mul(pDeQuantMul[i] as i32);
                 coeff[i] = (prod.wrapping_add(round_lo) >> shift_lo) as i16;
             }
         }
@@ -4755,6 +4757,7 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
         for sub in 0..4usize {
             let z_idx = z_base + sub;
             let cur_nzc_idx = g_kCacheNzcScanIdx[z_idx] as usize;
+            assert!((8..48).contains(&cur_nzc_idx));
             let top_nzc = pNonZeroCountCache[cur_nzc_idx - 8];
             let left_nzc = pNonZeroCountCache[cur_nzc_idx - 1];
             let nb = std::hint::select_unpredictable(
@@ -4894,17 +4897,25 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
     iMbWidth: i32,
     cbf_dc: &mut MbArray<u16>,
 ) -> Result<u8, i32> {
+    let mb_xy = iCurrBlkXy as usize;
+    let mb_w = iMbWidth as usize;
+    let cbf_s = cbf_dc.as_mut_slice();
+    assert!(mb_xy < cbf_s.len());
+    let (cbf_prev, cbf_tail) = cbf_s.split_at_mut(mb_xy);
+    let cur_cbf = &mut cbf_tail[0];
     let top_avail = pNeighAvail.iTopAvail != 0;
     let left_avail = pNeighAvail.iLeftAvail != 0;
     let top_pcm = pNeighAvail.iTopType == MB_TYPE_INTRA_PCM;
     let left_pcm = pNeighAvail.iLeftType == MB_TYPE_INTRA_PCM;
     let top_cbf = if top_avail && !top_pcm {
-        *cbf_dc.get((iCurrBlkXy - iMbWidth) as usize)
+        mb_w.checked_sub(1)
+            .and_then(|w1| mb_xy.checked_sub(w1 + 1))
+            .map_or(0, |i| cbf_prev[i])
     } else {
         0
     };
     let left_cbf = if left_avail && !left_pcm {
-        *cbf_dc.get((iCurrBlkXy - 1) as usize)
+        mb_xy.checked_sub(1).map_or(0, |i| cbf_prev[i])
     } else {
         0
     };
@@ -4948,7 +4959,7 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
     macro_rules! bail_err {
         ($err:expr) => {{
             if new_cbf_bits != 0 {
-                *cbf_dc.get_mut(iCurrBlkXy as usize) |= new_cbf_bits;
+                *cur_cbf |= new_cbf_bits;
             }
             st.store(engine);
             return Err($err);
@@ -4984,7 +4995,8 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
         new_cbf_bits |= 1u16 << res_prop;
         dc_mask |= 1u8 << plane;
 
-        let mut sig_mask: u8 = 0;
+        let mut rev_mask: u32 = 0;
+        let mut bit: u32 = 8;
         let mut reached_end = true;
         for i in 0..3usize {
             let sig = match st.decode_bin_branchy(cabac_win, pos, &mut map_ctx[i]) {
@@ -4992,7 +5004,7 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
                 Err(err) => bail_err!(err),
             };
             if sig != 0 {
-                sig_mask |= 1u8 << i;
+                rev_mask |= bit;
                 let last = match st.decode_bin_branchy(cabac_win, pos, &mut last_ctx[i]) {
                     Ok(b) => b,
                     Err(err) => bail_err!(err),
@@ -5002,18 +5014,19 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
                     break;
                 }
             }
+            bit >>= 1;
         }
         if reached_end {
-            sig_mask |= 1u8 << 3;
+            rev_mask |= 1;
         }
 
         let mut dc = [0i32; 4];
         let mut c1: usize = 1;
         let mut c2: usize = 0;
         let mut count: u8 = 0;
-        while sig_mask != 0 {
-            let j = (7 - sig_mask.leading_zeros()) as usize;
-            sig_mask ^= 1u8 << j;
+        while rev_mask != 0 {
+            let r = (rev_mask.trailing_zeros() & 3) as usize;
+            rev_mask &= rev_mask.wrapping_sub(1);
             count += 1;
             let gt1 = match st.decode_bin_branchy(cabac_win, pos, &mut one_ctx[c1.min(4)]) {
                 Ok(b) => b,
@@ -5038,7 +5051,7 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
             if sign != 0 {
                 sig_val = -sig_val;
             }
-            dc[j] = sig_val;
+            dc[3 - r] = sig_val;
         }
         let h = super::parse_mb_syn_cavlc::WelsChromaDcIdct(&dc);
         let dq = dqs[plane];
@@ -5050,7 +5063,7 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
     }
 
     if new_cbf_bits != 0 {
-        *cbf_dc.get_mut(iCurrBlkXy as usize) |= new_cbf_bits;
+        *cur_cbf |= new_cbf_bits;
     }
     st.store(engine);
     Ok(dc_mask)
