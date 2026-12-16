@@ -389,7 +389,9 @@ impl PicPool {
         for index in (cursor + 1..capacity).chain(0..wrap_end) {
             let id = self.id(index as usize);
             if self.slots.get(id).is_none() {
-                let Some(mut pic) = alloc_picture(spec.parse_only, spec.width, spec.height) else {
+                let Some(mut pic) =
+                    alloc_picture_colored(spec.parse_only, spec.width, spec.height, Some(index as usize))
+                else {
                     self.cursor = (cursor + 1).min(capacity);
                     return None;
                 };
@@ -497,11 +499,34 @@ fn try_filled(len: usize, fill: u8) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Extra headroom per plane used to align logical `(0, 0)` to a distinct 64-byte
+/// cache-line offset mod 4 KiB and avoid 4K aliasing / L1d set conflicts across planes.
+const PLANE_COLOR_SLACK: usize = 4096;
+
+#[inline]
+fn plane_color_lead(buf: &[u8], base_origin: usize, slot_idx: usize, plane_idx: usize) -> usize {
+    // 17 is coprime to 64 and spreads the 3 planes of each picture and consecutive slots
+    // by >= 4 cache lines (256 B) across the first 5 pictures (63 unique colors mod 4 KiB).
+    let want = ((slot_idx.wrapping_mul(3).wrapping_add(plane_idx)).wrapping_mul(17) & 63) << 6;
+    let cur = buf.as_ptr().addr().wrapping_add(base_origin) & (PLANE_COLOR_SLACK - 1);
+    want.wrapping_sub(cur) & (PLANE_COLOR_SLACK - 1)
+}
+
 /// Allocates and initializes an [`SPicture`] container with its three owned sample
 /// planes and its macroblock tracking metadata arrays.
 ///
 /// `None` on allocation failure.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn alloc_picture(bParseOnly: bool, kiPicWidth: i32, kiPicHeight: i32) -> Option<Box<SPicture>> {
+    alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, None)
+}
+
+fn alloc_picture_colored(
+    bParseOnly: bool,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+    color_slot: Option<usize>,
+) -> Option<Box<SPicture>> {
     let iPicWidth = WELS_ALIGN(
         kiPicWidth + (PADDING_LENGTH << 1),
         PICTURE_RESOLUTION_ALIGNMENT,
@@ -527,42 +552,82 @@ pub fn alloc_picture(bParseOnly: bool, kiPicWidth: i32, kiPicHeight: i32) -> Opt
     } else {
         // One allocation per plane, each filled with 128. Nothing walks from one
         // plane into the next, so the planes need not be contiguous.
+        let slack = if color_slot.is_some() {
+            PLANE_COLOR_SLACK
+        } else {
+            0
+        };
+        let luma_len = (iLumaSize as usize).checked_add(slack)?;
+        let chroma_len = (iChromaSize as usize).checked_add(slack)?;
         let (Some(y), Some(u), Some(v)) = (
-            try_filled(iLumaSize as usize, 128),
-            try_filled(iChromaSize as usize, 128),
-            try_filled(iChromaSize as usize, 128),
+            try_filled(luma_len, 128),
+            try_filled(chroma_len, 128),
+            try_filled(chroma_len, 128),
         ) else {
             return None;
         };
-        // Both origins are `pad*stride + pad` — luma at pad 32, chroma at pad 16.
-        // `from_parts` recovers the pad by division, so it checks that identity rather
-        // than assuming it, and checks that the allocation is tall enough for the
-        // padded picture.
-        let origin_y = ((1 + iPicWidth) * PADDING_LENGTH) as usize;
-        let origin_c = (((1 + iPicChromaWidth) * PADDING_LENGTH) >> 1) as usize;
-        [
-            PaddedPlane::from_parts(
-                y,
-                iPicWidth as usize,
-                origin_y,
-                kiPicWidth as usize,
-                kiPicHeight as usize,
-            ),
-            PaddedPlane::from_parts(
-                u,
-                iPicChromaWidth as usize,
-                origin_c,
-                (kiPicWidth >> 1) as usize,
-                (kiPicHeight >> 1) as usize,
-            ),
-            PaddedPlane::from_parts(
-                v,
-                iPicChromaWidth as usize,
-                origin_c,
-                (kiPicWidth >> 1) as usize,
-                (kiPicHeight >> 1) as usize,
-            ),
-        ]
+        // Both base origins are `pad*stride + pad` — luma at pad 32, chroma at pad 16.
+        let pad_y = PADDING_LENGTH as usize;
+        let pad_c = (PADDING_LENGTH >> 1) as usize;
+        let stride_y = iPicWidth as usize;
+        let stride_c = iPicChromaWidth as usize;
+        let origin_y = (1 + stride_y) * pad_y;
+        let origin_c = (1 + stride_c) * pad_c;
+        if let Some(slot_idx) = color_slot {
+            let lead_y = plane_color_lead(&y, origin_y, slot_idx, 0);
+            let lead_u = plane_color_lead(&u, origin_c, slot_idx, 1);
+            let lead_v = plane_color_lead(&v, origin_c, slot_idx, 2);
+            [
+                PaddedPlane::from_parts_colored(
+                    y,
+                    stride_y,
+                    pad_y,
+                    lead_y,
+                    kiPicWidth as usize,
+                    kiPicHeight as usize,
+                ),
+                PaddedPlane::from_parts_colored(
+                    u,
+                    stride_c,
+                    pad_c,
+                    lead_u,
+                    (kiPicWidth >> 1) as usize,
+                    (kiPicHeight >> 1) as usize,
+                ),
+                PaddedPlane::from_parts_colored(
+                    v,
+                    stride_c,
+                    pad_c,
+                    lead_v,
+                    (kiPicWidth >> 1) as usize,
+                    (kiPicHeight >> 1) as usize,
+                ),
+            ]
+        } else {
+            [
+                PaddedPlane::from_parts(
+                    y,
+                    stride_y,
+                    origin_y,
+                    kiPicWidth as usize,
+                    kiPicHeight as usize,
+                ),
+                PaddedPlane::from_parts(
+                    u,
+                    stride_c,
+                    origin_c,
+                    (kiPicWidth >> 1) as usize,
+                    (kiPicHeight >> 1) as usize,
+                ),
+                PaddedPlane::from_parts(
+                    v,
+                    stride_c,
+                    origin_c,
+                    (kiPicWidth >> 1) as usize,
+                    (kiPicHeight >> 1) as usize,
+                ),
+            ]
+        }
     };
     let _ = iPicChromaHeight;
 
@@ -681,8 +746,9 @@ pub fn CreatePicBuff(
     }
 
     {
-        for _ in 0..kiSize {
-            let pic = alloc_picture(bParseOnly, kiPicWidth, kiPicHeight)?;
+        for slot_idx in 0..kiSize {
+            let pic =
+                alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, Some(slot_idx as usize))?;
             slots.push(Some(pic));
         }
 
@@ -711,8 +777,10 @@ pub fn IncreasePicBuff(
     }
 
     let mut extra: Vec<PicSlot> = Vec::new();
-    for _ in kiOldSize..kiNewSize {
-        let Some(pic) = alloc_picture(bParseOnly, kiPicWidth, kiPicHeight) else {
+    for slot_idx in kiOldSize..kiNewSize {
+        let Some(pic) =
+            alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, Some(slot_idx as usize))
+        else {
             return ERR_INFO_OUT_OF_MEMORY;
         };
         extra.push(Some(pic));

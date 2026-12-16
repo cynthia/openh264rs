@@ -470,13 +470,18 @@ fn pack_luma_quad_4x8(r0: [u8; 8], r1: [u8; 8], r2: [u8; 8], r3: [u8; 8]) -> (__
 #[target_feature(enable = "sse2")]
 #[inline]
 fn load_16x8_quads<R: BlockRows>(s: &R) -> [__m128i; 8] {
-    let ([q0, q1, q2, q3], st) = s.all_4_quads::<8>();
+    let (raw, st_u32) = s.raw_parts();
+    let st = st_u32 as usize;
+    let q0 = R::slice_prefix(raw, 15 * st + 8);
     let (a0, a1, a2, a3) = R::read_quad::<8>(q0, st);
     let (w0, w1) = pack_luma_quad_4x8(a0, a1, a2, a3);
+    let q1 = R::split_suffix(q0, 4 * st);
     let (a4, a5, a6, a7) = R::read_quad::<8>(q1, st);
     let (w2, w3) = pack_luma_quad_4x8(a4, a5, a6, a7);
+    let q2 = R::split_suffix(q1, 4 * st);
     let (b0, b1, b2, b3) = R::read_quad::<8>(q2, st);
     let (v0, v1) = pack_luma_quad_4x8(b0, b1, b2, b3);
+    let q3 = R::split_suffix(q2, 4 * st);
     let (b4, b5, b6, b7) = R::read_quad::<8>(q3, st);
     let (v2, v3) = pack_luma_quad_4x8(b4, b5, b6, b7);
     [w0, w1, w2, w3, v0, v1, v2, v3]
@@ -496,14 +501,16 @@ fn store_luma_4x4(s: &mut PlaneSpanMut<'_>, y0: usize, v: __m128i) {
 
 #[inline(always)]
 fn store_chroma_2x8(s: &mut PlaneSpanMut<'_>, lo: u64, hi: u64) {
-    *s.row_mut::<2>(0, 1) = (lo as u16).to_ne_bytes();
-    *s.row_mut::<2>(1, 1) = ((lo >> 16) as u16).to_ne_bytes();
-    *s.row_mut::<2>(2, 1) = ((lo >> 32) as u16).to_ne_bytes();
-    *s.row_mut::<2>(3, 1) = ((lo >> 48) as u16).to_ne_bytes();
-    *s.row_mut::<2>(4, 1) = (hi as u16).to_ne_bytes();
-    *s.row_mut::<2>(5, 1) = ((hi >> 16) as u16).to_ne_bytes();
-    *s.row_mut::<2>(6, 1) = ((hi >> 32) as u16).to_ne_bytes();
-    *s.row_mut::<2>(7, 1) = ((hi >> 48) as u16).to_ne_bytes();
+    let mut w0 = s.window_mut::<4>(0, 4);
+    *w0.row_mut::<2>(0, 1) = (lo as u16).to_ne_bytes();
+    *w0.row_mut::<2>(1, 1) = ((lo >> 16) as u16).to_ne_bytes();
+    *w0.row_mut::<2>(2, 1) = ((lo >> 32) as u16).to_ne_bytes();
+    *w0.row_mut::<2>(3, 1) = ((lo >> 48) as u16).to_ne_bytes();
+    let mut w1 = s.window_mut::<4>(4, 4);
+    *w1.row_mut::<2>(0, 1) = (hi as u16).to_ne_bytes();
+    *w1.row_mut::<2>(1, 1) = ((hi >> 16) as u16).to_ne_bytes();
+    *w1.row_mut::<2>(2, 1) = ((hi >> 32) as u16).to_ne_bytes();
+    *w1.row_mut::<2>(3, 1) = ((hi >> 48) as u16).to_ne_bytes();
 }
 
 
@@ -511,7 +518,9 @@ fn store_chroma_2x8(s: &mut PlaneSpanMut<'_>, lo: u64, hi: u64) {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn load_chroma_plane_4x8<R: BlockRows>(s: &R) -> (__m128i, __m128i) {
-    let ([q0, q1], st) = s.all_2_quads::<4>();
+    let (raw, st_u32) = s.raw_parts();
+    let st = st_u32 as usize;
+    let q0 = R::slice_prefix(raw, 7 * st + 4);
     let (r0, r1, r2, r3) = R::read_quad::<4>(q0, st);
     let a0 = _mm_unpacklo_epi8(
         _mm_cvtsi32_si128(i32::from_ne_bytes(r0)),
@@ -522,6 +531,7 @@ fn load_chroma_plane_4x8<R: BlockRows>(s: &R) -> (__m128i, __m128i) {
         _mm_cvtsi32_si128(i32::from_ne_bytes(r3)),
     );
     let lo = _mm_unpacklo_epi16(a0, a1);
+    let q1 = R::split_suffix(q0, 4 * st);
     let (r4, r5, r6, r7) = R::read_quad::<4>(q1, st);
     let a2 = _mm_unpacklo_epi8(
         _mm_cvtsi32_si128(i32::from_ne_bytes(r4)),
@@ -725,6 +735,10 @@ macro_rules! define_deblock_dir_set {
                 tc_w: u32,
                 _token: $tok,
             ) {
+                if cb.stride() != cr.stride() {
+                    deblock_chroma_lt4_h_unequal_cold(cb, cr, alpha, beta, tc_w);
+                    return;
+                }
                 let (mut sb, mut sr) = (cb.span_mut::<8, 4>(-2, 0), cr.span_mut::<8, 4>(-2, 0));
                 let (b0, b1, b2, b3) = {
                     let r = sb.as_ref();
@@ -790,6 +804,10 @@ macro_rules! define_deblock_dir_set {
                 beta: i32,
                 _token: $tok,
             ) {
+                if cb.stride() != cr.stride() {
+                    deblock_chroma_eq4_h_unequal_cold(cb, cr, alpha, beta);
+                    return;
+                }
                 let (mut sb, mut sr) = (cb.span_mut::<8, 4>(-2, 0), cr.span_mut::<8, 4>(-2, 0));
                 let (b0, b1, b2, b3) = {
                     let r = sb.as_ref();
@@ -1174,6 +1192,36 @@ fn deblock_chroma_eq4_scalar_cold(
     beta: i32,
 ) {
     deblock_chroma_eq4_scalar(cb, cr, step_x, step_y, alpha, beta);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_lt4_h_unequal_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    let tc = tc_w.to_ne_bytes().map(|b| b as i8);
+    let sb = cb.stride() as isize;
+    let sr = cr.stride() as isize;
+    deblock_chroma_lt42_scalar(cb, sb, 1, alpha, beta, &tc);
+    deblock_chroma_lt42_scalar(cr, sr, 1, alpha, beta, &tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_eq4_h_unequal_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    let sb = cb.stride() as isize;
+    let sr = cr.stride() as isize;
+    deblock_chroma_eq42_scalar(cb, sb, 1, alpha, beta);
+    deblock_chroma_eq42_scalar(cr, sr, 1, alpha, beta);
 }
 
 #[cold]
@@ -2751,6 +2799,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn deblock_chroma_h_unequal_stride_matches_scalar() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        let (sb, sr) = (24usize, 40usize);
+        let (cb_c, cr_c) = (4 * sb + 4, 4 * sr + 4);
+        for _ in 0..32 {
+            let cb0: Vec<u8> = (0..sb * 12).map(|_| next_u8()).collect();
+            let cr0: Vec<u8> = (0..sr * 12).map(|_| next_u8()).collect();
+            let alpha = (next_u8() as i32) + 1;
+            let beta = (next_u8() as i32 % 18) + 1;
+            let tc = [
+                (next_u8() % 10) as i8,
+                (next_u8() % 10) as i8,
+                (next_u8() % 10) as i8,
+                (next_u8() % 10) as i8,
+            ];
+            let tc_w = pack_tc(&tc);
+            let (mut cba, mut cra, mut cbb, mut crb) =
+                (cb0.clone(), cr0.clone(), cb0.clone(), cr0.clone());
+            deblock_chroma_lt42_scalar(&mut PlaneCursorMut::new(&mut cba, cb_c, sb), sb as isize, 1, alpha, beta, &tc);
+            deblock_chroma_lt42_scalar(&mut PlaneCursorMut::new(&mut cra, cr_c, sr), sr as isize, 1, alpha, beta, &tc);
+            deblock_chroma_lt4_h_u32(&mut PlaneCursorMut::new(&mut cbb, cb_c, sb), &mut PlaneCursorMut::new(&mut crb, cr_c, sr), alpha, beta, tc_w);
+            assert_eq!(cba, cbb);
+            assert_eq!(cra, crb);
+
+            let (mut cba, mut cra, mut cbb, mut crb) = (cb0.clone(), cr0.clone(), cb0, cr0);
+            deblock_chroma_eq42_scalar(&mut PlaneCursorMut::new(&mut cba, cb_c, sb), sb as isize, 1, alpha, beta);
+            deblock_chroma_eq42_scalar(&mut PlaneCursorMut::new(&mut cra, cr_c, sr), sr as isize, 1, alpha, beta);
+            deblock_chroma_eq4_h_fast(&mut PlaneCursorMut::new(&mut cbb, cb_c, sb), &mut PlaneCursorMut::new(&mut crb, cr_c, sr), alpha, beta);
+            assert_eq!(cba, cbb);
+            assert_eq!(cra, crb);
         }
     }
 }

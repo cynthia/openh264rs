@@ -433,7 +433,7 @@ impl SPicture {
                 continue;
             }
             crate::common::expand_pic::expand_picture(
-                plane.as_mut_slice(),
+                plane.padded_slice_mut(),
                 stride,
                 pic_w as usize,
                 pic_h as usize,

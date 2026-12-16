@@ -411,6 +411,7 @@ pub fn SHIFT_BUFFER(pBitsCache: &mut SReadBitsCache<'_>) {
 }
 
 #[inline(always)]
+#[cfg(test)]
 pub fn wels_non_zero_count_average(nA: i8, nB: i8) -> i8 {
     let mut nC = (nA as i32) + (nB as i32) + 1;
     let shift = if nA != -1 && nB != -1 { 1 } else { 0 };
@@ -3390,6 +3391,7 @@ pub fn WelsResidualBlockCavlc(
 /// Replaces the double-indirected slice arrays in [`SVlcTable`] and the secondary
 /// `g_kuiVlcTrailingOneTotalCoeffTable` lookup on the hot path with fixed-shift,
 /// power-of-two-sized arrays so every lookup is a single bounds-check-free load.
+#[repr(C, align(64))]
 struct FlatVlc {
     /// Packed primary `coeff_token` entries for `nC_idx` in `0..=3`, indexed by the
     /// top 8 bits of the MSB-aligned bitstream cache.
@@ -3401,17 +3403,19 @@ struct FlatVlc {
     /// Same layout as `coeff_token`; every entry has `bits` in `1..=8`.
     chroma_dc_ct: [u16; 256],
     /// `total_zeros` for `total_coeff == 1` (9-bit table, indexed by top 9 bits).
-    tz_tc1: [[u8; 2]; 512],
+    /// Layout: `total_zeros | (bits << 4)`.
+    tz_tc1: [u8; 512],
     /// `total_zeros` for `total_coeff` in `2..=15`, padded to 64 entries (top 6 bits).
     /// Layout: `total_zeros | (bits << 4)`.
     tz_2_15: [[u8; 64]; 16],
-    /// `total_zeros` for chroma DC (`total_coeff` in `1..=3`), padded to 8 entries (top 3 bits).
-    /// Layout: `total_zeros | (bits << 4)`.
-    tz_chroma: [[u8; 8]; 4],
-    /// `run_before` for `zeros_left` in `1..=15` (rows `7..=15` replicate row 6),
+    /// `run_before` for `zeros_left` in `0..=15` (row `0` is all zeros so `zeros_left == 0`
+    /// is handled branchlessly with `bits = 0, run = 0`; rows `7..=15` replicate row 6),
     /// padded to 8 entries (top 3 bits). Layout: `run | (bits << 4)`; `run == 7`
     /// signals the unary escape path (only possible when `zeros_left >= 7`).
     run_before: [[u8; 8]; 16],
+    /// `total_zeros` for chroma DC (`total_coeff` in `1..=3`), padded to 8 entries (top 3 bits).
+    /// Layout: `total_zeros | (bits << 4)`.
+    tz_chroma: [[u8; 8]; 4],
 }
 
 impl FlatVlc {
@@ -3465,7 +3469,9 @@ impl FlatVlc {
         i = 0;
         while i < 256 {
             let e = g_kuiVlcChromaTable[i];
-            chroma_dc_ct[i] = Self::pack_ct(e[0], e[1]);
+            let packed = Self::pack_ct(e[0], e[1]);
+            assert!(((packed >> 4) & 3) <= 3 && (packed >> 8) <= 4);
+            chroma_dc_ct[i] = packed;
             i += 1;
         }
 
@@ -3505,24 +3511,107 @@ impl FlatVlc {
             z += 1;
         }
 
+        let mut tz_tc1 = [0u8; 512];
+        i = 0;
+        while i < 512 {
+            let e = g_kuiTotalZerosTable0[i];
+            assert!(e[0] <= 15 && e[1] <= 15);
+            tz_tc1[i] = e[0] | (e[1] << 4);
+            i += 1;
+        }
+
         Self {
             coeff_token,
             chroma_dc_ct,
-            tz_tc1: g_kuiTotalZerosTable0,
+            tz_tc1,
             tz_2_15,
-            tz_chroma,
             run_before,
+            tz_chroma,
         }
     }
 }
 
 static FLAT_VLC: FlatVlc = FlatVlc::build();
 
+/// Compile-time mirror of `g_kuiZigzagScan` (verified equal in unit tests) used to
+/// pack default 4x4 zigzag indices and dequant factors into one 64-byte line per QP.
+const ZIGZAG4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+#[repr(C, align(64))]
+struct ZzDq4x4([[u32; 16]; 52]);
+
+impl ZzDq4x4 {
+    const fn build() -> Self {
+        let mut tbl = [[0u32; 16]; 52];
+        let mut qp = 0;
+        while qp < 52 {
+            let mut k = 0;
+            while k < 16 {
+                let j = ZIGZAG4[k] as usize;
+                tbl[qp][k] = (j as u32) | ((g_kuiDequantCoeff[qp][j & 7] as u32) << 16);
+                k += 1;
+            }
+            qp += 1;
+        }
+        Self(tbl)
+    }
+}
+
+static ZZ_DQ_4X4: ZzDq4x4 = ZzDq4x4::build();
+
+/// Compile-time mirror of `g_kuiZigzagScan8x8` (verified equal in unit tests) used to
+/// pack default 8x8 zigzag indices and dequant factors, de-interleaved by CAVLC sub-block.
+const ZIGZAG8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[repr(C, align(64))]
+struct ZzDq8x8([[[u32; 16]; 4]; 6]);
+
+impl ZzDq8x8 {
+    const fn build() -> Self {
+        let mut tbl = [[[0u32; 16]; 4]; 6];
+        let mut qp = 0;
+        while qp < 6 {
+            let mut sub = 0;
+            while sub < 4 {
+                let mut pos = 0;
+                while pos < 16 {
+                    let j = ZIGZAG8[(pos << 2) + sub] as usize;
+                    let dq = g_kuiDequantCoeff8x8[qp][j];
+                    assert!(dq <= 1024);
+                    tbl[qp][sub][pos] = (j as u32) | ((dq as u32) << 16);
+                    pos += 1;
+                }
+                sub += 1;
+            }
+            qp += 1;
+        }
+        Self(tbl)
+    }
+}
+
+static ZZ_DQ_8X8: ZzDq8x8 = ZzDq8x8::build();
+
+/// Maps neighbor nonzero counts (`0..=16`, or negative when unavailable) directly to the
+/// 4-row `FLAT_VLC.coeff_token` table index (`0..=3`), branchlessly.
+#[inline(always)]
+fn nc_idx_from_neighbors(na: i8, nb: i8) -> usize {
+    let s = if (na | nb) >= 0 {
+        (na as u8).wrapping_add(nb as u8)
+    } else {
+        (((na as i32).max(0) + (nb as i32).max(0)) as u8).wrapping_shl(1)
+    };
+    ((s > 2) as usize) + ((s > 6) as usize) + ((s > 14) as usize)
+}
+
 /// 64-bit MSB-aligned bitstream reader state handed between quad-block CAVLC loops.
 ///
-/// Hot loops unpack `(cache, remain, rest)` into local value variables (never passing
-/// `&mut` across cold helpers) so LLVM keeps all three in registers across an entire
-/// 4-block (8x8) group.
+/// Hot loops unpack `(cache, remain, rest)` into local value variables and sync back
+/// through `&mut` only inside cold helpers so LLVM keeps all three in registers across
+/// an entire 4-block (8x8) group.
 ///
 /// Invariant: exact bit cursor is `((buf_len - rest.len()) as isize) * 8 - (remain as isize)`.
 /// Calling `cavlc_ensure32!` guarantees `remain >= 32` whenever `rest.len() >= 4`; past
@@ -3599,53 +3688,59 @@ impl<'a> CavlcBitReader<'a> {
 
 #[cold]
 #[inline(never)]
-fn cavlc_refill_cold(cache: u64, remain: i32, rest: &[u8]) -> (u64, i32, &[u8]) {
+fn cavlc_refill_cold(br: &mut CavlcBitReader<'_>) {
+    let rest = br.rest;
     if rest.is_empty() {
-        return (cache, remain, rest);
+        return;
     }
     let n = rest.len().min(4);
     let mut bytes = [0u8; 4];
     bytes[..n].copy_from_slice(&rest[..n]);
     let w = u32::from_be_bytes(bytes) as u64;
-    let new_remain = remain + (n as i32) * 8;
-    let new_cache = if (0..=32).contains(&remain) {
-        cache | (w << (32 - remain) as u32)
-    } else {
-        cache
-    };
-    (new_cache, new_remain, &rest[n..])
+    let remain = br.remain;
+    if (0..=32).contains(&remain) {
+        br.cache |= w << (32 - remain) as u32;
+    }
+    br.remain = remain + (n as i32) * 8;
+    br.rest = &rest[n..];
+}
+
+#[cold]
+#[inline(never)]
+fn cavlc_is_eof_cold(br: &CavlcBitReader<'_>, remain: i32, rest_len: usize) -> bool {
+    (((br.buf_len - rest_len) as isize) << 3) - (remain as isize) > br.limit_bit
 }
 
 macro_rules! cavlc_ensure_n {
-    ($cache:ident, $remain:ident, $rest:ident, $min_bits:expr) => {
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $min_bits:expr) => {
         if $remain < $min_bits {
             if let Some((&chunk, tail)) = $rest.split_first_chunk::<4>() {
                 $cache |= (u32::from_be_bytes(chunk) as u64).wrapping_shl((32 - $remain) as u32);
                 $remain += 32;
                 $rest = tail;
             } else {
-                let (c, r, s) = cavlc_refill_cold($cache, $remain, $rest);
-                $cache = c;
-                $remain = r;
-                $rest = s;
+                $br.cache = $cache;
+                $br.remain = $remain;
+                $br.rest = $rest;
+                cavlc_refill_cold($br);
+                $cache = $br.cache;
+                $remain = $br.remain;
+                $rest = $br.rest;
             }
         }
     };
 }
 
 macro_rules! cavlc_ensure32 {
-    ($cache:ident, $remain:ident, $rest:ident) => {
-        cavlc_ensure_n!($cache, $remain, $rest, 32)
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident) => {
+        cavlc_ensure_n!($br, $cache, $remain, $rest, 32)
     };
 }
 
 macro_rules! cavlc_check_eof {
-    ($remain:ident, $rest:ident, $safe_rem:ident, $buf_len:ident, $limit_bit:ident, $lbl:lifetime) => {
-        if $rest.len() < $safe_rem {
-            let bp = ((($buf_len - $rest.len()) as isize) << 3) - ($remain as isize);
-            if bp > $limit_bit {
-                break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
-            }
+    ($br:ident, $remain:ident, $rest:ident, $lbl:lifetime) => {
+        if $rest.len() < $br.safe_rem_len && cavlc_is_eof_cold($br, $remain, $rest.len()) {
+            break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
         }
     };
 }
@@ -3653,29 +3748,29 @@ macro_rules! cavlc_check_eof {
 #[cold]
 #[inline(never)]
 fn cavlc_read_ct_sub_cold(
-    mut cache: u64,
-    mut remain: i32,
+    br: &mut CavlcBitReader<'_>,
     pVlcTable: &SVlcTable,
     nc_idx: usize,
     val: usize,
-) -> (u64, i32, usize, usize) {
-    cache = cache.wrapping_shl(8);
-    remain -= 8;
+) -> u16 {
+    let mut cache = br.cache.wrapping_shl(8);
+    let mut remain = br.remain - 8;
     let more = kpVlcTableMoreBitsCountList[nc_idx][val] as u32;
     let sub_idx = (cache >> (64 - more)) as usize;
     let entry = pVlcTable.kpCoeffTokenVlcTable[nc_idx + 1][val][sub_idx];
     let count = entry[1] as u32;
     cache = cache.wrapping_shl(count);
     remain -= count as i32;
+    br.cache = cache;
+    br.remain = remain;
     let pair = g_kuiVlcTrailingOneTotalCoeffTable[entry[0] as usize];
-    (cache, remain, pair[0] as usize, pair[1] as usize)
+    (pair[0] as u16) | ((pair[1] as u16) << 8)
 }
 
 macro_rules! cavlc_read_ct {
-    ($cache:ident, $remain:ident, $rest:ident, $vlc:expr, $na:expr, $nb:expr) => {{
-        let nc = wels_non_zero_count_average($na, $nb);
-        let nc_idx = ((nc >= 2) as usize) + ((nc >= 4) as usize) + ((nc >= 8) as usize);
-        cavlc_ensure32!($cache, $remain, $rest);
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $vlc:expr, $na:expr, $nb:expr) => {{
+        let nc_idx = nc_idx_from_neighbors($na, $nb);
+        cavlc_ensure32!($br, $cache, $remain, $rest);
         let val = ($cache >> 56) as usize;
         let e = FLAT_VLC.coeff_token[nc_idx][val];
         let bits = (e & 0x0f) as u32;
@@ -3684,30 +3779,31 @@ macro_rules! cavlc_read_ct {
             $remain -= bits as i32;
             (((e >> 4) & 3) as usize, (e >> 8) as usize)
         } else {
-            let (c, r, t1, tc) = cavlc_read_ct_sub_cold($cache, $remain, $vlc, nc_idx, val);
-            $cache = c;
-            $remain = r;
-            (t1, tc)
+            $br.cache = $cache;
+            $br.remain = $remain;
+            let packed = cavlc_read_ct_sub_cold($br, $vlc, nc_idx, val);
+            $cache = $br.cache;
+            $remain = $br.remain;
+            ((packed & 0xff) as usize, (packed >> 8) as usize)
         }
     }};
 }
 
 #[cold]
 #[inline(never)]
-fn cavlc_decode_level_escape_cold<'a>(
-    mut cache: u64,
-    mut remain: i32,
-    mut rest: &'a [u8],
+fn cavlc_decode_level_escape_cold(
+    br: &mut CavlcBitReader<'_>,
     lz: u32,
     suffix_len: u32,
     max_level_prefix: i32,
-) -> Option<(u64, i32, &'a [u8], i32)> {
+) -> Option<i32> {
     let prefix = lz as i32;
     if prefix > max_level_prefix {
         return None;
     }
-    cache = cache.wrapping_shl(lz + 1);
-    remain -= (lz + 1) as i32;
+    let mut cache = br.cache.wrapping_shl(lz + 1);
+    let mut remain = br.remain - (lz + 1) as i32;
+    let mut rest = br.rest;
     let suffix_bits = if prefix == 14 && suffix_len == 0 {
         4u32
     } else if prefix >= 15 {
@@ -3717,11 +3813,14 @@ fn cavlc_decode_level_escape_cold<'a>(
     };
     let mut suffix = 0i32;
     if suffix_bits > 0 {
-        cavlc_ensure32!(cache, remain, rest);
+        cavlc_ensure32!(br, cache, remain, rest);
         suffix = (cache >> (64 - suffix_bits)) as i32;
         cache = cache.wrapping_shl(suffix_bits);
         remain -= suffix_bits as i32;
     }
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
     let mut lc = (prefix.min(15) << suffix_len) + suffix;
     if prefix >= 15 && suffix_len == 0 {
         lc += 15;
@@ -3729,11 +3828,11 @@ fn cavlc_decode_level_escape_cold<'a>(
     if prefix >= 16 {
         lc += (1 << (prefix - 3)) - 4096;
     }
-    Some((cache, remain, rest, lc))
+    Some(lc)
 }
 
 macro_rules! cavlc_decode_levels_reg {
-    ($cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $t1:expr, $max_lp:expr, $lbl:lifetime) => {{
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $t1:expr, $max_lp:expr, $lbl:lifetime) => {{
         // Branchless 3-element write avoids LLVM's masked SSE2 auto-vectorization of `0..t1`.
         // Caller just read `coeff_token` (<= 16 bits after `ensure32`), so `remain >= 16 >= 3`.
         $levels[0] = (1 - (($cache >> 62) & 0x02) as i32) as _;
@@ -3746,7 +3845,7 @@ macro_rules! cavlc_decode_levels_reg {
             let mut suffix_len: u32 = if $tc > 10 && $t1 < 3 { 1 } else { 0 };
             let mut first_inc: i32 = if $t1 < 3 { 2 } else { 0 };
             for i in $t1..$tc {
-                cavlc_ensure32!($cache, $remain, $rest);
+                cavlc_ensure32!($br, $cache, $remain, $rest);
                 let lz = $cache.leading_zeros();
                 let mut lc = if lz < 14 {
                     // Since bit `63 - lz` is 1 and higher bits are 0, shifting right by
@@ -3758,13 +3857,14 @@ macro_rules! cavlc_decode_levels_reg {
                     $remain -= total as i32;
                     ((lz as i32) - 1).wrapping_shl(suffix_len) + top
                 } else {
-                    match cavlc_decode_level_escape_cold(
-                        $cache, $remain, $rest, lz, suffix_len, $max_lp,
-                    ) {
-                        Some((c, r, s, v)) => {
-                            $cache = c;
-                            $remain = r;
-                            $rest = s;
+                    $br.cache = $cache;
+                    $br.remain = $remain;
+                    $br.rest = $rest;
+                    match cavlc_decode_level_escape_cold($br, lz, suffix_len, $max_lp) {
+                        Some(v) => {
+                            $cache = $br.cache;
+                            $remain = $br.remain;
+                            $rest = $br.rest;
                             v
                         }
                         None => break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_LEVEL),
@@ -3776,22 +3876,27 @@ macro_rules! cavlc_decode_levels_reg {
                 let lev = (((lc + 2) >> 1) ^ sign) - sign;
                 $levels[i] = lev as _;
 
-                suffix_len += (suffix_len == 0) as u32;
-                let thresh = 3u32 << (suffix_len - 1);
-                suffix_len += (lev.unsigned_abs() > thresh && suffix_len < 6) as u32;
+                // `|lev| = (lc + 2) >> 1 > 3 << (sl1 - 1)` iff `lc >= 3 << sl1` for all
+                // valid non-negative `lc` (`<= 127_952` at `MAX_LEVEL_PREFIX_HIGH`).
+                let sl1 = suffix_len.max(1);
+                suffix_len = sl1 + ((lc as u32) >= (3u32 << sl1) && sl1 < 6) as u32;
             }
         }
     }};
 }
 
 macro_rules! cavlc_read_tz_luma {
-    ($cache:ident, $remain:ident, $rest:ident, $tc:expr) => {{
-        cavlc_ensure_n!($cache, $remain, $rest, 10);
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $tc:expr) => {{
+        // Exact DP over H.264 Table 9-10 for `tc + zeros_left <= 16`: `total_zeros`
+        // uses `<= 6` bits for `tc >= 2` (`<= 9` for `tc == 1`, zero `run_before` codes),
+        // and all non-escape `run_before` codes combined use `<= 24` bits (peak: `tc=9,
+        // zeros_left=7`). Ensuring 30 bits here removes every refill from the scatter loop.
+        cavlc_ensure_n!($br, $cache, $remain, $rest, 30);
         if $tc == 1 {
             let e = FLAT_VLC.tz_tc1[($cache >> 55) as usize];
-            $cache = $cache.wrapping_shl(e[1] as u32);
-            $remain -= e[1] as i32;
-            e[0] as usize
+            $cache = $cache.wrapping_shl((e >> 4) as u32);
+            $remain -= (e >> 4) as i32;
+            (e & 0x0f) as usize
         } else {
             let e = FLAT_VLC.tz_2_15[$tc & 15][($cache >> 58) as usize];
             $cache = $cache.wrapping_shl((e >> 4) as u32);
@@ -3803,66 +3908,58 @@ macro_rules! cavlc_read_tz_luma {
 
 #[cold]
 #[inline(never)]
-fn cavlc_run_before_escape_cold<'a>(
-    mut cache: u64,
-    mut remain: i32,
-    mut rest: &'a [u8],
-    zeros_left: usize,
-) -> Option<(u64, i32, &'a [u8], usize)> {
-    cavlc_ensure32!(cache, remain, rest);
+fn cavlc_run_before_escape_cold(br: &mut CavlcBitReader<'_>, zeros_left: usize) -> i32 {
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    cavlc_ensure32!(br, cache, remain, rest);
     let prefix_bits = cache.leading_zeros() as usize + 1;
     let run = prefix_bits + 6;
     if run > zeros_left {
-        return None;
+        return -1;
     }
-    cache = cache.wrapping_shl(prefix_bits as u32);
-    remain -= prefix_bits as i32;
-    Some((cache, remain, rest, run))
+    br.cache = cache.wrapping_shl(prefix_bits as u32);
+    br.remain = remain - prefix_bits as i32;
+    br.rest = rest;
+    run as i32
 }
 
 macro_rules! cavlc_scatter_down_reg {
-    ($cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $zeros_left:expr, $lbl:lifetime, $emit:expr) => {{
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $zeros_left:expr, $pos_off:expr, $lbl:lifetime, $emit:expr) => {{
         let mut zeros_left: usize = $zeros_left;
-        let mut pos = $tc - 1 + zeros_left;
-        let mut done = false;
+        let mut pos = $pos_off + $tc - 1 + zeros_left;
         let mut emit = $emit;
         for i in 0..($tc - 1) {
             emit(pos, $levels[i]);
-            if zeros_left == 0 {
-                for k in (i + 1)..$tc {
-                    pos -= 1;
-                    emit(pos, $levels[k]);
-                }
-                done = true;
-                break;
-            }
-            cavlc_ensure_n!($cache, $remain, $rest, 3);
+            // Caller ensured enough buffered bits for all non-escape `run_before` codes
+            // (<= 24 bits for luma, <= 2 for chroma DC) when decoding `total_zeros`, and
+            // `cavlc_run_before_escape_cold` refills to >= 32 bits before consuming <= 9.
+            // Row 0 of `FLAT_VLC.run_before` is all zeros (`bits = 0, run = 0`), so
+            // `zeros_left == 0` stays branchless without consuming bits.
             let e = FLAT_VLC.run_before[zeros_left & 15][($cache >> 61) as usize];
             $cache = $cache.wrapping_shl((e >> 4) as u32);
             $remain -= (e >> 4) as i32;
             let mut run = (e & 0x0f) as usize;
             if run >= 7 {
-                match cavlc_run_before_escape_cold($cache, $remain, $rest, zeros_left) {
-                    Some((c, r, s, rv)) => {
-                        $cache = c;
-                        $remain = r;
-                        $rest = s;
-                        run = rv;
-                    }
-                    None => {
-                        break $lbl GENERATE_ERROR_NO(
-                            ERR_LEVEL_MB_DATA,
-                            ERR_INFO_CAVLC_INVALID_RUN_BEFORE,
-                        );
-                    }
+                $br.cache = $cache;
+                $br.remain = $remain;
+                $br.rest = $rest;
+                let rv = cavlc_run_before_escape_cold($br, zeros_left);
+                if rv < 0 {
+                    break $lbl GENERATE_ERROR_NO(
+                        ERR_LEVEL_MB_DATA,
+                        ERR_INFO_CAVLC_INVALID_RUN_BEFORE,
+                    );
                 }
+                $cache = $br.cache;
+                $remain = $br.remain;
+                $rest = $br.rest;
+                run = rv as usize;
             }
             zeros_left -= run;
             pos -= run + 1;
         }
-        if !done {
-            emit(pos, $levels[$tc - 1]);
-        }
+        emit(pos, $levels[$tc - 1]);
     }};
 }
 
@@ -3887,27 +3984,24 @@ fn decode_cavlc_4x4_quad_default(
     br: &mut CavlcBitReader<'_>,
     pVlcTable: &SVlcTable,
     nzc: &mut [u8; 48],
-    dequant: &[u16; 8],
+    zz_dq: &[u32; 16],
     blk64: &mut [i16; 64],
     meta: u32,
 ) -> i32 {
     let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
     let zz_off = ((meta >> 8) & 0xff) as usize;
     let max_num = ((meta >> 16) & 0xff) as usize;
-    let max_lp = ((meta >> 24) & 0xff) as i32;
 
     let mut cache = br.cache;
     let mut remain = br.remain;
     let mut rest = br.rest;
-    let buf_len = br.buf_len;
-    let limit_bit = br.limit_bit;
-    let safe_rem = br.safe_rem_len;
     let mut levels = [0i16; 16];
 
     let ret = 'quad: {
         for q in 0..4usize {
             let nzc_idx = nzc_base + ((q & 1) | ((q & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
+                br,
                 cache,
                 remain,
                 rest,
@@ -3916,53 +4010,50 @@ fn decode_cavlc_4x4_quad_default(
                 nzc[nzc_idx - 8] as i8
             );
             nzc[nzc_idx] = tc as u8;
-            if tc == 0 {
-                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
-                continue;
-            }
-            let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
-            if tc == 1 && t1 == 1 {
-                // `coeff_token` consumed <= 16 bits after `ensure32`, so `remain >= 16 >= 1 + 9`.
-                let neg = (cache as i64) < 0;
-                cache = cache.wrapping_shl(1);
-                remain -= 1;
-                let tz = if 1 < max_num {
-                    let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
-                    cache = cache.wrapping_shl(e[1] as u32);
-                    remain -= e[1] as i32;
-                    e[0] as usize
+            if tc != 0 {
+                let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
+                if tc == 1 && t1 == 1 {
+                    // `coeff_token` consumed <= 16 bits after `ensure32`, so `remain >= 16 >= 1 + 9`.
+                    let neg = (cache as i64) < 0;
+                    cache = cache.wrapping_shl(1);
+                    remain -= 1;
+                    let tz = if 1 < max_num {
+                        let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
+                        cache = cache.wrapping_shl((e >> 4) as u32);
+                        remain -= (e >> 4) as i32;
+                        (e & 0x0f) as usize
+                    } else {
+                        0
+                    };
+                    if tz + 1 > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    let p = zz_dq[(zz_off + tz) & 15];
+                    let dq = (p >> 16) as i16;
+                    blk[(p & 15) as usize] = if neg { dq.wrapping_neg() } else { dq };
                 } else {
-                    0
-                };
-                if tz + 1 > max_num {
-                    break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    if t1 > 3 || tc > 16 {
+                        break 'quad GENERATE_ERROR_NO(
+                            ERR_LEVEL_MB_DATA,
+                            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                        );
+                    }
+                    cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, (meta >> 24) as i32, 'quad);
+                    let zeros_left = if tc < max_num {
+                        cavlc_read_tz_luma!(br, cache, remain, rest, tc)
+                    } else {
+                        0
+                    };
+                    if zeros_left + tc > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, zz_off, 'quad, |pos: usize, lev: i16| {
+                        let p = zz_dq[pos & 15];
+                        blk[(p & 15) as usize] = lev.wrapping_mul((p >> 16) as i16);
+                    });
                 }
-                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
-                let j = (g_kuiZigzagScan[(zz_off + tz) & 15] & 15) as usize;
-                let dq = dequant[j & 7] as i16;
-                blk[j] = if neg { dq.wrapping_neg() } else { dq };
-                continue;
             }
-            if t1 > 3 || tc > 16 {
-                break 'quad GENERATE_ERROR_NO(
-                    ERR_LEVEL_MB_DATA,
-                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-                );
-            }
-            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
-            let zeros_left = if tc < max_num {
-                cavlc_read_tz_luma!(cache, remain, rest, tc)
-            } else {
-                0
-            };
-            if zeros_left + tc > max_num {
-                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
-            }
-            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i16| {
-                let j = (g_kuiZigzagScan[(zz_off + pos) & 15] & 15) as usize;
-                blk[j] = lev.wrapping_mul(dequant[j & 7] as i16);
-            });
-            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+            cavlc_check_eof!(br, remain, rest, 'quad);
         }
         ERR_NONE
     };
@@ -3973,6 +4064,7 @@ fn decode_cavlc_4x4_quad_default(
     ret
 }
 
+#[cold]
 #[inline(never)]
 fn decode_cavlc_4x4_quad_custom(
     br: &mut CavlcBitReader<'_>,
@@ -3985,20 +4077,17 @@ fn decode_cavlc_4x4_quad_custom(
     let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
     let zz_off = ((meta >> 8) & 0xff) as usize;
     let max_num = ((meta >> 16) & 0xff) as usize;
-    let max_lp = ((meta >> 24) & 0xff) as i32;
 
     let mut cache = br.cache;
     let mut remain = br.remain;
     let mut rest = br.rest;
-    let buf_len = br.buf_len;
-    let limit_bit = br.limit_bit;
-    let safe_rem = br.safe_rem_len;
     let mut levels = [0i32; 16];
 
     let ret = 'quad: {
         for q in 0..4usize {
             let nzc_idx = nzc_base + ((q & 1) | ((q & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
+                br,
                 cache,
                 remain,
                 rest,
@@ -4007,31 +4096,29 @@ fn decode_cavlc_4x4_quad_custom(
                 nzc[nzc_idx - 8] as i8
             );
             nzc[nzc_idx] = tc as u8;
-            if tc == 0 {
-                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
-                continue;
+            if tc != 0 {
+                if t1 > 3 || tc > 16 {
+                    break 'quad GENERATE_ERROR_NO(
+                        ERR_LEVEL_MB_DATA,
+                        ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                    );
+                }
+                cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, (meta >> 24) as i32, 'quad);
+                let zeros_left = if tc < max_num {
+                    cavlc_read_tz_luma!(br, cache, remain, rest, tc)
+                } else {
+                    0
+                };
+                if zeros_left + tc > max_num {
+                    break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                }
+                let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
+                cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, zz_off, 'quad, |pos: usize, lev: i32| {
+                    let j = (g_kuiZigzagScan[pos & 15] & 15) as usize;
+                    blk[j] = ((lev as i64 * dequant[j] as i64 + 8) >> 4) as i16;
+                });
             }
-            if t1 > 3 || tc > 16 {
-                break 'quad GENERATE_ERROR_NO(
-                    ERR_LEVEL_MB_DATA,
-                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-                );
-            }
-            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
-            let zeros_left = if tc < max_num {
-                cavlc_read_tz_luma!(cache, remain, rest, tc)
-            } else {
-                0
-            };
-            if zeros_left + tc > max_num {
-                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
-            }
-            let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
-            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
-                let j = (g_kuiZigzagScan[(zz_off + pos) & 15] & 15) as usize;
-                blk[j] = ((lev as i64 * dequant[j] as i64 + 8) >> 4) as i16;
-            });
-            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+            cavlc_check_eof!(br, remain, rest, 'quad);
         }
         ERR_NONE
     };
@@ -4043,7 +4130,161 @@ fn decode_cavlc_4x4_quad_custom(
 }
 
 #[inline(never)]
-fn decode_cavlc_8x8_quad(
+fn decode_cavlc_8x8_quad_default(
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    nzc: &mut [u8; 48],
+    zz_dq: &[[u32; 16]; 4],
+    blk64: &mut [i16; 64],
+    meta: u32,
+) -> i32 {
+    let nzc_base = ((meta & 0xff) as usize).clamp(8, 38);
+    let qp_div6 = ((meta >> 8) & 0x0f).min(8);
+    let max_num = ((meta >> 16) & 0xff) as usize;
+
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    let mut levels = [0i32; 16];
+
+    let ret = 'quad: {
+        for idx4x4 in 0..4usize {
+            let nzc_idx = nzc_base + ((idx4x4 & 1) | ((idx4x4 & 2) << 2));
+            let (t1, tc) = cavlc_read_ct!(
+                br,
+                cache,
+                remain,
+                rest,
+                pVlcTable,
+                nzc[nzc_idx - 1] as i8,
+                nzc[nzc_idx - 8] as i8
+            );
+            nzc[nzc_idx] = tc as u8;
+            if tc != 0 {
+                let sub_zz_dq = &zz_dq[idx4x4];
+                if tc == 1 && t1 == 1 {
+                    let neg = (cache as i64) < 0;
+                    cache = cache.wrapping_shl(1);
+                    remain -= 1;
+                    let tz = if 1 < max_num {
+                        let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
+                        cache = cache.wrapping_shl((e >> 4) as u32);
+                        remain -= (e >> 4) as i32;
+                        (e & 0x0f) as usize
+                    } else {
+                        0
+                    };
+                    if tz + 1 > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    let p = sub_zz_dq[tz & 15];
+                    let j = (p & 63) as usize;
+                    let d = (p >> 16) as i32;
+                    let signed_d = if neg { -d } else { d };
+                    blk64[j] = if qp_div6 >= 6 {
+                        signed_d.wrapping_shl(qp_div6 - 6) as i16
+                    } else {
+                        ((signed_d + (1i32 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
+                    };
+                } else {
+                    if t1 > 3 || tc > 16 {
+                        break 'quad GENERATE_ERROR_NO(
+                            ERR_LEVEL_MB_DATA,
+                            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                        );
+                    }
+                    cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, (meta >> 24) as i32, 'quad);
+                    let zeros_left = if tc < max_num {
+                        cavlc_read_tz_luma!(br, cache, remain, rest, tc)
+                    } else {
+                        0
+                    };
+                    if zeros_left + tc > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    if qp_div6 >= 6 {
+                        let shift = qp_div6 - 6;
+                        cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, 0, 'quad, |pos: usize, lev: i32| {
+                            let p = sub_zz_dq[pos & 15];
+                            let j = (p & 63) as usize;
+                            let dq = (p >> 16) as i32;
+                            blk64[j] = lev.wrapping_mul(dq).wrapping_shl(shift) as i16;
+                        });
+                    } else {
+                        let round = 1i32 << (5 - qp_div6);
+                        let shift = 6 - qp_div6;
+                        cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, 0, 'quad, |pos: usize, lev: i32| {
+                            let p = sub_zz_dq[pos & 15];
+                            let j = (p & 63) as usize;
+                            let dq = (p >> 16) as i32;
+                            blk64[j] = (lev.wrapping_mul(dq).wrapping_add(round) >> shift) as i16;
+                        });
+                    }
+                }
+            }
+            cavlc_check_eof!(br, remain, rest, 'quad);
+        }
+        ERR_NONE
+    };
+
+    br.cache = cache;
+    br.remain = remain;
+    br.rest = rest;
+    ret
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cavlc_8x8_quads_slow(
+    pCtx: &SliceCtx<'_>,
+    br: &mut CavlcBitReader<'_>,
+    pVlcTable: &SVlcTable,
+    pNonZeroCount: &mut [u8; 48],
+    scaled_tcoeff_mb: &mut [i16],
+    use_custom: bool,
+    is_intra: bool,
+    luma_qp: u8,
+    uiCbpL: u32,
+    iScanIdxStart: usize,
+    max_num: usize,
+    max_level_prefix: i32,
+) -> i32 {
+    let prop_idx = if is_intra { 0 } else { 1 };
+    let dq8x8: &[u16; 64] = if use_custom {
+        &pCtx.pDequant_coeff_buffer8x8[prop_idx][luma_qp as usize]
+    } else {
+        &g_kuiDequantCoeff8x8[luma_qp as usize]
+    };
+    for q in 0..4usize {
+        let nzc_base = LUMA_QUAD_NZC_BASE[q];
+        if (uiCbpL & (1 << q)) != 0 {
+            let blk64: &mut [i16; 64] = (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
+                .try_into()
+                .unwrap();
+            *blk64 = [0; 64];
+            let meta = (nzc_base as u64)
+                | ((iScanIdxStart as u64) << 8)
+                | ((max_num as u64) << 16)
+                | ((luma_qp as u64) << 24)
+                | ((max_level_prefix as u64) << 32);
+            let r = decode_cavlc_8x8_quad_custom(br, pVlcTable, pNonZeroCount, dq8x8, blk64, meta);
+            if r != ERR_NONE {
+                return r;
+            }
+        } else {
+            pNonZeroCount[nzc_base] = 0;
+            pNonZeroCount[nzc_base + 1] = 0;
+            pNonZeroCount[nzc_base + 8] = 0;
+            pNonZeroCount[nzc_base + 9] = 0;
+        }
+    }
+    ERR_NONE
+}
+
+#[cold]
+#[inline(never)]
+fn decode_cavlc_8x8_quad_custom(
     br: &mut CavlcBitReader<'_>,
     pVlcTable: &SVlcTable,
     nzc: &mut [u8; 48],
@@ -4061,15 +4302,13 @@ fn decode_cavlc_8x8_quad(
     let mut cache = br.cache;
     let mut remain = br.remain;
     let mut rest = br.rest;
-    let buf_len = br.buf_len;
-    let limit_bit = br.limit_bit;
-    let safe_rem = br.safe_rem_len;
     let mut levels = [0i32; 16];
 
     let ret = 'quad: {
         for idx4x4 in 0..4usize {
             let nzc_idx = nzc_base + ((idx4x4 & 1) | ((idx4x4 & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
+                br,
                 cache,
                 remain,
                 rest,
@@ -4078,66 +4317,63 @@ fn decode_cavlc_8x8_quad(
                 nzc[nzc_idx - 8] as i8
             );
             nzc[nzc_idx] = tc as u8;
-            if tc == 0 {
-                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
-                continue;
-            }
-            if tc == 1 && t1 == 1 {
-                let neg = (cache as i64) < 0;
-                cache = cache.wrapping_shl(1);
-                remain -= 1;
-                let tz = if 1 < max_num {
-                    let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
-                    cache = cache.wrapping_shl(e[1] as u32);
-                    remain -= e[1] as i32;
-                    e[0] as usize
+            if tc != 0 {
+                if tc == 1 && t1 == 1 {
+                    let neg = (cache as i64) < 0;
+                    cache = cache.wrapping_shl(1);
+                    remain -= 1;
+                    let tz = if 1 < max_num {
+                        let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
+                        cache = cache.wrapping_shl((e >> 4) as u32);
+                        remain -= (e >> 4) as i32;
+                        (e & 0x0f) as usize
+                    } else {
+                        0
+                    };
+                    if tz + 1 > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    let j = (g_kuiZigzagScan8x8[(scan_start + (tz << 2) + idx4x4) & 63] & 63) as usize;
+                    let d = dequant[j] as i32;
+                    let signed_d = if neg { -d } else { d };
+                    blk64[j] = if qp >= 36 {
+                        (signed_d << (qp_div6 - 6)) as i16
+                    } else {
+                        ((signed_d + (1i32 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
+                    };
                 } else {
-                    0
-                };
-                if tz + 1 > max_num {
-                    break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    if t1 > 3 || tc > 16 {
+                        break 'quad GENERATE_ERROR_NO(
+                            ERR_LEVEL_MB_DATA,
+                            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
+                        );
+                    }
+                    cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, max_lp, 'quad);
+                    let zeros_left = if tc < max_num {
+                        cavlc_read_tz_luma!(br, cache, remain, rest, tc)
+                    } else {
+                        0
+                    };
+                    if zeros_left + tc > max_num {
+                        break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                    }
+                    if qp >= 36 {
+                        let shift = qp_div6 - 6;
+                        cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, 0, 'quad, |pos: usize, lev: i32| {
+                            let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
+                            blk64[j] = ((lev as i64 * dequant[j] as i64) << shift) as i16;
+                        });
+                    } else {
+                        let round = 1i64 << (5 - qp_div6);
+                        let shift = 6 - qp_div6;
+                        cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, 0, 'quad, |pos: usize, lev: i32| {
+                            let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
+                            blk64[j] = ((lev as i64 * dequant[j] as i64 + round) >> shift) as i16;
+                        });
+                    }
                 }
-                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
-                let j = (g_kuiZigzagScan8x8[(scan_start + (tz << 2) + idx4x4) & 63] & 63) as usize;
-                let d = dequant[j] as i32;
-                let signed_d = if neg { -d } else { d };
-                blk64[j] = if qp >= 36 {
-                    (signed_d << (qp_div6 - 6)) as i16
-                } else {
-                    ((signed_d + (1i32 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
-                };
-                continue;
             }
-            if t1 > 3 || tc > 16 {
-                break 'quad GENERATE_ERROR_NO(
-                    ERR_LEVEL_MB_DATA,
-                    ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-                );
-            }
-            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'quad);
-            let zeros_left = if tc < max_num {
-                cavlc_read_tz_luma!(cache, remain, rest, tc)
-            } else {
-                0
-            };
-            if zeros_left + tc > max_num {
-                break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
-            }
-            if qp >= 36 {
-                let shift = qp_div6 - 6;
-                cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
-                    let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
-                    blk64[j] = ((lev as i64 * dequant[j] as i64) << shift) as i16;
-                });
-            } else {
-                let round = 1i64 << (5 - qp_div6);
-                let shift = 6 - qp_div6;
-                cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'quad, |pos: usize, lev: i32| {
-                    let j = (g_kuiZigzagScan8x8[(scan_start + (pos << 2) + idx4x4) & 63] & 63) as usize;
-                    blk64[j] = ((lev as i64 * dequant[j] as i64 + round) >> shift) as i16;
-                });
-            }
-            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+            cavlc_check_eof!(br, remain, rest, 'quad);
         }
         ERR_NONE
     };
@@ -4161,14 +4397,12 @@ fn cavlc_block_i16_dc(
     let mut cache = br.cache;
     let mut remain = br.remain;
     let mut rest = br.rest;
-    let buf_len = br.buf_len;
-    let limit_bit = br.limit_bit;
-    let safe_rem = br.safe_rem_len;
     let mut dc = [0i32; 16];
 
     let (ret, has_dc) = 'blk: {
         let nzc_idx = g_kuiCache48CountScan4Idx[0] as usize;
         let (t1, tc) = cavlc_read_ct!(
+            br,
             cache,
             remain,
             rest,
@@ -4177,9 +4411,7 @@ fn cavlc_block_i16_dc(
             nzc[nzc_idx - 8] as i8
         );
         if tc == 0 {
-            if rest.len() < safe_rem
-                && (((buf_len - rest.len()) as isize) << 3) - (remain as isize) > limit_bit
-            {
+            if rest.len() < br.safe_rem_len && cavlc_is_eof_cold(br, remain, rest.len()) {
                 break 'blk (GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE), false);
             }
             break 'blk (ERR_NONE, false);
@@ -4195,20 +4427,20 @@ fn cavlc_block_i16_dc(
         }
         let mut levels = [0i32; 16];
         let r = 'inner: {
-            cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'inner);
+            cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, max_lp, 'inner);
             let zeros_left = if tc < 16 {
-                cavlc_read_tz_luma!(cache, remain, rest, tc)
+                cavlc_read_tz_luma!(br, cache, remain, rest, tc)
             } else {
                 0
             };
             if zeros_left + tc > 16 {
                 break 'inner GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
             }
-            cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'inner, |pos: usize, lev: i32| {
+            cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, 0, 'inner, |pos: usize, lev: i32| {
                 let slot = ((g_kuiLumaDcZigzagScan[pos & 15] >> 4) & 15) as usize;
                 dc[slot] = lev;
             });
-            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'inner);
+            cavlc_check_eof!(br, remain, rest, 'inner);
             ERR_NONE
         };
         (r, r == ERR_NONE)
@@ -4234,13 +4466,10 @@ fn cavlc_block_chroma_dc(
     let mut cache = br.cache;
     let mut remain = br.remain;
     let mut rest = br.rest;
-    let buf_len = br.buf_len;
-    let limit_bit = br.limit_bit;
-    let safe_rem = br.safe_rem_len;
     let mut dc = [0i32; 4];
 
     let ret = 'blk: {
-        cavlc_ensure32!(cache, remain, rest);
+        cavlc_ensure32!(br, cache, remain, rest);
         let e = FLAT_VLC.chroma_dc_ct[(cache >> 56) as usize];
         let bits = (e & 0x0f) as u32;
         cache = cache.wrapping_shl(bits);
@@ -4248,22 +4477,23 @@ fn cavlc_block_chroma_dc(
         let t1 = ((e >> 4) & 3) as usize;
         let tc = (e >> 8) as usize;
         if tc == 0 {
-            cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'blk);
+            cavlc_check_eof!(br, remain, rest, 'blk);
             br.cache = cache;
             br.remain = remain;
             br.rest = rest;
             return ERR_NONE;
         }
-        if t1 > 3 || tc > 16 {
+        if t1 > 3 || tc > 4 {
             break 'blk GENERATE_ERROR_NO(
                 ERR_LEVEL_MB_DATA,
                 ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
             );
         }
-        let mut levels = [0i32; 16];
-        cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_lp, 'blk);
+        let mut levels = [0i32; 4];
+        cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, max_lp, 'blk);
         let zeros_left = if tc < 4 {
-            cavlc_ensure32!(cache, remain, rest);
+            // `tz_chroma` is <= 3 bits; all chroma DC `run_before` codes sum to <= 2 bits.
+            cavlc_ensure_n!(br, cache, remain, rest, 5);
             let ze = FLAT_VLC.tz_chroma[tc & 3][(cache >> 61) as usize];
             cache = cache.wrapping_shl((ze >> 4) as u32);
             remain -= (ze >> 4) as i32;
@@ -4274,10 +4504,20 @@ fn cavlc_block_chroma_dc(
         if zeros_left + tc > 4 {
             break 'blk GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
         }
-        cavlc_scatter_down_reg!(cache, remain, rest, levels, tc, zeros_left, 'blk, |pos: usize, lev: i32| {
-            dc[pos & 3] = lev;
-        });
-        cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'blk);
+        // Chroma DC has `tc <= 4` and `zeros_left <= 3`, so `run_before` never escapes (`run <= 3`).
+        let mut zl = zeros_left;
+        let mut pos = tc - 1 + zl;
+        for i in 0..(tc - 1) {
+            dc[pos & 3] = levels[i];
+            let re = FLAT_VLC.run_before[zl & 3][(cache >> 61) as usize];
+            cache = cache.wrapping_shl((re >> 4) as u32);
+            remain -= (re >> 4) as i32;
+            let run = (re & 0x03) as usize;
+            zl -= run;
+            pos -= run + 1;
+        }
+        dc[pos & 3] = levels[tc - 1];
+        cavlc_check_eof!(br, remain, rest, 'blk);
         ERR_NONE
     };
 
@@ -4307,7 +4547,7 @@ fn cavlc_decode_levels(
     let mut remain = br.remain;
     let mut rest = br.rest;
     let r = 't: {
-        cavlc_decode_levels_reg!(cache, remain, rest, levels, tc, t1, max_level_prefix, 't);
+        cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, max_level_prefix, 't);
         ERR_NONE
     };
     br.cache = cache;
@@ -4318,16 +4558,14 @@ fn cavlc_decode_levels(
 
 #[inline(always)]
 fn copy_nzc_4(dst: &mut [i8; 24], at: usize, src: &[u8; 48], from: usize) {
-    for k in 0..4 {
-        dst[at + k] = src[from + k] as i8;
-    }
+    let s = &src[from..from + 4];
+    dst[at..at + 4].copy_from_slice(&[s[0] as i8, s[1] as i8, s[2] as i8, s[3] as i8]);
 }
 
 #[inline(always)]
 fn copy_nzc_2(dst: &mut [i8; 24], at: usize, src: &[u8; 48], from: usize) {
-    for k in 0..2 {
-        dst[at + k] = src[from + k] as i8;
-    }
+    let s = &src[from..from + 2];
+    dst[at..at + 2].copy_from_slice(&[s[0] as i8, s[1] as i8]);
 }
 
 const LUMA_QUAD_NZC_BASE: [usize; 4] = [9, 11, 25, 27];
@@ -4409,7 +4647,7 @@ pub fn decode_mb_cavlc_residual(
                             &mut br,
                             pVlcTable,
                             pNonZeroCount,
-                            &g_kuiDequantCoeff[luma_qp as usize],
+                            &ZZ_DQ_4X4.0[luma_qp as usize],
                             blk64,
                             meta,
                         )
@@ -4439,41 +4677,53 @@ pub fn decode_mb_cavlc_residual(
                 0
             };
             if is_8x8 {
-                let prop_idx = if is_intra { 0 } else { 1 };
-                let dq8x8: &[u16; 64] = if use_custom {
-                    &pCtx.pDequant_coeff_buffer8x8[prop_idx][luma_qp as usize]
-                } else {
-                    &g_kuiDequantCoeff8x8[luma_qp as usize]
-                };
-                for q in 0..4usize {
-                    let nzc_base = LUMA_QUAD_NZC_BASE[q];
-                    if (uiCbpL & (1 << q)) != 0 {
-                        let blk64: &mut [i16; 64] =
-                            (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
-                                .try_into()
-                                .unwrap();
-                        *blk64 = [0; 64];
-                        let meta = (nzc_base as u64)
-                            | ((iScanIdxStart as u64) << 8)
-                            | ((max_num as u64) << 16)
-                            | ((luma_qp as u64) << 24)
-                            | ((max_level_prefix as u64) << 32);
-                        let r = decode_cavlc_8x8_quad(
-                            &mut br,
-                            pVlcTable,
-                            pNonZeroCount,
-                            dq8x8,
-                            blk64,
-                            meta,
-                        );
-                        if r != ERR_NONE {
-                            break 'decode r;
+                if !use_custom && iScanIdxStart == 0 {
+                    let qp_div6 = (luma_qp / 6) as usize;
+                    let zz_dq = &ZZ_DQ_8X8.0[(luma_qp as usize) - qp_div6 * 6];
+                    for q in 0..4usize {
+                        let nzc_base = LUMA_QUAD_NZC_BASE[q];
+                        if (uiCbpL & (1 << q)) != 0 {
+                            let blk64: &mut [i16; 64] =
+                                (&mut scaled_tcoeff_mb[(q << 6)..((q + 1) << 6)])
+                                    .try_into()
+                                    .unwrap();
+                            *blk64 = [0; 64];
+                            let meta = pack_quad_4x4(nzc_base, qp_div6, max_num, max_level_prefix);
+                            let r = decode_cavlc_8x8_quad_default(
+                                &mut br,
+                                pVlcTable,
+                                pNonZeroCount,
+                                zz_dq,
+                                blk64,
+                                meta,
+                            );
+                            if r != ERR_NONE {
+                                break 'decode r;
+                            }
+                        } else {
+                            pNonZeroCount[nzc_base] = 0;
+                            pNonZeroCount[nzc_base + 1] = 0;
+                            pNonZeroCount[nzc_base + 8] = 0;
+                            pNonZeroCount[nzc_base + 9] = 0;
                         }
-                    } else {
-                        pNonZeroCount[nzc_base] = 0;
-                        pNonZeroCount[nzc_base + 1] = 0;
-                        pNonZeroCount[nzc_base + 8] = 0;
-                        pNonZeroCount[nzc_base + 9] = 0;
+                    }
+                } else {
+                    let r = decode_cavlc_8x8_quads_slow(
+                        pCtx,
+                        &mut br,
+                        pVlcTable,
+                        pNonZeroCount,
+                        scaled_tcoeff_mb,
+                        use_custom,
+                        is_intra,
+                        luma_qp,
+                        uiCbpL,
+                        iScanIdxStart,
+                        max_num,
+                        max_level_prefix,
+                    );
+                    if r != ERR_NONE {
+                        break 'decode r;
                     }
                 }
             } else {
@@ -4492,7 +4742,7 @@ pub fn decode_mb_cavlc_residual(
                                 &mut br,
                                 pVlcTable,
                                 pNonZeroCount,
-                                &g_kuiDequantCoeff[luma_qp as usize],
+                                &ZZ_DQ_4X4.0[luma_qp as usize],
                                 blk64,
                                 meta,
                             )
@@ -4560,7 +4810,7 @@ pub fn decode_mb_cavlc_residual(
                             &mut br,
                             pVlcTable,
                             pNonZeroCount,
-                            &g_kuiDequantCoeff[qp],
+                            &ZZ_DQ_4X4.0[qp],
                             planes[i],
                             meta,
                         )
@@ -5234,7 +5484,7 @@ mod tests {
         let mut blk64 = [0i16; 64];
         let meta = pack_quad_4x4(9, 0, 16, MAX_LEVEL_PREFIX_HIGH);
         assert_eq!(
-            decode_cavlc_4x4_quad_default(&mut br, &t, &mut nzc, &g_kuiDequantCoeff[26], &mut blk64, meta),
+            decode_cavlc_4x4_quad_default(&mut br, &t, &mut nzc, &ZZ_DQ_4X4.0[26], &mut blk64, meta),
             ERR_NONE
         );
         assert_eq!(nzc[9], 1);
@@ -5243,5 +5493,372 @@ mod tests {
         assert_eq!(nzc[18], 0);
         assert_eq!(blk64[1], g_kuiDequantCoeff[26][1] as i16);
         assert_eq!(blk64[16], -(g_kuiDequantCoeff[26][0] as i16));
+    }
+
+    #[test]
+    fn test_nc_idx_and_zz_dq_4x4() {
+        for na in -1..=16i8 {
+            for nb in -1..=16i8 {
+                let nc = wels_non_zero_count_average(na, nb) as usize;
+                assert_eq!(nc_idx_from_neighbors(na, nb), g_kuiNcMapTable[nc] as usize);
+            }
+        }
+        assert_eq!(ZIGZAG4, g_kuiZigzagScan);
+        for qp in 0..52 {
+            for k in 0..16 {
+                let p = ZZ_DQ_4X4.0[qp][k];
+                let j = g_kuiZigzagScan[k] as usize;
+                assert_eq!((p & 15) as usize, j);
+                assert_eq!((p >> 16) as u16, g_kuiDequantCoeff[qp][j & 7]);
+            }
+        }
+        for i in 0..512 {
+            let e = FLAT_VLC.tz_tc1[i];
+            let raw = crate::decoder::vlc_tables::g_kuiTotalZerosTable0[i];
+            assert_eq!(e & 0x0f, raw[0]);
+            assert_eq!(e >> 4, raw[1]);
+        }
+    }
+
+    #[test]
+    fn test_run_before_max_bits_matches_single_refill_bound() {
+        // Verify every `tz_2_15` entry has `bits <= 6` and `tc + tz <= 16`.
+        for tc in 2..=15usize {
+            for idx in 0..64usize {
+                let e = FLAT_VLC.tz_2_15[tc][idx];
+                let tz = (e & 0x0f) as usize;
+                let bits = (e >> 4) as usize;
+                assert!(bits <= 6, "tc={tc} idx={idx} bits={bits}");
+                assert!(tc + tz <= 16, "tc={tc} idx={idx} tz={tz}");
+            }
+        }
+        // Exact DP for worst-case total bits of non-escape `run_before` codes.
+        let mut dp = [[0usize; 16]; 16];
+        for rem in 1..=15 {
+            for zl in 1..=15 {
+                let mut best = 0;
+                for &e in &FLAT_VLC.run_before[zl] {
+                    let run = (e & 0x0f) as usize;
+                    let bits = (e >> 4) as usize;
+                    if run == 7 {
+                        best = best.max(bits);
+                    } else {
+                        assert!(run <= zl, "zl={zl} run={run}");
+                        best = best.max(bits + dp[rem - 1][zl - run]);
+                    }
+                }
+                dp[rem][zl] = best;
+            }
+        }
+        let mut max_luma = 0;
+        let mut max_post_esc = 0;
+        for tc in 2..=15 {
+            for zl in 1..=(16 - tc) {
+                max_luma = max_luma.max(dp[tc - 1][zl]);
+                if tc - 1 >= 1 && zl > 7 && tc + zl <= 16 {
+                    max_post_esc = max_post_esc.max(dp[tc - 2][zl - 7]);
+                }
+            }
+        }
+        assert_eq!(max_luma, 24);
+        assert!(max_post_esc <= 23, "max_post_esc={max_post_esc}");
+        let mut max_chroma = 0;
+        for tc in 2..=3 {
+            for zl in 1..=(4 - tc) {
+                max_chroma = max_chroma.max(dp[tc - 1][zl]);
+            }
+        }
+        for tc in 1..=3usize {
+            for idx in 0..8usize {
+                let e = FLAT_VLC.tz_chroma[tc][idx];
+                let tz = (e & 0x0f) as usize;
+                let bits = (e >> 4) as usize;
+                assert!(bits <= 3, "chroma tc={tc} idx={idx} bits={bits}");
+                assert!(tc + tz <= 4, "chroma tc={tc} idx={idx} tz={tz}");
+            }
+        }
+        assert!(max_chroma <= 2, "max_chroma={max_chroma}");
+    }
+
+    #[test]
+    fn test_exp17_cavlc_tables_and_nc_idx() {
+        assert_eq!(ZIGZAG8, g_kuiZigzagScan8x8);
+        assert_eq!(FLAT_VLC.run_before[0], [0u8; 8]);
+        for qp in 0..52usize {
+            let rem = qp % 6;
+            for sub in 0..4usize {
+                for pos in 0..16usize {
+                    let k = (pos << 2) + sub;
+                    let j = g_kuiZigzagScan8x8[k] as usize;
+                    let packed = ZZ_DQ_8X8.0[rem][sub][pos];
+                    assert_eq!((packed & 63) as usize, j, "qp={qp} k={k}");
+                    assert_eq!((packed >> 16) as u16, g_kuiDequantCoeff8x8[qp][j], "qp={qp} k={k}");
+                }
+            }
+        }
+        for na in i8::MIN..=i8::MAX {
+            for nb in i8::MIN..=i8::MAX {
+                let a = na as i32;
+                let b = nb as i32;
+                let nc = if (a | b) >= 0 { (a + b + 1) >> 1 } else { a.max(b).max(0) } as usize;
+                let expected = g_kuiNcMapTable[nc.min(g_kuiNcMapTable.len() - 1)] as usize;
+                assert_eq!(nc_idx_from_neighbors(na, nb), expected, "na={na} nb={nb}");
+            }
+        }
+        // Exhaustive check of `3u32 << sl1` suffix_len transition against H.264 spec rule.
+        for start_sl in 0..=6u32 {
+            for lc in 0..=200i32 {
+                let sign = -(lc & 1);
+                let lev = (((lc + 2) >> 1) ^ sign) - sign;
+                let sl1 = start_sl.max(1);
+                let sl_new = sl1 + ((lc as u32) >= (3u32 << sl1) && sl1 < 6) as u32;
+                let mut sl_ref = start_sl;
+                sl_ref += (sl_ref == 0) as u32;
+                let thresh = 3u32 << (sl_ref - 1);
+                sl_ref += (lev.unsigned_abs() > thresh && sl_ref < 6) as u32;
+                assert_eq!(sl_new, sl_ref, "start_sl={start_sl} lc={lc}");
+            }
+            let lc = 127_952i32;
+            let lev = (lc + 2) >> 1;
+            let sl1 = start_sl.max(1);
+            let sl_new = sl1 + ((lc as u32) >= (3u32 << sl1) && sl1 < 6) as u32;
+            let mut sl_ref = start_sl;
+            sl_ref += (sl_ref == 0) as u32;
+            let thresh = 3u32 << (sl_ref - 1);
+            sl_ref += (lev.unsigned_abs() > thresh && sl_ref < 6) as u32;
+            assert_eq!(sl_new, sl_ref, "start_sl={start_sl} lc={lc}");
+        }
+        // Verify `i32` 8x8 default dequant matches `i64` across full H.264 High profile range.
+        for qp in 0..52usize {
+            let qp_div6 = (qp / 6) as u32;
+            let dq = 928i32;
+            for lev in [-63_977i32, -4096, -1, 0, 1, 4096, 63_977] {
+                let got = if qp_div6 >= 6 {
+                    lev.wrapping_mul(dq).wrapping_shl(qp_div6 - 6) as i16
+                } else {
+                    (lev.wrapping_mul(dq).wrapping_add(1i32 << (5 - qp_div6)) >> (6 - qp_div6)) as i16
+                };
+                let want = if qp >= 36 {
+                    ((lev as i64 * dq as i64) << (qp_div6 - 6)) as i16
+                } else {
+                    ((lev as i64 * dq as i64 + (1i64 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
+                };
+                assert_eq!(got, want, "qp={qp} lev={lev}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_exp19_cavlc_cold_sync_and_chroma_dc() {
+        // 1. `cavlc_refill_cold` preserves `bit_pos()` and zero-pads tails of 0..=4 bytes.
+        let tail_src = [0xabu8, 0xcdu8, 0xefu8, 0x12u8];
+        for n in 0..=4usize {
+            let mut br = CavlcBitReader {
+                cache: 0x8000_0000_0000_0000,
+                remain: 16,
+                rest: &tail_src[..n],
+                buf_len: 10,
+                limit_bit: 80,
+                safe_rem_len: 1,
+            };
+            let before = br.bit_pos();
+            cavlc_refill_cold(&mut br);
+            assert_eq!(br.bit_pos(), before, "n={n}");
+            assert_eq!(br.remain, 16 + (n as i32) * 8, "n={n}");
+            assert!(br.rest.is_empty(), "n={n}");
+            let mut pad = [0u8; 4];
+            pad[..n].copy_from_slice(&tail_src[..n]);
+            let want = 0x8000_0000_0000_0000u64 | ((u32::from_be_bytes(pad) as u64) << 16);
+            assert_eq!(br.cache, want, "n={n}");
+        }
+
+        // 2. `cavlc_is_eof_cold` matches exact `limit_bit` boundary.
+        let buf = [0u8; 8];
+        let br_ok = CavlcBitReader::new(&buf, 0, 12);
+        assert!(!cavlc_is_eof_cold(&br_ok, 52, 0)); // bit_pos = 12 == limit_bit
+        assert!(cavlc_is_eof_cold(&br_ok, 51, 0));  // bit_pos = 13 > limit_bit
+        let br_neg = CavlcBitReader::new(&buf, 0, -1);
+        assert_eq!(br_neg.safe_rem_len, usize::MAX);
+        assert!(cavlc_is_eof_cold(&br_neg, br_neg.remain, br_neg.rest.len()));
+
+        // 3. `cavlc_read_ct_sub_cold` matches `g_kuiVlcTrailingOneTotalCoeffTable` across subtables.
+        let mut vlc = SVlcTable {
+            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
+            kpChromaCoeffTokenVlcTable: &[],
+            kpZeroTable: [&[]; 7],
+            kpTotalZerosTable: [[&[]; 15]; 2],
+        };
+        InitVlcTable(&mut vlc);
+        for nc_idx in 0..3usize {
+            let mut tested = 0usize;
+            for val in 0..8usize {
+                if (FLAT_VLC.coeff_token[nc_idx][val] & 0x0f) != 0 {
+                    continue;
+                }
+                let more = kpVlcTableMoreBitsCountList[nc_idx][val] as usize;
+                let sub_idx = (1usize << more) - 1;
+                let entry = vlc.kpCoeffTokenVlcTable[nc_idx + 1][val][sub_idx];
+                let mut p = BitPacker::new();
+                p.push_bits(val as u32, 8);
+                p.push_bits(sub_idx as u32, more);
+                let mut br = CavlcBitReader::new(&p.bytes, 0, 512);
+                let packed = cavlc_read_ct_sub_cold(&mut br, &vlc, nc_idx, val);
+                let pair = g_kuiVlcTrailingOneTotalCoeffTable[entry[0] as usize];
+                assert_eq!(packed & 0xff, pair[0] as u16, "nc={nc_idx} val={val}");
+                assert_eq!(packed >> 8, pair[1] as u16, "nc={nc_idx} val={val}");
+                assert_eq!(br.bit_pos(), 8 + entry[1] as isize, "nc={nc_idx} val={val}");
+                tested += 1;
+            }
+            assert!(tested > 0, "nc={nc_idx}");
+        }
+
+        // 4. `cavlc_decode_level_escape_cold` via `cavlc_decode_levels`: valid & cap rejection.
+        let mut p_esc = BitPacker::new();
+        p_esc.push_prefix_and_suffix(14, 0b1010, 4);
+        p_esc.push_prefix_and_suffix(16, 0x0abc, 13);
+        let mut br_esc = CavlcBitReader::new(&p_esc.bytes, 0, 512);
+        let mut levels = [0i32; 16];
+        assert!(cavlc_decode_levels(&mut br_esc, &mut levels, 2, 0, MAX_LEVEL_PREFIX_HIGH));
+        assert_eq!(levels[0], 14);
+        assert_eq!(br_esc.bit_pos(), p_esc.bit_pos as isize);
+
+        let mut p_cap = BitPacker::new();
+        p_cap.push_prefix_and_suffix(16, 0, 13);
+        let mut br_cap = CavlcBitReader::new(&p_cap.bytes, 0, 512);
+        assert!(!cavlc_decode_levels(&mut br_cap, &mut levels, 1, 0, 15));
+        assert_eq!(br_cap.bit_pos(), 0);
+
+        // 5. `cavlc_run_before_escape_cold`: valid escape & overflow preserves `bit_pos()`.
+        let mut p_rb = BitPacker::new();
+        p_rb.push_bits(0b1, 1);   // run = 7
+        p_rb.push_bits(0b001, 3); // run = 9
+        let mut br_rb = CavlcBitReader::new(&p_rb.bytes, 0, 512);
+        assert_eq!(cavlc_run_before_escape_cold(&mut br_rb, 7), 7);
+        assert_eq!(br_rb.bit_pos(), 1);
+        assert_eq!(cavlc_run_before_escape_cold(&mut br_rb, 8), -1); // 9 > 8
+        assert_eq!(br_rb.bit_pos(), 1);
+        assert_eq!(cavlc_run_before_escape_cold(&mut br_rb, 9), 9);
+        assert_eq!(br_rb.bit_pos(), 4);
+
+        // 6. `cavlc_block_chroma_dc` escape-free scatter & EOF across `tc = 0..=4`.
+        let find_ct = |want_t1: usize, want_tc: usize| -> (u32, usize) {
+            for (idx, &e) in FLAT_VLC.chroma_dc_ct.iter().enumerate() {
+                let bits = (e & 0x0f) as usize;
+                if bits > 0 && ((e >> 4) & 3) as usize == want_t1 && (e >> 8) as usize == want_tc {
+                    return ((idx >> (8 - bits)) as u32, bits);
+                }
+            }
+            unreachable!("chroma_dc_ct t1={want_t1} tc={want_tc}");
+        };
+        let find_tz = |tc: usize, want_tz: usize| -> (u32, usize) {
+            for (idx, &e) in FLAT_VLC.tz_chroma[tc].iter().enumerate() {
+                let bits = (e >> 4) as usize;
+                if bits > 0 && (e & 0x0f) as usize == want_tz {
+                    return ((idx >> (3 - bits)) as u32, bits);
+                }
+            }
+            unreachable!("tz_chroma tc={tc} tz={want_tz}");
+        };
+        let find_rb = |zl: usize, want_run: usize| -> (u32, usize) {
+            for (idx, &e) in FLAT_VLC.run_before[zl].iter().enumerate() {
+                let bits = (e >> 4) as usize;
+                if (e & 0x0f) as usize == want_run {
+                    return (if bits == 0 { 0 } else { (idx >> (3 - bits)) as u32 }, bits);
+                }
+            }
+            unreachable!("run_before zl={zl} run={want_run}");
+        };
+        // Exhaustively test `tc = 0`, `tc = 1..=3` (all-t1 with every valid `run` vector), and `tc = 4`.
+        let cases: &[(&[i32], usize, &[usize])] = &[
+            (&[], 0, &[]),
+            (&[1], 0, &[]),
+            (&[-1], 3, &[]),
+            (&[1, -1], 2, &[0]),
+            (&[1, -1], 2, &[1]),
+            (&[-1, 1], 2, &[2]),
+            (&[1, -1, 1], 1, &[0, 0]),
+            (&[1, -1, 1], 1, &[0, 1]),
+            (&[-1, -1, 1], 1, &[1, 0]),
+            (&[1, -1, 1, -2], 0, &[0, 0, 0]),
+        ];
+        for &(levs, zl, runs) in cases {
+            let tc = levs.len();
+            let t1 = tc.min(3);
+            let mut p = BitPacker::new();
+            let (ct_c, ct_b) = find_ct(t1, tc);
+            p.push_bits(ct_c, ct_b);
+            for &l in &levs[..t1] {
+                p.push_bits((l < 0) as u32, 1);
+            }
+            if tc == 4 {
+                // `t1 == 3`, so `first_inc == 0`; `lev = -2` => `lc = 3` (prefix 3, `0001`).
+                p.push_prefix_and_suffix(3, 0, 0);
+            }
+            if tc > 0 && tc < 4 {
+                let (tz_c, tz_b) = find_tz(tc, zl);
+                p.push_bits(tz_c, tz_b);
+            }
+            let mut cur_zl = zl;
+            for &r in runs {
+                let (rc, rb) = find_rb(cur_zl, r);
+                p.push_bits(rc, rb);
+                cur_zl -= r;
+            }
+            let end_bit = p.bit_pos as isize;
+            let mut blk = [0i16; 64];
+            let mut br = CavlcBitReader::new(&p.bytes, 0, end_bit);
+            assert_eq!(cavlc_block_chroma_dc(&mut br, 15, 10, 1, &mut blk), ERR_NONE);
+            assert_eq!(br.bit_pos(), end_bit);
+            let mut dc = [0i32; 4];
+            if tc > 0 {
+                let mut pos = tc - 1 + zl;
+                for i in 0..tc {
+                    dc[pos] = levs[i];
+                    if i + 1 < tc {
+                        pos -= runs[i] + 1;
+                    }
+                }
+            }
+            let h = WelsChromaDcIdct(&dc);
+            for k in 0..4 {
+                let idx = g_kuiChromaDcScan[k] as usize;
+                assert_eq!(blk[idx], (h[idx >> 4] * 10 >> 1) as i16, "tc={tc} zl={zl} runs={runs:?}");
+            }
+            if end_bit > 0 {
+                let mut blk_e = [0i16; 64];
+                let mut br_e = CavlcBitReader::new(&p.bytes, 0, end_bit - 1);
+                assert_eq!(
+                    cavlc_block_chroma_dc(&mut br_e, 15, 10, 1, &mut blk_e),
+                    GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE)
+                );
+            }
+        }
+
+        // 7. Unified `cavlc_check_eof!` in `decode_cavlc_4x4_quad_default` (`tc=0`, `tc=1/t1=1`).
+        let mut pq = BitPacker::new();
+        // `nc = 0`: `tc=0` is `1` (1 bit); `tc=1,t1=1` is `01` (2 bits) + sign `1` (-1) + `tz=0` (`1`, 1 bit).
+        pq.push_bits(0b1, 1);
+        pq.push_bits(0b01, 2);
+        pq.push_bits(0b1, 1);
+        pq.push_bits(0b1, 1);
+        pq.push_bits(0b1, 1);
+        pq.push_bits(0b1, 1);
+        let q_end = pq.bit_pos as isize;
+        let meta = pack_quad_4x4(9, 0, 16, 15);
+        let mut nzc = [0u8; 48];
+        let mut blk64 = [0i16; 64];
+        let mut brq = CavlcBitReader::new(&pq.bytes, 0, q_end);
+        assert_eq!(
+            decode_cavlc_4x4_quad_default(&mut brq, &vlc, &mut nzc, &ZZ_DQ_4X4.0[0], &mut blk64, meta),
+            ERR_NONE
+        );
+        assert_eq!(brq.bit_pos(), q_end);
+        assert_eq!([nzc[9], nzc[10], nzc[17], nzc[18]], [0, 1, 0, 0]);
+        assert_eq!(blk64[16], -((ZZ_DQ_4X4.0[0][0] >> 16) as i16));
+        let mut brq_e = CavlcBitReader::new(&pq.bytes, 0, q_end - 1);
+        assert_eq!(
+            decode_cavlc_4x4_quad_default(&mut brq_e, &vlc, &mut [0u8; 48], &ZZ_DQ_4X4.0[0], &mut [0i16; 64], meta),
+            GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE)
+        );
     }
 }

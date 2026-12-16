@@ -426,46 +426,46 @@ pub fn Read32BitsCabac(
 
 #[cold]
 #[inline(never)]
-fn refill_cabac_bin_state(win: &[u8], pos: &mut usize, offset: u64) -> Result<u64, i32> {
+fn refill_cabac_bin_state(
+    win: &[u8],
+    pos: &mut usize,
+    offset: u64,
+) -> Option<std::num::NonZeroU64> {
     let tz = offset.trailing_zeros();
     if tz >= CABAC_OFFSET_SHIFT {
-        return Err(GENERATE_ERROR_NO(
-            ERR_LEVEL_MB_DATA,
-            ERR_CABAC_NO_BS_TO_READ,
-        ));
+        return None;
     }
-    match read_up_to_32_cabac(win, pos) {
+    let next = match read_up_to_32_cabac(win, pos) {
         Some((v, n)) => {
             let shift = tz - n as u32;
-            Ok((offset ^ (1u64 << tz)) | ((((v as u64) << 1) | 1) << shift))
+            (offset ^ (1u64 << tz)) | ((((v as u64) << 1) | 1) << shift)
         }
-        None => Ok(offset),
-    }
+        None => offset,
+    };
+    std::num::NonZeroU64::new(next)
 }
 
 #[cold]
 #[inline(never)]
-fn refill_cabac_bypass_state(win: &[u8], pos: &mut usize, offset: u64) -> Result<u64, i32> {
+fn refill_cabac_bypass_state(
+    win: &[u8],
+    pos: &mut usize,
+    offset: u64,
+) -> Option<std::num::NonZeroU64> {
     let tz = offset.trailing_zeros();
     if tz >= CABAC_OFFSET_SHIFT {
-        return Err(GENERATE_ERROR_NO(
-            ERR_LEVEL_MB_DATA,
-            ERR_CABAC_NO_BS_TO_READ,
-        ));
+        return None;
     }
     match read_up_to_32_cabac(win, pos) {
         Some((v, n)) => {
             let shift = tz - n as u32;
-            Ok((offset ^ (1u64 << tz)) | ((((v as u64) << 1) | 1) << shift))
+            std::num::NonZeroU64::new((offset ^ (1u64 << tz)) | ((((v as u64) << 1) | 1) << shift))
         }
         None => {
             if tz >= CABAC_OFFSET_SHIFT - 1 {
-                Err(GENERATE_ERROR_NO(
-                    ERR_LEVEL_MB_DATA,
-                    ERR_CABAC_NO_BS_TO_READ,
-                ))
+                None
             } else {
-                Ok(offset)
+                std::num::NonZeroU64::new(offset)
             }
         }
     }
@@ -554,7 +554,13 @@ impl CabacState {
         self.offset = new_offset;
 
         if (new_offset as u32) == 0 {
-            self.offset = refill_cabac_bin_state(win, pos, new_offset)?;
+            let Some(nz) = refill_cabac_bin_state(win, pos, new_offset) else {
+                return Err(GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_CABAC_NO_BS_TO_READ,
+                ));
+            };
+            self.offset = nz.get();
         }
         Ok(bin)
     }
@@ -598,7 +604,13 @@ impl CabacState {
             let new_offset = std::hint::select_unpredictable(mps_lt, offset.wrapping_shl(1), offset);
             self.offset = new_offset;
             if (new_offset as u32) == 0 {
-                self.offset = refill_cabac_bin_state(win, pos, new_offset)?;
+                let Some(nz) = refill_cabac_bin_state(win, pos, new_offset) else {
+                    return Err(GENERATE_ERROR_NO(
+                        ERR_LEVEL_MB_DATA,
+                        ERR_CABAC_NO_BS_TO_READ,
+                    ));
+                };
+                self.offset = nz.get();
             }
             Ok((packed & 1) as u32)
         } else {
@@ -612,7 +624,13 @@ impl CabacState {
                 .wrapping_shl(lps_renorm);
             self.offset = new_offset;
             if (new_offset as u32) == 0 {
-                self.offset = refill_cabac_bin_state(win, pos, new_offset)?;
+                let Some(nz) = refill_cabac_bin_state(win, pos, new_offset) else {
+                    return Err(GENERATE_ERROR_NO(
+                        ERR_LEVEL_MB_DATA,
+                        ERR_CABAC_NO_BS_TO_READ,
+                    ));
+                };
+                self.offset = nz.get();
             }
             Ok(((packed & 1) ^ 1) as u32)
         }
@@ -622,15 +640,20 @@ impl CabacState {
     pub(crate) fn decode_bypass(&mut self, win: &[u8], pos: &mut usize) -> Result<u32, i32> {
         let mut offset = self.offset;
         if (offset as u32) == 0 {
-            offset = refill_cabac_bypass_state(win, pos, offset)?;
+            let Some(nz) = refill_cabac_bypass_state(win, pos, offset) else {
+                return Err(GENERATE_ERROR_NO(
+                    ERR_LEVEL_MB_DATA,
+                    ERR_CABAC_NO_BS_TO_READ,
+                ));
+            };
+            offset = nz.get();
         }
 
         let shifted = offset.wrapping_shl(1);
-        let range = self.range;
-        let is_one = (shifted >> CABAC_OFFSET_SHIFT) as u32 >= range;
-        let sub = shifted.wrapping_sub((range as u64) << CABAC_OFFSET_SHIFT);
-        self.offset = std::hint::select_unpredictable(is_one, sub, shifted);
-        Ok(is_one as u32)
+        let range_hi = (self.range as u64) << CABAC_OFFSET_SHIFT;
+        let (sub, borrow) = shifted.overflowing_sub(range_hi);
+        self.offset = std::hint::select_unpredictable(borrow, shifted, sub);
+        Ok((!borrow) as u32)
     }
 
     #[inline(always)]
@@ -645,7 +668,13 @@ impl CabacState {
             let new_offset = self.offset.wrapping_shl(renorm);
             self.offset = new_offset;
             if (new_offset as u32) == 0 {
-                self.offset = refill_cabac_bin_state(win, pos, new_offset)?;
+                let Some(nz) = refill_cabac_bin_state(win, pos, new_offset) else {
+                    return Err(GENERATE_ERROR_NO(
+                        ERR_LEVEL_MB_DATA,
+                        ERR_CABAC_NO_BS_TO_READ,
+                    ));
+                };
+                self.offset = nz.get();
             }
         } else {
             self.range = r;

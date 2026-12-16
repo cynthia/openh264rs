@@ -4628,6 +4628,56 @@ fn WelsDecodeMbCabacIntraModeHelper(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_chroma_ac_split_cold(
+    pNeighAvail: &SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    is_intra: bool,
+    chroma_dc_mask: u8,
+    max_idx: usize,
+    chroma_coeffs: &mut [i16],
+    chroma_qp_pair: [i8; 2],
+    mb_type: u32,
+    pCtx: &mut SliceCtx<'_>,
+    iMbXyIndex: i32,
+    iMbWidth: i32,
+    cbf_dc: &mut crate::safe::mb_grid::MbArray<u16>,
+    dec_mb_type: &crate::safe::mb_grid::MbArray<u32>,
+) -> i32 {
+    for i in 0..2usize {
+        let res_prop = if is_intra {
+            if i != 0 { CHROMA_AC_V } else { CHROMA_AC_U }
+        } else if i != 0 {
+            CHROMA_AC_V_INTER
+        } else {
+            CHROMA_AC_U_INTER
+        };
+        let zero_mask = ((chroma_dc_mask & (1 << i)) == 0) as u32;
+        let quad_cfg = ((16 + i * 4) as u32) | (1 << 8) | (0x01 << 16) | (zero_mask << 24);
+        let prop_qp = ((res_prop as u32) & 0xffff) | (((chroma_qp_pair[i] as u8) as u32) << 16);
+        let ret = ParseResidualBlocksCabacAc(
+            pNeighAvail,
+            pNonZeroCount,
+            quad_cfg,
+            max_idx,
+            prop_qp,
+            &mut chroma_coeffs[i * 64..(i + 1) * 64],
+            mb_type,
+            pCtx,
+            iMbXyIndex,
+            iMbWidth,
+            cbf_dc,
+            dec_mb_type,
+        );
+        if ret != ERR_NONE {
+            return ret;
+        }
+    }
+    ERR_NONE
+}
+
 fn WelsDecodeMbCabacResidualHelper(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
@@ -4636,7 +4686,7 @@ fn WelsDecodeMbCabacResidualHelper(
     pNonZeroCount: &mut [u8; 48],
     need_nzc_fill: bool,
     iScanIdxStart: usize,
-    iScanIdxEnd: usize,
+    _iScanIdxEnd: usize,
 ) -> i32 {
     {
         let sh_pps_id = dq
@@ -4807,19 +4857,14 @@ fn WelsDecodeMbCabacResidualHelper(
                 }
                 if uiCbpLuma != 0 {
                     let max_idx = std::cmp::max(iScanIdxStart, 1);
-                    let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
                     let ret = ParseResidualBlocksCabacAc(
                         pNeighAvail,
                         pNonZeroCount,
-                        0,
-                        4,
-                        0x0f,
-                        0x00,
-                        len,
-                        &g_kuiZigzagScan[max_idx..],
-                        I16_LUMA_AC,
+                        (4 << 8) | (0x0f << 16),
+                        max_idx,
+                        ((I16_LUMA_AC as u32) & 0xffff) | (((*iLumaQp as u8) as u32) << 16),
                         &mut scaled_tcoeff_mb[..256],
-                        *iLumaQp as u8,
+                        mb_type,
                         pCtx,
                         iMbXyIndex,
                         iMbWidth,
@@ -4846,7 +4891,6 @@ fn WelsDecodeMbCabacResidualHelper(
             } else {
                 let is_intra = IS_INTRA(mb_type);
                 if is_ts8x8 {
-                    let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
                     let res_prop = if is_intra {
                         LUMA_DC_AC_INTRA_8
                     } else {
@@ -4856,7 +4900,6 @@ fn WelsDecodeMbCabacResidualHelper(
                         pNeighAvail,
                         pNonZeroCount,
                         uiCbpLuma as u8,
-                        len,
                         &g_kuiZigzagScan8x8[iScanIdxStart..],
                         res_prop,
                         &mut scaled_tcoeff_mb[..256],
@@ -4879,19 +4922,14 @@ fn WelsDecodeMbCabacResidualHelper(
                     } else {
                         LUMA_DC_AC_INTER
                     };
-                    let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
                     let ret = ParseResidualBlocksCabacAc(
                         pNeighAvail,
                         pNonZeroCount,
-                        0,
-                        4,
-                        uiCbpLuma as u8,
-                        0x0f,
-                        len,
-                        &g_kuiZigzagScan[iScanIdxStart..],
-                        res_prop,
+                        (4 << 8) | (((uiCbpLuma as u8) as u32) << 16) | (0x0f << 24),
+                        iScanIdxStart,
+                        ((res_prop as u32) & 0xffff) | (((*iLumaQp as u8) as u32) << 16),
                         &mut scaled_tcoeff_mb[..256],
-                        *iLumaQp as u8,
+                        mb_type,
                         pCtx,
                         iMbXyIndex,
                         iMbWidth,
@@ -4934,7 +4972,6 @@ fn WelsDecodeMbCabacResidualHelper(
 
             if uiCbpChroma == 2 {
                 let max_idx = std::cmp::max(iScanIdxStart, 1);
-                let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
                 let is_intra = IS_INTRA(mb_type);
                 if !pCtx.bUseScalingList && chroma_qp_pair[0] == chroma_qp_pair[1] {
                     let res_prop = if is_intra {
@@ -4942,18 +4979,15 @@ fn WelsDecodeMbCabacResidualHelper(
                     } else {
                         CHROMA_AC_U_INTER
                     };
+                    let zero_mask = ((!chroma_dc_mask) & 0x03) as u32;
                     let ret = ParseResidualBlocksCabacAc(
                         pNeighAvail,
                         pNonZeroCount,
-                        16,
-                        2,
-                        0x03,
-                        (!chroma_dc_mask) & 0x03,
-                        len,
-                        &g_kuiZigzagScan[max_idx..],
-                        res_prop,
+                        16 | (2 << 8) | (0x03 << 16) | (zero_mask << 24),
+                        max_idx,
+                        ((res_prop as u32) & 0xffff) | (((chroma_qp_pair[0] as u8) as u32) << 16),
                         &mut scaled_tcoeff_mb[256..384],
-                        chroma_qp_pair[0] as u8,
+                        mb_type,
                         pCtx,
                         iMbXyIndex,
                         iMbWidth,
@@ -4964,35 +4998,23 @@ fn WelsDecodeMbCabacResidualHelper(
                         return ret;
                     }
                 } else {
-                    for i in 0..2 {
-                        let res_prop = if is_intra {
-                            if i != 0 { CHROMA_AC_V } else { CHROMA_AC_U }
-                        } else if i != 0 {
-                            CHROMA_AC_V_INTER
-                        } else {
-                            CHROMA_AC_U_INTER
-                        };
-                        let ret = ParseResidualBlocksCabacAc(
-                            pNeighAvail,
-                            pNonZeroCount,
-                            16 + i * 4,
-                            1,
-                            0x01,
-                            ((chroma_dc_mask & (1 << i)) == 0) as u8,
-                            len,
-                            &g_kuiZigzagScan[max_idx..],
-                            res_prop,
-                            &mut scaled_tcoeff_mb[256 + i * 64..256 + (i + 1) * 64],
-                            chroma_qp_pair[i] as u8,
-                            pCtx,
-                            iMbXyIndex,
-                            iMbWidth,
-                            &mut dq.grid.cbf_dc,
-                            &pDec.pMbType,
-                        );
-                        if ret != ERR_NONE {
-                            return ret;
-                        }
+                    let ret = parse_chroma_ac_split_cold(
+                        pNeighAvail,
+                        pNonZeroCount,
+                        is_intra,
+                        chroma_dc_mask,
+                        max_idx,
+                        &mut scaled_tcoeff_mb[256..384],
+                        chroma_qp_pair,
+                        mb_type,
+                        pCtx,
+                        iMbXyIndex,
+                        iMbWidth,
+                        &mut dq.grid.cbf_dc,
+                        &pDec.pMbType,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                 }
                 // `ST16 (&pNzc[iMbXy][n], LD16 (&pNonZeroCount[6 + 8 * k]))`: two counts each.
@@ -5134,6 +5156,68 @@ pub fn WelsDecodeMbCabacISlice(
         ERR_NONE
     }
 }
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_inter_intra_cold(
+    pCtx: &mut SliceCtx<'_>,
+    pNalCur: &mut SNalUnit,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pNeighAvail: &mut SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    uiEosFlag: &mut u32,
+    intra_type: u32,
+) -> Result<bool, i32> {
+    if intra_type > 25 {
+        return Err(GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE));
+    }
+    if pCtx.uiChromaFormatIdc() == 0
+        && ((intra_type >= 5 && intra_type <= 12) || (intra_type >= 17 && intra_type <= 24))
+    {
+        return Err(GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE));
+    }
+    if intra_type == 25 {
+        let ret = ParseIPCMInfoCabac(
+            pCtx,
+            &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
+            &mut *dq,
+            &mut *pDec,
+        );
+        if ret != ERR_NONE {
+            return Err(ret);
+        }
+        dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
+        let ret = ParseEndOfSliceCabac(pCtx, uiEosFlag);
+        if ret != ERR_NONE {
+            return Err(ret);
+        }
+        if *uiEosFlag != 0 {
+            RestoreCabacDecEngineToBS(
+                &mut *pCtx.sCabacDecEngine,
+                &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
+            );
+        }
+        return Ok(true);
+    }
+
+    let mut pIntraPredMode = [0i8; 48];
+    let ret = WelsDecodeMbCabacIntraModeHelper(
+        pCtx,
+        pNalCur,
+        dq,
+        &mut *pDec,
+        pNeighAvail,
+        pNonZeroCount,
+        &mut pIntraPredMode,
+        intra_type,
+    );
+    if ret != ERR_NONE {
+        return Err(ret);
+    }
+    Ok(false)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decode_cabac_p_inter_sub16(
@@ -5216,57 +5300,24 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
                 return ret;
             }
         } else {
-            let intra_type = uiMbType - 5;
-            if intra_type > 25 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
-            }
-            if pCtx.uiChromaFormatIdc() == 0
-                && ((intra_type >= 5 && intra_type <= 12) || (intra_type >= 17 && intra_type <= 24))
-            {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
-            }
-            if intra_type == 25 {
-                ret = ParseIPCMInfoCabac(
-                    pCtx,
-                    &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
-                    &mut *dq,
-                    &mut *pDec,
-                );
-                if ret != ERR_NONE {
-                    return ret;
-                }
-                dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
-                ret = ParseEndOfSliceCabac(pCtx, uiEosFlag);
-                if ret != ERR_NONE {
-                    return ret;
-                }
-                if *uiEosFlag != 0 {
-                    RestoreCabacDecEngineToBS(
-                        &mut *pCtx.sCabacDecEngine,
-                        &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
-                    );
-                }
-                return ERR_NONE;
-            }
-
-            let mut pIntraPredMode = [0i8; 48];
-            ret = WelsDecodeMbCabacIntraModeHelper(
+            match decode_cabac_inter_intra_cold(
                 pCtx,
                 pNalCur,
                 dq,
-                &mut *pDec,
+                pDec,
                 pNeighAvail,
                 &mut pNonZeroCount,
-                &mut pIntraPredMode,
-                intra_type,
-            );
-            if ret != ERR_NONE {
-                return ret;
+                uiEosFlag,
+                uiMbType - 5,
+            ) {
+                Ok(true) => return ERR_NONE,
+                Ok(false) => {}
+                Err(err) => return err,
             }
         }
 
-        *dq.grid.cbf_dc.get_mut(iMbXy) = 0;
-
+        // `dq.grid.cbf_dc[iMbXy]` is already cleared at entry to `WelsDecodeMbCabacPSlice`
+        // (our only caller) and untouched until `WelsDecodeMbCabacResidualHelper`.
         ret = WelsDecodeMbCabacResidualHelper(
             pCtx,
             dq,
@@ -5297,48 +5348,71 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
 }
 #[inline(always)]
 fn fill_skip_neigh_avail(na: &mut SWelsNeighAvail, dq: &DqLayerState, pDec: &SPicture) {
-    let cur_xy = dq.iMbXyIndex;
-    let cur_slice = *dq.grid.slice_idc.get(cur_xy as usize);
+    let mb_xy = dq.iMbXyIndex as usize;
+    let mb_w = dq.iMbWidth as usize;
+    let slice_idc = dq.grid.slice_idc.as_slice();
+    let mb_type = pDec.pMbType.as_slice();
+    assert!(mb_xy < slice_idc.len() && mb_xy < mb_type.len());
+    let si = &slice_idc[..=mb_xy];
+    let mt = &mb_type[..=mb_xy];
+    let cur_slice = si[mb_xy];
     if dq.iMbX != 0 {
-        let left_xy = (cur_xy - 1) as usize;
-        if *dq.grid.slice_idc.get(left_xy) == cur_slice {
-            na.iLeftAvail = 1;
-            na.iLeftType = *pDec.pMbType.get(left_xy);
+        if let Some(left_xy) = mb_xy.checked_sub(1) {
+            if si[left_xy] == cur_slice {
+                na.iLeftAvail = 1;
+                na.iLeftType = mt[left_xy];
+            }
         }
     }
     if dq.iMbY != 0 {
-        let top_xy = (cur_xy - dq.iMbWidth) as usize;
-        if *dq.grid.slice_idc.get(top_xy) == cur_slice {
-            na.iTopAvail = 1;
-            na.iTopType = *pDec.pMbType.get(top_xy);
+        if let Some(top_xy) = mb_xy.checked_sub(mb_w) {
+            if si[top_xy] == cur_slice {
+                na.iTopAvail = 1;
+                na.iTopType = mt[top_xy];
+            }
         }
     }
 }
 
 #[inline(always)]
 fn fill_rest_neigh_avail(na: &mut SWelsNeighAvail, dq: &DqLayerState, pDec: &SPicture) {
-    let cur_xy = dq.iMbXyIndex;
-    let cur_slice = *dq.grid.slice_idc.get(cur_xy as usize);
+    let mb_xy = dq.iMbXyIndex as usize;
+    let mb_w = dq.iMbWidth as usize;
+    let slice_idc = dq.grid.slice_idc.as_slice();
+    let mb_type = pDec.pMbType.as_slice();
+    let cbp = dq.grid.cbp.as_slice();
+    assert!(mb_xy < slice_idc.len() && mb_xy < mb_type.len() && mb_xy < cbp.len());
+    let si = &slice_idc[..=mb_xy];
+    let mt = &mb_type[..=mb_xy];
+    let cb = &cbp[..=mb_xy];
+    let cur_slice = si[mb_xy];
     if na.iLeftAvail != 0 {
-        na.iLeftCbp = *dq.grid.cbp.get((cur_xy - 1) as usize) as u8;
+        if let Some(left_xy) = mb_xy.checked_sub(1) {
+            na.iLeftCbp = cb[left_xy] as u8;
+        }
     }
     if na.iTopAvail != 0 {
-        na.iTopCbp = *dq.grid.cbp.get((cur_xy - dq.iMbWidth) as usize) as u8;
+        if let Some(top_xy) = mb_xy.checked_sub(mb_w) {
+            na.iTopCbp = cb[top_xy] as u8;
+        }
     }
     if dq.iMbY != 0 {
-        let top_xy = cur_xy - dq.iMbWidth;
-        if dq.iMbX != 0 {
-            let lt_xy = (top_xy - 1) as usize;
-            if *dq.grid.slice_idc.get(lt_xy) == cur_slice {
-                na.iLeftTopAvail = 1;
-                na.iLeftTopType = *pDec.pMbType.get(lt_xy);
+        if let Some(top_xy) = mb_xy.checked_sub(mb_w) {
+            if dq.iMbX != 0 {
+                if let Some(lt_xy) = top_xy.checked_sub(1) {
+                    if si[lt_xy] == cur_slice {
+                        na.iLeftTopAvail = 1;
+                        na.iLeftTopType = mt[lt_xy];
+                    }
+                }
             }
-        }
-        if dq.iMbX != dq.iMbWidth - 1 {
-            let rt_xy = (top_xy + 1) as usize;
-            if *dq.grid.slice_idc.get(rt_xy) == cur_slice {
-                na.iRightTopAvail = 1;
-                na.iRightTopType = *pDec.pMbType.get(rt_xy);
+            if dq.iMbX != dq.iMbWidth - 1 && mb_w >= 2 {
+                if let Some(rt_xy) = mb_xy.checked_sub(mb_w - 1) {
+                    if si[rt_xy] == cur_slice {
+                        na.iRightTopAvail = 1;
+                        na.iRightTopType = mt[rt_xy];
+                    }
+                }
             }
         }
     }
@@ -5395,12 +5469,8 @@ pub fn WelsDecodeMbCabacPSlice(
             *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0;
 
             PredPSkipMvFromNeighbor(&mut *dq, &*pDec, &mut pMv);
-            let mv_slice = pDec.pMv[LIST_0].get_mut(iMbXy);
-            let mvd_slice = dq.grid.mvd[LIST_0].get_mut(iMbXy);
-            for i in 0..16 {
-                mv_slice[i] = pMv;
-                mvd_slice[i] = [0, 0];
-            }
+            *pDec.pMv[LIST_0].get_mut(iMbXy) = [pMv; 16];
+            *dq.grid.mvd[LIST_0].get_mut(iMbXy) = [[0, 0]; 16];
 
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
             *dq.grid.luma_qp.get_mut(iMbXy) = last_qp as i8;
@@ -5413,10 +5483,12 @@ pub fn WelsDecodeMbCabacPSlice(
                         .pps_id,
                 )
                 .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            for i in 0..2 {
-                let idx = WELS_CLIP3(last_qp + pps_chroma_qp_offset[i], 0, 51);
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+            *dq.grid.chroma_qp.get_mut(iMbXy) = [
+                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[0], 0, 51) as usize]
+                    as i8,
+                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[1], 0, 51) as usize]
+                    as i8,
+            ];
 
             dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
 
@@ -5562,57 +5634,24 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
                 return ret;
             }
         } else {
-            let intra_type = uiMbType - 23;
-            if intra_type > 25 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
-            }
-            if pCtx.uiChromaFormatIdc() == 0
-                && ((intra_type >= 5 && intra_type <= 12) || (intra_type >= 17 && intra_type <= 24))
-            {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
-            }
-            if intra_type == 25 {
-                ret = ParseIPCMInfoCabac(
-                    pCtx,
-                    &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
-                    &mut *dq,
-                    &mut *pDec,
-                );
-                if ret != ERR_NONE {
-                    return ret;
-                }
-                dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
-                ret = ParseEndOfSliceCabac(pCtx, uiEosFlag);
-                if ret != ERR_NONE {
-                    return ret;
-                }
-                if *uiEosFlag != 0 {
-                    RestoreCabacDecEngineToBS(
-                        &mut *pCtx.sCabacDecEngine,
-                        &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
-                    );
-                }
-                return ERR_NONE;
-            }
-
-            let mut pIntraPredMode = [0i8; 48];
-            ret = WelsDecodeMbCabacIntraModeHelper(
+            match decode_cabac_inter_intra_cold(
                 pCtx,
                 pNalCur,
                 dq,
-                &mut *pDec,
+                pDec,
                 pNeighAvail,
                 &mut pNonZeroCount,
-                &mut pIntraPredMode,
-                intra_type,
-            );
-            if ret != ERR_NONE {
-                return ret;
+                uiEosFlag,
+                uiMbType - 23,
+            ) {
+                Ok(true) => return ERR_NONE,
+                Ok(false) => {}
+                Err(err) => return err,
             }
         }
 
-        *dq.grid.cbf_dc.get_mut(iMbXy) = 0;
-
+        // `dq.grid.cbf_dc[iMbXy]` is already cleared at entry to `WelsDecodeMbCabacBSlice`
+        // (our only caller) and untouched until `WelsDecodeMbCabacResidualHelper`.
         ret = WelsDecodeMbCabacResidualHelper(
             pCtx,
             dq,
@@ -5741,10 +5780,12 @@ pub fn WelsDecodeMbCabacBSlice(
                         .pps_id,
                 )
                 .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            for i in 0..2 {
-                let idx = WELS_CLIP3(last_qp + pps_chroma_qp_offset[i], 0, 51);
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+            *dq.grid.chroma_qp.get_mut(iMbXy) = [
+                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[0], 0, 51) as usize]
+                    as i8,
+                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[1], 0, 51) as usize]
+                    as i8,
+            ];
 
             dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
 
@@ -6150,6 +6191,26 @@ fn reconstruct_p_strip_fast(
                 slice_refs.get_other_only(ref_idx, LIST_0)
             };
             let Some(pic) = pic else {
+                if matches!(slice_refs.get_current(ref_idx, LIST_0), Ok(McSrc::Dst))
+                    && has_planes(pDec)
+                {
+                    let lx = rx << 4;
+                    base_mc_same_mv(geom, pDec, lx, ly, mv0, 16, 16);
+                    if cbp != 0 {
+                        inter_add_residual(
+                            dq,
+                            pDec,
+                            mb_xy,
+                            rx as isize,
+                            strip_y0 as isize,
+                            cbp,
+                            has_idct4,
+                            has_idct8,
+                        );
+                    }
+                    off += 1;
+                    continue;
+                }
                 if cbp == 0 {
                     return finish_strip_recon_err(pCtx, dq, r0, mb_xy, rmb, rx, total_rec);
                 }

@@ -604,7 +604,6 @@ pub use crate::decoder::decode_slice::{g_ksInterBSubMbTypeInfo, g_ksInterPSubMbT
 pub use crate::decoder::mv_pred::{
     FillSpatialDirect8x8Mv, FillTemporalDirect8x8Mv, PredInter8x16Mv, PredInter16x8Mv, PredMv,
     SubMbType, Update8x8RefIdx, UpdateP8x16MotionInfo, UpdateP16x8MotionInfo,
-    UpdateP16x16MotionInfo,
 };
 use crate::decoder::mv_pred::{MapColToList0, PredBDirectTemporal, PredMvBDirectSpatial};
 
@@ -675,7 +674,8 @@ pub fn GetMbResProperty(pMBproperty: &mut i32, pResidualProperty: &mut i32, bCav
 // Cache Update & Spatial Availability Helpers
 // ============================================================================
 
-#[inline]
+#[cold]
+#[inline(never)]
 pub fn DecodeCabacIntraMbType(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -811,6 +811,7 @@ pub fn UpdateP8x8DirectCabac(pCurDqLayer: &mut DqLayerState, iPartIdx: i32) {
     pDirect[iScan4Idx + 5] = 1;
 }
 
+#[cfg(feature = "bench-internals")]
 pub fn UpdateP16x16MvdCabac(pCurDqLayer: &mut DqLayerState, pMvd: &[i16; 2], iListIdx: i8) {
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
     let [mvd_x, mvd_y] = *pMvd;
@@ -1006,6 +1007,62 @@ pub fn ParseMBTypeISliceCabac(
     ERR_NONE
 }
 
+#[cold]
+#[inline(never)]
+fn parse_p_intra_mb_type_cold(
+    cabac_win: &[u8],
+    pos: &mut usize,
+    st: &mut CabacState,
+    ctx4: &mut [SWelsCabacCtx; 4],
+) -> Result<u32, i32> {
+    let mut s = *st;
+    macro_rules! bin_br {
+        ($c:expr) => {
+            match s.decode_bin_branchy(cabac_win, pos, $c) {
+                Ok(b) => b,
+                Err(err) => {
+                    *st = s;
+                    return Err(err);
+                }
+            }
+        };
+    }
+    macro_rules! bin_bl {
+        ($c:expr) => {
+            match s.decode_bin(cabac_win, pos, $c) {
+                Ok(b) => b,
+                Err(err) => {
+                    *st = s;
+                    return Err(err);
+                }
+            }
+        };
+    }
+    if bin_br!(&mut ctx4[0]) == 0 {
+        *st = s;
+        return Ok(5); // Intra 4x4
+    }
+    let term = match s.decode_terminate(cabac_win, pos) {
+        Ok(b) => b,
+        Err(err) => {
+            *st = s;
+            return Err(err);
+        }
+    };
+    if term != 0 {
+        *st = s;
+        return Ok(30); // MB_TYPE_INTRA_PCM
+    }
+    let mut val = 6 + bin_bl!(&mut ctx4[1]) * 12;
+    if bin_br!(&mut ctx4[2]) != 0 {
+        val += 4 + (bin_bl!(&mut ctx4[2]) << 2);
+    }
+    let b9a = bin_bl!(&mut ctx4[3]);
+    let b9b = bin_bl!(&mut ctx4[3]);
+    *st = s;
+    Ok(val + (b9a << 1) + b9b)
+}
+
 #[inline]
 pub fn ParseMBTypePSliceCabac(
     pCtx: &mut SliceCtx<'_>,
@@ -1035,70 +1092,17 @@ pub fn ParseMBTypePSliceCabac(
     }
 
     if bin_br!(&mut mb_ctx[0]) != 0 {
-        if bin_br!(&mut mb_ctx[3]) != 0 {
-            let term = match st.decode_terminate(cabac_win, pos) {
-                Ok(b) => b,
-                Err(err) => {
-                    st.store(engine);
-                    return err;
-                }
-            };
-            if term != 0 {
-                *uiMbType = 30; // MB_TYPE_INTRA_PCM
-                st.store(engine);
-                return ERR_NONE;
+        let ctx4: &mut [SWelsCabacCtx; 4] = (&mut mb_ctx[3..7]).try_into().unwrap();
+        let mut tmp = st;
+        let res = parse_p_intra_mb_type_cold(cabac_win, pos, &mut tmp, ctx4);
+        tmp.store(engine);
+        return match res {
+            Ok(v) => {
+                *uiMbType = v;
+                ERR_NONE
             }
-            let b7 = match st.decode_bin(cabac_win, pos, &mut mb_ctx[4]) {
-                Ok(b) => b,
-                Err(err) => {
-                    st.store(engine);
-                    return err;
-                }
-            };
-            let mut val = 6 + b7 * 12;
-            let mut c8 = mb_ctx[5];
-            let b8a = match st.decode_bin_branchy(cabac_win, pos, &mut c8) {
-                Ok(b) => b,
-                Err(err) => {
-                    mb_ctx[5] = c8;
-                    st.store(engine);
-                    return err;
-                }
-            };
-            if b8a != 0 {
-                let b8b = match st.decode_bin(cabac_win, pos, &mut c8) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        mb_ctx[5] = c8;
-                        st.store(engine);
-                        return err;
-                    }
-                };
-                val += 4 + (b8b << 2);
-            }
-            mb_ctx[5] = c8;
-            let mut c9 = mb_ctx[6];
-            let b9a = match st.decode_bin(cabac_win, pos, &mut c9) {
-                Ok(b) => b,
-                Err(err) => {
-                    mb_ctx[6] = c9;
-                    st.store(engine);
-                    return err;
-                }
-            };
-            let b9b = match st.decode_bin(cabac_win, pos, &mut c9) {
-                Ok(b) => b,
-                Err(err) => {
-                    mb_ctx[6] = c9;
-                    st.store(engine);
-                    return err;
-                }
-            };
-            mb_ctx[6] = c9;
-            *uiMbType = val + (b9a << 1) + b9b;
-        } else {
-            *uiMbType = 5; // Intra 4x4
-        }
+            Err(err) => err,
+        };
     } else if bin_br!(&mut mb_ctx[1]) != 0 {
         let b = match st.decode_bin(cabac_win, pos, &mut mb_ctx[3]) {
             Ok(b) => b,
@@ -1228,16 +1232,14 @@ pub(crate) fn parse_transform_size_8x8_flag_with_st(
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
     let iMbWidth = pCurDqLayer.iMbWidth as usize;
 
+    let ts = &pCurDqLayer.grid.transform_size8x8_flag.as_slice()[..iMbXy];
     let iIdxA = if pNeighAvail.iLeftAvail != 0 {
-        *pCurDqLayer.grid.transform_size8x8_flag.get(iMbXy - 1) as usize
+        iMbXy.checked_sub(1).map_or(0, |l| ts[l] as usize)
     } else {
         0
     };
     let iIdxB = if pNeighAvail.iTopAvail != 0 {
-        *pCurDqLayer
-            .grid
-            .transform_size8x8_flag
-            .get(iMbXy - iMbWidth) as usize
+        iMbXy.checked_sub(iMbWidth).map_or(0, |t| ts[t] as usize)
     } else {
         0
     };
@@ -1512,6 +1514,7 @@ pub fn ParseIntraPredModeChromaCabac(
 // Inter Motion Vector & Reference Index Parsing
 // ============================================================================
 
+#[cfg(feature = "bench-internals")]
 #[inline(always)]
 pub fn ParseRefIdxCabac(
     pCtx: &mut SliceCtx<'_>,
@@ -1648,8 +1651,12 @@ fn parse_ref_idx_cabac_slow(
     };
     let val = if first != 0 {
         let base = (NEW_CTX_OFFSET_REF_NO + 4) as usize;
-        match st.decode_unary_bin(cabac_win, pos, &mut ctxs[base..base + 2], 1) {
-            Ok(v) => v + 1,
+        let tail: &mut [SWelsCabacCtx; 2] = (&mut ctxs[base..base + 2]).try_into().unwrap();
+        let mut tmp = st;
+        let res = parse_ref_idx_gt0_with_st(&mut tmp, cabac_win, pos, tail);
+        st = tmp;
+        match res {
+            Ok(v) => v,
             Err(err) => {
                 st.store(engine);
                 return err;
@@ -1734,22 +1741,21 @@ pub fn ParseMvdInfoCabac(
 /// and avoiding duplicating `ParseMvdInfoCabac` across all 16 call sites in
 /// `ParseInter{P,B}MotionInfoCabac`.
 #[inline(always)]
-fn parse_mvd_pair_from_sums_with_st(
+fn parse_mvd_pair_from_incs_with_st(
     st: &mut CabacState,
     cabac_win: &[u8],
     pos: &mut usize,
     ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
-    sum_x: i32,
-    sum_y: i32,
+    inc_x: usize,
+    inc_y: usize,
 ) -> Result<[i16; 2], i32> {
     let base = NEW_CTX_OFFSET_MVD as usize;
     let mvd_ctx: &mut [SWelsCabacCtx; 14] = (&mut ctxs[base..base + 14]).try_into().unwrap();
     let (ctx_x, ctx_y) = mvd_ctx.split_at_mut(7);
 
     macro_rules! decode_comp {
-        ($comp_ctx:expr, $sum:expr) => {{
-            let inc = (($sum >= 3) as usize) + (($sum > 32) as usize);
-            if st.decode_bin_branchy(cabac_win, pos, &mut $comp_ctx[inc])? == 0 {
+        ($comp_ctx:expr, $inc:expr) => {{
+            if st.decode_bin_branchy(cabac_win, pos, &mut $comp_ctx[$inc.min(2)])? == 0 {
                 0i16
             } else {
                 let tail: &mut [SWelsCabacCtx; 4] = (&mut $comp_ctx[3..7]).try_into().unwrap();
@@ -1761,8 +1767,8 @@ fn parse_mvd_pair_from_sums_with_st(
         }};
     }
 
-    let mx = decode_comp!(ctx_x, sum_x);
-    let my = decode_comp!(ctx_y, sum_y);
+    let mx = decode_comp!(ctx_x, inc_x);
+    let my = decode_comp!(ctx_y, inc_y);
     Ok([mx, my])
 }
 
@@ -1796,13 +1802,15 @@ fn parse_mvd_pair_cabac(
 
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = CabacState::load(engine);
-    let res = parse_mvd_pair_from_sums_with_st(
+    let inc_x = ((sum_x >= 3) as usize) + ((sum_x > 32) as usize);
+    let inc_y = ((sum_y >= 3) as usize) + ((sum_y > 32) as usize);
+    let res = parse_mvd_pair_from_incs_with_st(
         &mut st,
         pCtx.rbsp,
         &mut engine.pos,
         &mut *pCtx.pCabacCtx,
-        sum_x,
-        sum_y,
+        inc_x,
+        inc_y,
     );
     st.store(engine);
     match res {
@@ -1866,14 +1874,13 @@ fn pred_mv_16x16(
 
 #[derive(Copy, Clone, Default)]
 struct Neigh16x16 {
-    ref_a: i8,
-    ref_b: i8,
-    ref_d: i8,
     mv_a: [i16; 2],
     mv_b: [i16; 2],
     mv_d: [i16; 2],
-    sum_x: i32,
-    sum_y: i32,
+    ref_a: i8,
+    ref_b: i8,
+    ref_d: i8,
+    mvd_inc: u8,
 }
 
 #[inline(always)]
@@ -1935,16 +1942,122 @@ fn load_neigh_16x16(
             mv_d = mv_p[ltx][15];
         }
     }
+    let inc_x = ((sum_x >= 3) as u8) + ((sum_x > 32) as u8);
+    let inc_y = ((sum_y >= 3) as u8) + ((sum_y > 32) as u8);
     Neigh16x16 {
-        ref_a,
-        ref_b,
-        ref_d,
         mv_a,
         mv_b,
         mv_d,
-        sum_x,
-        sum_y,
+        ref_a,
+        ref_b,
+        ref_d,
+        mvd_inc: inc_x | (inc_y << 2),
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_and_validate_ref_idx<const CHECK_NULL_AFTER_EC: bool>(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &SPicture,
+    pRefs: PicRefs<'_>,
+    pNeighAvail: &SWelsNeighAvail,
+    ref_idx: &[[i8; 30]; LIST_A],
+    direct: Option<&[i8; 30]>,
+    list: usize,
+    z_order_idx: i32,
+    active_ref_num: i32,
+    out_ref: &mut i8,
+) -> i32 {
+    let mut iref: i8 = 0;
+    if active_ref_num != 1 {
+        let err = parse_ref_idx_cabac_slow(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            pNeighAvail,
+            ref_idx,
+            direct,
+            list as i32,
+            z_order_idx,
+            &mut iref,
+        );
+        if err != ERR_NONE {
+            *out_ref = iref;
+            return err;
+        }
+    }
+    if iref < 0
+        || iref as i32 >= active_ref_num
+        || pCtx.sRefPic.pRefList[list][iref as usize].is_none()
+    {
+        let err = handle_invalid_ref_idx::<CHECK_NULL_AFTER_EC>(pCtx, list, &mut iref);
+        if err != ERR_NONE {
+            *out_ref = iref;
+            return err;
+        }
+    }
+    let b_is_pending = pCtx.iThreadCount > 1;
+    let p = pRefs
+        .resolve(pCtx.sRefPic.pRefList[list][iref as usize], Some(pDec))
+        .map(|p| p.bIsComplete);
+    let complete = if CHECK_NULL_AFTER_EC {
+        p.is_some_and(|c| c || b_is_pending)
+    } else {
+        p.is_none_or(|c| c || b_is_pending)
+    };
+    *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || !complete;
+    *out_ref = iref;
+    ERR_NONE
+}
+
+#[cold]
+#[inline(never)]
+fn parse_inter_b_direct_cold(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    direct_spatial: i32,
+) -> i32 {
+    let mut p_mv_direct = [[0i16; 2]; LIST_A];
+    let mut i_ref = [0i8; LIST_A];
+    let mut sub_mb_type: SubMbType = 0;
+    if direct_spatial != 0 {
+        PredMvBDirectSpatial(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            pRefs,
+            &mut p_mv_direct,
+            &mut i_ref,
+            &mut sub_mb_type,
+        )
+    } else {
+        PredBDirectTemporal(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            pRefs,
+            &mut p_mv_direct,
+            &mut i_ref,
+            &mut sub_mb_type,
+        )
+    }
+}
+
+#[inline(never)]
+fn parse_ref_idx_gt0_with_st(
+    st: &mut CabacState,
+    cabac_win: &[u8],
+    pos: &mut usize,
+    ctx_tail: &mut [SWelsCabacCtx; 2],
+) -> Result<u32, i32> {
+    let mut s = *st;
+    let res = s.decode_unary_bin(cabac_win, pos, ctx_tail, 1);
+    *st = s;
+    res.map(|v| v + 1)
 }
 
 #[inline(always)]
@@ -1968,8 +2081,11 @@ fn parse_ref_idx_0_with_st(
         return Ok(0);
     }
     let base = (NEW_CTX_OFFSET_REF_NO + 4) as usize;
-    let val = st.decode_unary_bin(cabac_win, pos, &mut ctxs[base..base + 2], 1)? + 1;
-    Ok(val as i8)
+    let tail: &mut [SWelsCabacCtx; 2] = (&mut ctxs[base..base + 2]).try_into().unwrap();
+    let mut tmp = *st;
+    let res = parse_ref_idx_gt0_with_st(&mut tmp, cabac_win, pos, tail);
+    *st = tmp;
+    Ok(res? as i8)
 }
 
 /// Direct zero-cache fast path for `P_L0_16x16` (`uiMbType == 0`), avoiding the 540-byte
@@ -2042,13 +2158,13 @@ pub(crate) fn parse_inter_p_16x16_cabac(
     let mvp = pred_mv_16x16(n.ref_a, n.mv_a, n.ref_b, n.mv_b, n.ref_d, n.mv_d, iref);
     let engine = &mut *pCtx.sCabacDecEngine;
     let mut st = engine_ptr_range_offset;
-    let mvd = match parse_mvd_pair_from_sums_with_st(
+    let mvd = match parse_mvd_pair_from_incs_with_st(
         &mut st,
         pCtx.rbsp,
         &mut engine.pos,
         &mut *pCtx.pCabacCtx,
-        n.sum_x,
-        n.sum_y,
+        (n.mvd_inc & 3) as usize,
+        ((n.mvd_inc >> 2) & 3) as usize,
     ) {
         Ok(pair) => pair,
         Err(err) => {
@@ -2166,8 +2282,13 @@ pub(crate) fn parse_inter_b_16x16_cabac(
         let (mv, mvd) = if active[list] {
             let n = neigh[list];
             let mvp = pred_mv_16x16(n.ref_a, n.mv_a, n.ref_b, n.mv_b, n.ref_d, n.mv_d, iref[list]);
-            let mvd = match parse_mvd_pair_from_sums_with_st(
-                &mut st, cabac_win, pos, ctxs, n.sum_x, n.sum_y,
+            let mvd = match parse_mvd_pair_from_incs_with_st(
+                &mut st,
+                cabac_win,
+                pos,
+                ctxs,
+                (n.mvd_inc & 3) as usize,
+                ((n.mvd_inc >> 2) & 3) as usize,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -2197,114 +2318,47 @@ pub fn ParseInterPMotionInfoCabac(
     pDec: &mut SPicture,
     pRefs: PicRefs<'_>,
     pNeighAvail: &SWelsNeighAvail,
-    pNonZeroCount: &mut [u8; 48],
+    _pNonZeroCount: &mut [u8; 48],
     pMotionVector: &mut [[[i16; 2]; 30]; LIST_A],
     pMvdCache: &mut [[[i16; 2]; 30]; LIST_A],
     pRefIndex: &mut [[i8; 30]; LIST_A],
 ) -> i32 {
-    let pRefCountHdr = pCurDqLayer
+    let pRefCount0 = pCurDqLayer
         .sLayerInfo
         .sSliceInLayer
         .sSliceHeaderExt
         .sSliceHeader
-        .uiRefCount;
-    let ppRefPic = &pCtx.sRefPic.pRefList[LIST_0];
-    let pRefCount0 = pRefCountHdr[0];
+        .uiRefCount[0];
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
     let mut pMv = [0i16; 2];
     let mut pMvd = [0i16; 2];
     let mut iRef = [0i8; 2];
 
-    let bIsPending = pCtx.iThreadCount > 1;
     let mbType = *pDec.pMbType.get(iMbXy);
 
     match mbType {
         MB_TYPE_16x16 => {
-            let iPartIdx = 0;
-            let err = ParseRefIdxCabac(
-                pCtx,
-                pCurDqLayer,
-                &*pDec,
-                pNeighAvail,
-                pNonZeroCount,
-                pRefIndex,
-                // P slices have no direct cache.
-                None,
-                LIST_0 as i32,
-                iPartIdx,
-                pRefCount0,
-                0,
-                &mut iRef[0],
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            if iRef[0] < 0 || iRef[0] as i32 >= pRefCount0 || ppRefPic[iRef[0] as usize].is_none() {
-                *pCtx.bMbRefConcealed = true;
-                if pCtx.bEcActive {
-                    iRef[0] = 0;
-                    *pCtx.iErrorCode |= dsBitstreamError;
-                } else {
-                    return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                }
-            }
-            let pPic0 = pRefs
-                .resolve(ppRefPic[iRef[0] as usize], Some(&*pDec))
-                .map(|p| p.bIsComplete);
-            *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !pPic0.is_none_or(|c| c || bIsPending);
-
-            PredMv(pMotionVector, pRefIndex, LIST_0, 0, 4, iRef[0], &mut pMv);
-            let err = parse_mvd_pair_cabac(pCtx, pRefIndex, pMvdCache, iPartIdx, LIST_0, &mut pMvd);
-            if err != ERR_NONE {
-                return err;
-            }
-
-            pMv[0] = pMv[0].wrapping_add(pMvd[0]);
-            pMv[1] = pMv[1].wrapping_add(pMvd[1]);
-
-            UpdateP16x16MotionInfo(&mut *pCurDqLayer, &mut *pDec, LIST_0, iRef[0], &pMv);
-            UpdateP16x16MvdCabac(pCurDqLayer, &pMvd, LIST_0 as i8);
+            return parse_inter_p_16x16_cabac(pCtx, pCurDqLayer, pDec, pRefs, pNeighAvail);
         }
         MB_TYPE_16x8 => {
             for i in 0..2 {
                 let iPartIdx = i << 3;
-                let err = ParseRefIdxCabac(
+                let err = parse_and_validate_ref_idx::<false>(
                     pCtx,
                     pCurDqLayer,
                     &*pDec,
+                    pRefs,
                     pNeighAvail,
-                    pNonZeroCount,
                     pRefIndex,
-                    // P slices have no direct cache.
                     None,
-                    LIST_0 as i32,
+                    LIST_0,
                     iPartIdx,
                     pRefCount0,
-                    0,
                     &mut iRef[i as usize],
                 );
                 if err != ERR_NONE {
                     return err;
                 }
-                if iRef[i as usize] < 0
-                    || iRef[i as usize] as i32 >= pRefCount0
-                    || ppRefPic[iRef[i as usize] as usize].is_none()
-                {
-                    *pCtx.bMbRefConcealed = true;
-                    if pCtx.bEcActive {
-                        iRef[i as usize] = 0;
-                        *pCtx.iErrorCode |= dsBitstreamError;
-                    } else {
-                        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                    }
-                }
-                let pPic = pRefs
-                    .resolve(ppRefPic[iRef[i as usize] as usize], Some(&*pDec))
-                    .map(|p| p.bIsComplete);
-                *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                    || *pCtx.bMbRefConcealed
-                    || !pPic.is_none_or(|c| c || bIsPending);
                 UpdateP16x8RefIdxCabac(
                     pCurDqLayer,
                     &mut *pDec,
@@ -2355,42 +2409,22 @@ pub fn ParseInterPMotionInfoCabac(
         MB_TYPE_8x16 => {
             for i in 0..2 {
                 let iPartIdx = i << 2;
-                let err = ParseRefIdxCabac(
+                let err = parse_and_validate_ref_idx::<false>(
                     pCtx,
                     pCurDqLayer,
                     &*pDec,
+                    pRefs,
                     pNeighAvail,
-                    pNonZeroCount,
                     pRefIndex,
-                    // P slices have no direct cache.
                     None,
-                    LIST_0 as i32,
+                    LIST_0,
                     iPartIdx,
                     pRefCount0,
-                    0,
                     &mut iRef[i as usize],
                 );
                 if err != ERR_NONE {
                     return err;
                 }
-                if iRef[i as usize] < 0
-                    || iRef[i as usize] as i32 >= pRefCount0
-                    || ppRefPic[iRef[i as usize] as usize].is_none()
-                {
-                    *pCtx.bMbRefConcealed = true;
-                    if pCtx.bEcActive {
-                        iRef[i as usize] = 0;
-                        *pCtx.iErrorCode |= dsBitstreamError;
-                    } else {
-                        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                    }
-                }
-                let pPic = pRefs
-                    .resolve(ppRefPic[iRef[i as usize] as usize], Some(&*pDec))
-                    .map(|p| p.bIsComplete);
-                *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                    || *pCtx.bMbRefConcealed
-                    || !pPic.is_none_or(|c| c || bIsPending);
                 UpdateP8x16RefIdxCabac(
                     pCurDqLayer,
                     &mut *pDec,
@@ -2441,6 +2475,7 @@ pub fn ParseInterPMotionInfoCabac(
                 .grid
                 .no_sub_mb_part_size_less_than8x8_flag
                 .get_mut(iMbXy);
+            let sub_mb_types = pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy);
 
             for i in 0..4 {
                 let err = ParseSubMBTypeCabac(pCtx, pNeighAvail, &mut uiSubMbType);
@@ -2450,8 +2485,7 @@ pub fn ParseInterPMotionInfoCabac(
                 if uiSubMbType >= 4 {
                     return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_SUB_MB_TYPE);
                 }
-                pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy)[i] =
-                    g_ksInterPSubMbTypeInfo[uiSubMbType as usize].iType;
+                sub_mb_types[i] = g_ksInterPSubMbTypeInfo[uiSubMbType as usize].iType;
                 pSubPartCount[i] = g_ksInterPSubMbTypeInfo[uiSubMbType as usize].iPartCount;
                 pPartW[i] = g_ksInterPSubMbTypeInfo[uiSubMbType as usize].iPartWidth;
 
@@ -2461,42 +2495,22 @@ pub fn ParseInterPMotionInfoCabac(
 
             for i in 0..4 {
                 let iIdx8 = (i << 2) as i32;
-                let err = ParseRefIdxCabac(
+                let err = parse_and_validate_ref_idx::<false>(
                     pCtx,
                     pCurDqLayer,
                     &*pDec,
+                    pRefs,
                     pNeighAvail,
-                    pNonZeroCount,
                     pRefIndex,
-                    // P slices have no direct cache.
                     None,
-                    LIST_0 as i32,
+                    LIST_0,
                     iIdx8,
                     pRefCount0,
-                    1,
                     &mut pRefIdx[i],
                 );
                 if err != ERR_NONE {
                     return err;
                 }
-                if pRefIdx[i] < 0
-                    || pRefIdx[i] as i32 >= pRefCount0
-                    || ppRefPic[pRefIdx[i] as usize].is_none()
-                {
-                    *pCtx.bMbRefConcealed = true;
-                    if pCtx.bEcActive {
-                        pRefIdx[i] = 0;
-                        *pCtx.iErrorCode |= dsBitstreamError;
-                    } else {
-                        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                    }
-                }
-                let pPic = pRefs
-                    .resolve(ppRefPic[pRefIdx[i] as usize], Some(&*pDec))
-                    .map(|p| p.bIsComplete);
-                *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                    || *pCtx.bMbRefConcealed
-                    || !pPic.is_none_or(|c| c || bIsPending);
                 UpdateP8x8RefIdxCabac(pCurDqLayer, &mut *pDec, iIdx8, pRefIdx[i], LIST_0 as i8);
             }
 
@@ -2603,7 +2617,7 @@ pub fn ParseInterBMotionInfoCabac(
     pDec: &mut SPicture,
     pRefs: PicRefs<'_>,
     pNeighAvail: &SWelsNeighAvail,
-    pNonZeroCount: &mut [u8; 48],
+    _pNonZeroCount: &mut [u8; 48],
     pMotionVector: &mut [[[i16; 2]; 30]; LIST_A],
     pMvdCache: &mut [[[i16; 2]; 30]; LIST_A],
     pRefIndex: &mut [[i8; 30]; LIST_A],
@@ -2632,136 +2646,16 @@ pub fn ParseInterBMotionInfoCabac(
     let mut pMvd = [0i16; 4];
     let mut iRef = [0i8; LIST_A];
 
-    let bIsPending = pCtx.iThreadCount > 1;
-
-    /// `pCtx->bMbRefConcealed = pCtx->bRPLRError || pCtx->bMbRefConcealed ||
-    ///  !(pRefList[ref] && (pRefList[ref]->bIsComplete || bIsPending))`
-    macro_rules! note_ref_concealed {
-        ($listIdx:expr, $iref:expr) => {{
-            let p = pRefs
-                .resolve(pCtx.ref_id($listIdx, $iref as usize), Some(&*pDec))
-                .map(|p| p.bIsComplete);
-            *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !p.is_some_and(|c| c || bIsPending);
-        }};
-    }
-
-    /// Shared `ref_idx` validation: `RETURN_ERR_IF_NULL` on the concealed path.
-    macro_rules! check_ref_idx {
-        ($listIdx:expr, $iref:expr) => {{
-            let list = $listIdx;
-            let ppRefPic = &pCtx.sRefPic.pRefList[list];
-            if $iref < 0 || $iref as i32 >= pRefCount[list] || ppRefPic[$iref as usize].is_none() {
-                *pCtx.bMbRefConcealed = true;
-                if pCtx.bEcActive {
-                    $iref = 0;
-                    *pCtx.iErrorCode |= dsBitstreamError;
-                    if ppRefPic[$iref as usize].is_none() {
-                        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                    }
-                } else {
-                    return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
-                }
-            }
-            note_ref_concealed!(list, $iref);
-        }};
-    }
-
     if IS_DIRECT(mbType) {
-        let mut pMvDirect = [[0i16; 2]; LIST_A];
-        let mut subMbType: SubMbType = 0;
-        if iDirectSpatialMvPredFlag != 0 {
-            // predict direct spatial mv
-            let ret = PredMvBDirectSpatial(
-                pCtx,
-                &mut *pCurDqLayer,
-                pDec,
-                pRefs,
-                &mut pMvDirect,
-                &mut iRef,
-                &mut subMbType,
-            );
-            if ret != ERR_NONE {
-                return ret;
-            }
-        } else {
-            // temporal direct 16x16 mode
-            let ret = PredBDirectTemporal(
-                pCtx,
-                &mut *pCurDqLayer,
-                pDec,
-                pRefs,
-                &mut pMvDirect,
-                &mut iRef,
-                &mut subMbType,
-            );
-            if ret != ERR_NONE {
-                return ret;
-            }
-        }
+        return parse_inter_b_direct_cold(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            pRefs,
+            iDirectSpatialMvPredFlag,
+        );
     } else if IS_INTER_16x16(mbType) {
-        let iPartIdx = 0;
-        for listIdx in LIST_0..LIST_A {
-            iRef[listIdx] = REF_NOT_IN_LIST;
-            if IS_DIR(mbType, 0, listIdx) {
-                let err = ParseRefIdxCabac(
-                    pCtx,
-                    pCurDqLayer,
-                    &*pDec,
-                    pNeighAvail,
-                    pNonZeroCount,
-                    pRefIndex,
-                    Some(pDirect),
-                    listIdx as i32,
-                    iPartIdx,
-                    pRefCount[listIdx],
-                    0,
-                    &mut iRef[listIdx],
-                );
-                if err != ERR_NONE {
-                    return err;
-                }
-                check_ref_idx!(listIdx, iRef[listIdx]);
-            }
-        }
-        for listIdx in LIST_0..LIST_A {
-            if IS_DIR(mbType, 0, listIdx) {
-                let mut mvp: [i16; 2] = [0, 0];
-                PredMv(
-                    pMotionVector,
-                    pRefIndex,
-                    listIdx,
-                    0,
-                    4,
-                    iRef[listIdx],
-                    &mut mvp,
-                );
-                pMv[0] = mvp[0];
-                pMv[1] = mvp[1];
-                let err = parse_mvd_pair_cabac(
-                    pCtx,
-                    pRefIndex,
-                    pMvdCache,
-                    iPartIdx,
-                    listIdx as usize,
-                    (&mut pMvd[..2]).try_into().unwrap(),
-                );
-                if err != ERR_NONE {
-                    return err;
-                }
-                pMv[0] = pMv[0].wrapping_add(pMvd[0]);
-                pMv[1] = pMv[1].wrapping_add(pMvd[1]);
-            } else {
-                pMv[0] = 0;
-                pMv[1] = 0;
-                pMvd[0] = 0;
-                pMvd[1] = 0;
-            }
-            let mv2: [i16; 2] = [pMv[0], pMv[1]];
-            let mvd2: [i16; 2] = [pMvd[0], pMvd[1]];
-            UpdateP16x16MotionInfo(&mut *pCurDqLayer, &mut *pDec, listIdx, iRef[listIdx], &mv2);
-            UpdateP16x16MvdCabac(pCurDqLayer, &mvd2, listIdx as i8);
-        }
+        return parse_inter_b_16x16_cabac(pCtx, pCurDqLayer, pDec, pRefs, pNeighAvail, mbType);
     } else if IS_INTER_16x8(mbType) {
         let mut ref_idx_list = [[REF_NOT_IN_LIST; 2]; LIST_A];
         for listIdx in LIST_0..LIST_A {
@@ -2769,24 +2663,22 @@ pub fn ParseInterBMotionInfoCabac(
                 let iPartIdx = (i << 3) as i32;
                 let mut ref_idx: i8 = REF_NOT_IN_LIST;
                 if IS_DIR(mbType, i, listIdx) {
-                    let err = ParseRefIdxCabac(
+                    let err = parse_and_validate_ref_idx::<true>(
                         pCtx,
                         pCurDqLayer,
                         &*pDec,
+                        pRefs,
                         pNeighAvail,
-                        pNonZeroCount,
                         pRefIndex,
                         Some(pDirect),
-                        listIdx as i32,
+                        listIdx,
                         iPartIdx,
                         pRefCount[listIdx],
-                        0,
                         &mut ref_idx,
                     );
                     if err != ERR_NONE {
                         return err;
                     }
-                    check_ref_idx!(listIdx, ref_idx);
                 }
                 UpdateP16x8RefIdxCabac(
                     pCurDqLayer,
@@ -2856,24 +2748,22 @@ pub fn ParseInterBMotionInfoCabac(
                 let iPartIdx = (i << 2) as i32;
                 let mut ref_idx: i8 = REF_NOT_IN_LIST;
                 if IS_DIR(mbType, i, listIdx) {
-                    let err = ParseRefIdxCabac(
+                    let err = parse_and_validate_ref_idx::<true>(
                         pCtx,
                         pCurDqLayer,
                         &*pDec,
+                        pRefs,
                         pNeighAvail,
-                        pNonZeroCount,
                         pRefIndex,
                         Some(pDirect),
-                        listIdx as i32,
+                        listIdx,
                         iPartIdx,
                         pRefCount[listIdx],
-                        0,
                         &mut ref_idx,
                     );
                     if err != ERR_NONE {
                         return err;
                     }
-                    check_ref_idx!(listIdx, ref_idx);
                 }
                 UpdateP8x16RefIdxCabac(
                     pCurDqLayer,
@@ -3110,24 +3000,22 @@ pub fn ParseInterBMotionInfoCabac(
                     UpdateP8x8DirectCabac(pCurDqLayer, iIdx8 as i32);
                 } else {
                     if IS_DIR(subMbType, 0, listIdx) {
-                        let err = ParseRefIdxCabac(
+                        let err = parse_and_validate_ref_idx::<true>(
                             pCtx,
                             pCurDqLayer,
                             &*pDec,
+                            pRefs,
                             pNeighAvail,
-                            pNonZeroCount,
                             pRefIndex,
                             Some(pDirect),
-                            listIdx as i32,
+                            listIdx,
                             iIdx8 as i32,
                             pRefCount[listIdx],
-                            1,
                             &mut iref,
                         );
                         if err != ERR_NONE {
                             return err;
                         }
-                        check_ref_idx!(listIdx, iref);
                     }
                     Update8x8RefIdx(&mut *pCurDqLayer, &mut *pDec, iIdx8, listIdx, iref);
                     ref_idx_list[listIdx][i] = iref;
@@ -3547,9 +3435,9 @@ fn parse_residual_block_cabac_luma8x8_fallback(
     Ok(count)
 }
 
-/// Fast path for `ParseResidualBlockCabac8x8` when `iResProp == LUMA_DC_AC_8` (all callers).
-/// Kept out of line so `WelsDecodeMbCabacResidualHelper` stays compact and this loop gets
-/// the full register file with zero spills.
+/// Cold single-block fallback for `ParseResidualBlockCabac8x8` (only reached when the
+/// batched `ParseResidualBlocksCabac8x8` path is bypassed).
+#[cold]
 #[inline(never)]
 fn parse_residual_block_cabac_luma8x8(
     cabac_win: &[u8],
@@ -3603,74 +3491,20 @@ fn parse_residual_block_cabac_luma8x8(
         sig_mask |= 1u64 << 63;
     }
 
-    if pScanTable.len() < 64 || sTCoeff.len() < 64 {
-        st.store(engine);
-        return parse_residual_block_cabac_luma8x8_fallback(
-            cabac_win,
-            engine,
-            ctx8,
-            sig_mask,
-            pScanTable,
-            sTCoeff,
-            pDeQuantMul,
-            hi_qp,
-            shift_hi,
-            shift_lo,
-            round_lo,
-        );
-    }
-
-    let scan: &[u8; 64] = (&pScanTable[..64]).try_into().unwrap();
-    let coeff: &mut [i16; 64] = (&mut sTCoeff[..64]).try_into().unwrap();
-    let mut c1: usize = 1;
-    let mut c2: usize = 0;
-    let mut count: usize = 0;
-    while sig_mask != 0 {
-        let j = (63 - sig_mask.leading_zeros()) as usize;
-        sig_mask ^= 1u64 << j;
-        count += 1;
-        let gt1 = match st.decode_bin(cabac_win, pos, &mut ctx8[24 + (c1 & 7)]) {
-            Ok(b) => b,
-            Err(err) => {
-                st.store(engine);
-                return Err(err);
-            }
-        };
-        let mut sig_val: i32 = 1 + gt1 as i32;
-        if sig_val == 2 {
-            let extra = match st.decode_ueg_level(cabac_win, pos, &mut ctx8[29 + c2.min(4)]) {
-                Ok(v) => v,
-                Err(err) => {
-                    st.store(engine);
-                    return Err(err);
-                }
-            };
-            sig_val += extra as i32;
-            c2 = (c2 + 1).min(4);
-            c1 = 0;
-        } else if c1 != 0 {
-            c1 = (c1 + 1).min(4);
-        }
-        let sign = match st.decode_bypass(cabac_win, pos) {
-            Ok(b) => b,
-            Err(err) => {
-                st.store(engine);
-                return Err(err);
-            }
-        };
-        if sign != 0 {
-            sig_val = -sig_val;
-        }
-        let i = (scan[j] & 63) as usize;
-        let prod = sig_val.wrapping_mul(pDeQuantMul[i] as i32);
-        coeff[i] = if hi_qp {
-            prod.wrapping_shl(shift_hi) as i16
-        } else {
-            (prod.wrapping_add(round_lo) >> shift_lo) as i16
-        };
-    }
     st.store(engine);
-    Ok(count)
+    parse_residual_block_cabac_luma8x8_fallback(
+        cabac_win,
+        engine,
+        ctx8,
+        sig_mask,
+        pScanTable,
+        sTCoeff,
+        pDeQuantMul,
+        hi_qp,
+        shift_hi,
+        shift_lo,
+        round_lo,
+    )
 }
 
 #[cold]
@@ -3849,21 +3683,12 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
     quad_mask: u8,
-    iMaxNumCoeff: i32,
     pScanTable: &[u8],
     iResProperty: i32,
     coeffs: &mut [i16],
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
 ) -> i32 {
-    if (quad_mask & 0x0f) == 0 {
-        for q in 0..4usize {
-            pNonZeroCountCache[g_kCacheNzcScanIdx[q * 4] as usize] = 0;
-            pNonZeroCountCache[g_kCacheNzcScanIdx[q * 4 + 2] as usize] = 0;
-        }
-        return ERR_NONE;
-    }
-
     let mut iMbResProperty: i32 = 0;
     let mut iResProp = iResProperty;
     GetMbResProperty(&mut iMbResProperty, &mut iResProp, false);
@@ -3873,7 +3698,7 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
             pNeighAvail,
             pNonZeroCountCache,
             quad_mask,
-            iMaxNumCoeff,
+            0,
             pScanTable,
             iResProperty,
             coeffs,
@@ -3882,12 +3707,24 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
         );
     }
 
+    const _: () = {
+        let mut i = 6;
+        while i < 52 {
+            let mut j = 0;
+            while j < 64 {
+                assert!(g_kuiDequantCoeff8x8[i][j] == g_kuiDequantCoeff8x8[i % 6][j]);
+                j += 1;
+            }
+            i += 1;
+        }
+    };
+    let qp_shift = (uiQp / 6) as u32;
+    let qp_rem = (uiQp % 6) as usize;
     let pDeQuantMul: &[u16; 64] = if pCtx.bUseScalingList {
         &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][uiQp as usize]
     } else {
-        &g_kuiDequantCoeff8x8[uiQp as usize]
+        &g_kuiDequantCoeff8x8[qp_rem]
     };
-    let qp_shift = (uiQp / 6) as u32;
     let hi_qp = uiQp >= 36;
     let shift_hi = qp_shift.saturating_sub(6);
     let shift_lo = 6u32.saturating_sub(qp_shift);
@@ -3908,15 +3745,19 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
     // `(sig_val << 6) | scan_pos` fits in 24 signed bits with 8 bits of headroom.
     let mut nz_packed = [0i32; 64];
     for q in 0..4usize {
-        let z_base = q * 4;
+        let nzc_base = match q {
+            0 => 9usize,
+            1 => 11usize,
+            2 => 25usize,
+            _ => 27usize,
+        };
         if (quad_mask & (1 << q)) == 0 {
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = 0;
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = 0;
+            pNonZeroCountCache[nzc_base] = 0;
+            pNonZeroCountCache[nzc_base + 8] = 0;
             continue;
         }
 
         let mut rev_mask: u64 = 0;
-        let mut bit: u64 = 1u64 << 63;
         let mut reached_end = true;
         for i in 0..63usize {
             let packed_ctx = SIG_LAST_CTX_8X8[i];
@@ -3929,7 +3770,7 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
                 }
             };
             if sig != 0 {
-                rev_mask |= bit;
+                rev_mask |= 1u64 << (63 - i);
                 let i_last = (packed_ctx >> 4) as usize;
                 let last = match st.decode_bin_branchy(cabac_win, pos, &mut ctx8[15 + i_last]) {
                     Ok(b) => b,
@@ -3943,7 +3784,6 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
                     break;
                 }
             }
-            bit >>= 1;
         }
         if reached_end {
             rev_mask |= 1u64;
@@ -4006,10 +3846,10 @@ pub(crate) fn ParseResidualBlocksCabac8x8(
             }
         }
         let count_u8 = count as u8;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = count_u8;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 1] as usize] = count_u8;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = count_u8;
-        pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 3] as usize] = count_u8;
+        pNonZeroCountCache[nzc_base] = count_u8;
+        pNonZeroCountCache[nzc_base + 1] = count_u8;
+        pNonZeroCountCache[nzc_base + 8] = count_u8;
+        pNonZeroCountCache[nzc_base + 9] = count_u8;
     }
 
     st.store(engine);
@@ -4084,7 +3924,9 @@ fn parse_residual_block_cabac_ac_levels_fallback(
     Ok(count)
 }
 
-/// Decodes a nonzero 4x4 non-DC residual block with hoisted context and output slice bounds.
+/// Cold single-block 4x4 non-DC residual fallback (only reached from
+/// `parse_residual_blocks_cabac_ac_fallback` or direct `ParseResidualBlockCabac` calls).
+#[cold]
 #[inline(never)]
 fn parse_residual_block_cabac_ac_nonzero(
     cabac_win: &[u8],
@@ -4145,69 +3987,19 @@ fn parse_residual_block_cabac_ac_nonzero(
     let one_ctx: &mut [SWelsCabacCtx; 5] = one_slice.try_into().unwrap();
     let abs_ctx: &mut [SWelsCabacCtx; 5] = abs_slice.try_into().unwrap();
 
-    if custom_dequant.is_some() || pScanTable.len() <= i1 || sTCoeff.len() < 16 {
-        st.store(engine);
-        return parse_residual_block_cabac_ac_levels_fallback(
-            cabac_win,
-            engine,
-            one_ctx,
-            abs_ctx,
-            sig_mask,
-            max_c2,
-            pScanTable,
-            sTCoeff,
-            default_dequant,
-            custom_dequant,
-        );
-    }
-
-    let scan = &pScanTable[..=i1];
-    let coeff: &mut [i16; 16] = (&mut sTCoeff[..16]).try_into().unwrap();
-    let mut c1: usize = 1;
-    let mut c2: usize = 0;
-    let mut count: u8 = 0;
-    while sig_mask != 0 {
-        let j = ((31 - sig_mask.leading_zeros()) as usize).min(i1);
-        sig_mask ^= 1u32 << j;
-        count += 1;
-        let gt1 = match st.decode_bin_branchy(cabac_win, pos, &mut one_ctx[c1.min(4)]) {
-            Ok(b) => b,
-            Err(err) => {
-                st.store(engine);
-                return Err(err);
-            }
-        };
-        let mut sig_val: i32 = 1 + gt1 as i32;
-        if sig_val == 2 {
-            let extra = match st.decode_ueg_level(cabac_win, pos, &mut abs_ctx[c2.min(4)]) {
-                Ok(v) => v,
-                Err(err) => {
-                    st.store(engine);
-                    return Err(err);
-                }
-            };
-            sig_val += extra as i32;
-            c2 = (c2 + 1).min(max_c2);
-            c1 = 0;
-        } else if c1 != 0 {
-            c1 = (c1 + 1).min(4);
-        }
-        let sign = match st.decode_bypass(cabac_win, pos) {
-            Ok(b) => b,
-            Err(err) => {
-                st.store(engine);
-                return Err(err);
-            }
-        };
-        if sign != 0 {
-            sig_val = -sig_val;
-        }
-        let scan_idx = (scan[j] & 15) as usize;
-        let mul = default_dequant[scan_idx & 0x07] as i32;
-        coeff[scan_idx] = sig_val.wrapping_mul(mul) as i16;
-    }
     st.store(engine);
-    Ok(count as u8)
+    parse_residual_block_cabac_ac_levels_fallback(
+        cabac_win,
+        engine,
+        one_ctx,
+        abs_ctx,
+        sig_mask,
+        max_c2,
+        pScanTable,
+        sTCoeff,
+        default_dequant,
+        custom_dequant,
+    )
 }
 
 /// Decodes a nonzero I16x16 luma DC or chroma DC residual block (kept out of line so the
@@ -4468,7 +4260,6 @@ fn parse_residual_blocks_cabac_ac_fallback(
     num_quads: usize,
     quad_mask: u8,
     zero_quad_mask: u8,
-    iMaxNumCoeff: i32,
     pScanTable: &[u8],
     iResProperty: i32,
     coeffs: &mut [i16],
@@ -4491,7 +4282,7 @@ fn parse_residual_blocks_cabac_ac_fallback(
                     pNeighAvail,
                     pNonZeroCountCache,
                     (z_base + sub) as i32,
-                    iMaxNumCoeff,
+                    0,
                     pScanTable,
                     iResProperty,
                     &mut coeffs[blk * 16..],
@@ -4518,56 +4309,87 @@ fn parse_residual_blocks_cabac_ac_fallback(
 /// `CabacState` (`range` and sentinel-tagged `offset`) in registers across all CBF bins and
 /// nonzero blocks, and hoisting `mb_type`, `uiQp`, `scan`, and context-slice splitting once
 /// per macroblock instead of once per 4x4 block.
+#[repr(C, align(64))]
+struct ZigzagScanMulRev([[u32; 16]; 52]);
+
+const ZIGZAG_SCAN_16: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+const fn build_zigzag_scan_mul_rev() -> ZigzagScanMulRev {
+    let mut out = [[0u32; 16]; 52];
+    let mut qp = 0usize;
+    while qp < 52 {
+        let mut k = 0usize;
+        while k < 16 {
+            let s = ZIGZAG_SCAN_16[k] as usize;
+            out[qp][15 - k] = ((s as u32) << 16) | (g_kuiDequantCoeff[qp][s & 0x07] as u32);
+            k += 1;
+        }
+        qp += 1;
+    }
+    ZigzagScanMulRev(out)
+}
+
+/// Cache-line-aligned packed `(scan_pos << 16) | dequant_mul` table in reversed zigzag
+/// order (`index = 15 - k`), shared by both full 16-coeff (`scan_start = 0`, `init_bit = 1 << 15`)
+/// and 15-coeff AC (`scan_start = 1`, `init_bit = 1 << 14`) 4x4 CABAC residual blocks.
+static SCAN_MUL_ZIGZAG_REV: ZigzagScanMulRev = build_zigzag_scan_mul_rev();
+
+#[inline(always)]
+fn quad_nzc_base(quad_idx: usize) -> usize {
+    match quad_idx {
+        0 => 9,
+        1 => 11,
+        2 => 25,
+        3 => 27,
+        4 => 14,
+        _ => 38,
+    }
+}
+
+/// `quad_cfg` packs `(base_idx & 0xff) | (num_quads << 8) | (quad_mask << 16) | (zero_quad_mask << 24)`.
+/// `prop_qp` packs `(iResProperty & 0xffff) | ((uiQp as u32) << 16)`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ParseResidualBlocksCabacAc(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
-    base_idx: usize,
-    num_quads: usize,
-    quad_mask: u8,
-    zero_quad_mask: u8,
-    iMaxNumCoeff: i32,
-    pScanTable: &[u8],
-    iResProperty: i32,
+    quad_cfg: u32,
+    scan_start: usize,
+    prop_qp: u32,
     coeffs: &mut [i16],
-    uiQp: u8,
+    curr_mb_type: u32,
     pCtx: &mut SliceCtx<'_>,
     iCurrBlkXy: i32,
     iMbWidth: i32,
     cbf_dc: &mut MbArray<u16>,
     mb_type: &MbArray<u32>,
 ) -> i32 {
-    if quad_mask == 0 {
-        for q in 0..num_quads {
-            let z_base = base_idx + q * 4;
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = 0;
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = 0;
-        }
-        return ERR_NONE;
-    }
+    let base_idx = (quad_cfg & 0xff) as usize;
+    let num_quads = ((quad_cfg >> 8) & 0xff) as usize;
+    let quad_mask = ((quad_cfg >> 16) & 0xff) as u8;
+    let zero_quad_mask = (quad_cfg >> 24) as u8;
+    let iResProperty = (prop_qp & 0xffff) as i32;
+    let uiQp = ((prop_qp >> 16) & 0xff) as u8;
 
     let mut iMbResProperty: i32 = 0;
     let mut iResProp = iResProperty;
     GetMbResProperty(&mut iMbResProperty, &mut iResProp, false);
 
     let res = iResProp as usize;
-    let curr_mb_type = *mb_type.get(iCurrBlkXy as usize);
     let any_pcm = curr_mb_type == MB_TYPE_INTRA_PCM
         || (pNeighAvail.iTopAvail != 0 && pNeighAvail.iTopType == MB_TYPE_INTRA_PCM)
         || (pNeighAvail.iLeftAvail != 0 && pNeighAvail.iLeftType == MB_TYPE_INTRA_PCM);
-    let is_dc = iResProp == I16_LUMA_DC || iResProp == CHROMA_DC_U || iResProp == CHROMA_DC_V;
-
+    let is_ac_cat = matches!(res, 2 | 3 | 5 | 9 | 10);
+    let i1 = if res == 3 { 15usize } else { 14usize };
     let use_scaling = pCtx.bUseScalingList;
-    if is_dc
+    if !is_ac_cat
         || any_pcm
-        || res == 0
-        || res > 10
-        || res == LUMA_DC_AC_8 as usize
-        || (uiQp as usize) >= g_kuiDequantCoeff.len()
+        || (uiQp as usize) >= 52
         || (use_scaling && (iMbResProperty as usize) >= pCtx.pDequant_coeff_buffer4x4.len())
+        || (base_idx & 3) != 0
         || base_idx + num_quads * 4 > 24
         || coeffs.len() < num_quads * 64
+        || scan_start + i1 != 15
     {
         return parse_residual_blocks_cabac_ac_fallback(
             pNeighAvail,
@@ -4576,30 +4398,7 @@ pub(crate) fn ParseResidualBlocksCabacAc(
             num_quads,
             quad_mask,
             zero_quad_mask,
-            iMaxNumCoeff,
-            pScanTable,
-            iResProperty,
-            coeffs,
-            uiQp,
-            pCtx,
-            iCurrBlkXy,
-            iMbWidth,
-            cbf_dc,
-            mb_type,
-        );
-    }
-
-    let i1 = (g_kMaxPos[res] as usize).min(15);
-    if pScanTable.len() <= i1 {
-        return parse_residual_blocks_cabac_ac_fallback(
-            pNeighAvail,
-            pNonZeroCountCache,
-            base_idx,
-            num_quads,
-            quad_mask,
-            zero_quad_mask,
-            iMaxNumCoeff,
-            pScanTable,
+            &ZIGZAG_SCAN_16[scan_start..],
             iResProperty,
             coeffs,
             uiQp,
@@ -4612,17 +4411,18 @@ pub(crate) fn ParseResidualBlocksCabacAc(
     }
 
     let is_intra = IS_INTRA(curr_mb_type) as usize;
+    let q0 = base_idx >> 2;
     if use_scaling {
         return parse_residual_blocks_cabac_ac_scaled(
             pNonZeroCountCache,
-            base_idx,
+            q0,
             num_quads,
             quad_mask,
             zero_quad_mask,
             res,
             i1,
             is_intra,
-            pScanTable,
+            scan_start,
             coeffs,
             &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize],
             pCtx.rbsp,
@@ -4632,16 +4432,16 @@ pub(crate) fn ParseResidualBlocksCabacAc(
     }
     parse_residual_blocks_cabac_ac_impl::<false>(
         pNonZeroCountCache,
-        base_idx,
+        q0,
         num_quads,
         quad_mask,
         zero_quad_mask,
         res,
         i1,
         is_intra,
-        pScanTable,
+        scan_start,
         coeffs,
-        &g_kuiDequantCoeff[uiQp as usize],
+        &SCAN_MUL_ZIGZAG_REV.0[uiQp as usize],
         &[0u32; 16],
         pCtx.rbsp,
         &mut *pCtx.pCabacCtx,
@@ -4653,40 +4453,39 @@ pub(crate) fn ParseResidualBlocksCabacAc(
 #[allow(clippy::too_many_arguments)]
 fn parse_residual_blocks_cabac_ac_scaled(
     pNonZeroCountCache: &mut [u8; 48],
-    base_idx: usize,
+    q0: usize,
     num_quads: usize,
     quad_mask: u8,
     zero_quad_mask: u8,
     res: usize,
     i1: usize,
     is_intra: usize,
-    pScanTable: &[u8],
+    scan_start: usize,
     coeffs: &mut [i16],
     custom_dequant: &[u32; 16],
     cabac_win: &[u8],
     ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
     engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
 ) -> i32 {
-    let i1 = i1.min(15);
     assert!(
-        (1..=10).contains(&res)
-            && res != LUMA_DC_AC_8 as usize
-            && base_idx + num_quads * 4 <= 24
+        matches!(res, 2 | 3 | 5 | 9 | 10)
+            && (i1 == 14 || i1 == 15)
+            && scan_start + i1 == 15
+            && q0 + num_quads <= 6
             && coeffs.len() >= num_quads * 64
-            && pScanTable.len() > i1
     );
     parse_residual_blocks_cabac_ac_impl::<true>(
         pNonZeroCountCache,
-        base_idx,
+        q0,
         num_quads,
         quad_mask,
         zero_quad_mask,
         res,
         i1,
         is_intra,
-        pScanTable,
+        scan_start,
         coeffs,
-        &[0u16; 8],
+        &SCAN_MUL_ZIGZAG_REV.0[0],
         custom_dequant,
         cabac_win,
         ctxs,
@@ -4698,46 +4497,53 @@ fn parse_residual_blocks_cabac_ac_scaled(
 #[allow(clippy::too_many_arguments)]
 fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
     pNonZeroCountCache: &mut [u8; 48],
-    base_idx: usize,
+    q0: usize,
     num_quads: usize,
     quad_mask: u8,
     zero_quad_mask: u8,
     res: usize,
     i1: usize,
     is_intra: usize,
-    pScanTable: &[u8],
+    scan_start: usize,
     coeffs: &mut [i16],
-    default_dequant: &[u16; 8],
+    scan_mul_rev: &[u32; 16],
     custom_dequant: &[u32; 16],
     cabac_win: &[u8],
     ctxs: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
     engine: &mut super::cabac_decoder::SWelsCabacDecEngine,
 ) -> i32 {
+    const _: () = {
+        assert!(g_kMaxPos[2] == 14 && g_kMaxPos[3] == 15 && g_kMaxPos[5] == 14 && g_kMaxPos[9] == 14 && g_kMaxPos[10] == 14);
+        assert!(g_kMaxC2[2] == 4 && g_kMaxC2[3] == 4 && g_kMaxC2[5] == 4 && g_kMaxC2[9] == 4 && g_kMaxC2[10] == 4);
+        assert!(g_kBlockCat2CtxOffsetCBF[2] == 4 && g_kBlockCat2CtxOffsetMap[2] == 15 && g_kBlockCat2CtxOffsetLast[2] == 15 && g_kBlockCat2CtxOffsetOne[2] == 10);
+        assert!(g_kBlockCat2CtxOffsetCBF[3] == 8 && g_kBlockCat2CtxOffsetMap[3] == 29 && g_kBlockCat2CtxOffsetLast[3] == 29 && g_kBlockCat2CtxOffsetOne[3] == 20);
+        assert!(g_kBlockCat2CtxOffsetCBF[5] == 16 && g_kBlockCat2CtxOffsetMap[5] == 47 && g_kBlockCat2CtxOffsetLast[5] == 47 && g_kBlockCat2CtxOffsetOne[5] == 39);
+        assert!(g_kBlockCat2CtxOffsetCBF[9] == 16 && g_kBlockCat2CtxOffsetMap[9] == 47 && g_kBlockCat2CtxOffsetLast[9] == 47 && g_kBlockCat2CtxOffsetOne[9] == 39);
+        assert!(g_kBlockCat2CtxOffsetCBF[10] == 16 && g_kBlockCat2CtxOffsetMap[10] == 47 && g_kBlockCat2CtxOffsetLast[10] == 47 && g_kBlockCat2CtxOffsetOne[10] == 39);
+    };
+
     let mut scan16 = [0u8; 16];
-    let mut scan_mul = [0u32; 16];
     let mut custom_scan = [0u32; 16];
-    for k in 0..=i1 {
-        let s = (pScanTable[k] & 15) as usize;
-        let rk = 15 - k;
-        if SCALED {
+    if SCALED {
+        for k in 0..=i1 {
+            let s = (ZIGZAG_SCAN_16[(scan_start + k) & 15] & 15) as usize;
+            let rk = (i1 - k) & 15;
             scan16[rk] = s as u8;
             custom_scan[rk] = custom_dequant[s];
-        } else {
-            scan_mul[rk] = ((s as u32) << 16) | (default_dequant[s & 0x07] as u32);
         }
     }
-    let cbf_off = NEW_CTX_OFFSET_CBF as usize + g_kBlockCat2CtxOffsetCBF[res] as usize;
-    let map_off = g_kBlockCat2CtxOffsetMap[res] as usize;
-    let last_off = g_kBlockCat2CtxOffsetLast[res] as usize;
-    let one_off = g_kBlockCat2CtxOffsetOne[res] as usize;
-    let max_c2 = (g_kMaxC2[res] as usize).min(4);
+    let (cbf_off, map_off, one_off) = match res {
+        2 => (NEW_CTX_OFFSET_CBF as usize + 4, 15usize, 10usize),
+        3 => (NEW_CTX_OFFSET_CBF as usize + 8, 29usize, 20usize),
+        _ => (NEW_CTX_OFFSET_CBF as usize + 16, 47usize, 39usize),
+    };
 
     let (cbf_region, rest) = ctxs.split_at_mut(NEW_CTX_OFFSET_MAP as usize);
     let (map_region, rest) = rest.split_at_mut((NEW_CTX_OFFSET_LAST - NEW_CTX_OFFSET_MAP) as usize);
     let (last_region, rest) = rest.split_at_mut((NEW_CTX_OFFSET_ONE - NEW_CTX_OFFSET_LAST) as usize);
     let cbf_ctx: &mut [SWelsCabacCtx; 4] = (&mut cbf_region[cbf_off..cbf_off + 4]).try_into().unwrap();
     let map_ctx = &mut map_region[map_off..map_off + i1];
-    let last_ctx = &mut last_region[last_off..last_off + i1];
+    let last_ctx = &mut last_region[map_off..map_off + i1];
     let (one_slice, abs_slice) = rest[one_off..one_off + 10].split_at_mut(5);
     let one_ctx: &mut [SWelsCabacCtx; 5] = one_slice.try_into().unwrap();
     let abs_ctx: &mut [SWelsCabacCtx; 5] = abs_slice.try_into().unwrap();
@@ -4745,21 +4551,22 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
     let mut st = CabacState::load(engine);
     let pos = &mut engine.pos;
 
-    for q in 0..num_quads {
-        let z_base = base_idx + q * 4;
+    for (q, quad_slice) in (0..num_quads).zip(coeffs.chunks_exact_mut(64)) {
+        let nzc_base = quad_nzc_base(q0 + q);
         if (quad_mask & (1 << q)) == 0 {
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base] as usize] = 0;
-            pNonZeroCountCache[g_kCacheNzcScanIdx[z_base + 2] as usize] = 0;
+            pNonZeroCountCache[nzc_base] = 0;
+            pNonZeroCountCache[nzc_base + 8] = 0;
             continue;
         }
         let zero_quad = (zero_quad_mask & (1 << q)) != 0;
-        let quad_coeffs = &mut coeffs[q * 64..q * 64 + 64];
+        let quad_coeffs: &mut [i16; 64] = quad_slice.try_into().unwrap();
+        let qn: &mut [u8; 18] = (&mut pNonZeroCountCache[nzc_base - 8..nzc_base + 10])
+            .try_into()
+            .unwrap();
         for sub in 0..4usize {
-            let z_idx = z_base + sub;
-            let cur_nzc_idx = g_kCacheNzcScanIdx[z_idx] as usize;
-            assert!((8..48).contains(&cur_nzc_idx));
-            let top_nzc = pNonZeroCountCache[cur_nzc_idx - 8];
-            let left_nzc = pNonZeroCountCache[cur_nzc_idx - 1];
+            let off = (sub & 1) | ((sub & 2) << 2);
+            let top_nzc = qn[off];
+            let left_nzc = qn[off + 7];
             let nb = std::hint::select_unpredictable(
                 top_nzc == 0xff,
                 is_intra,
@@ -4781,14 +4588,15 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                 if zero_quad {
                     quad_coeffs[sub * 16] = 0;
                 }
-                pNonZeroCountCache[cur_nzc_idx] = 0;
+                qn[off + 8] = 0;
                 continue;
             }
 
+            // Pack nonzero coefficient count in bits 16..24 (avoiding a 16-insn software
+            // popcount on baseline x86-64 without +popcnt) and reverse-zigzag bitmask in 0..16.
             let mut rev_mask: u32 = 0;
-            let mut bit: u32 = 0x8000;
             let mut reached_end = true;
-            for (mc, lc) in map_ctx.iter_mut().zip(last_ctx.iter_mut()) {
+            for (i, (mc, lc)) in map_ctx.iter_mut().zip(last_ctx.iter_mut()).enumerate() {
                 let sig = match st.decode_bin_branchy(cabac_win, pos, mc) {
                     Ok(b) => b,
                     Err(err) => {
@@ -4797,7 +4605,7 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                     }
                 };
                 if sig != 0 {
-                    rev_mask |= bit;
+                    rev_mask += (1u32 << (i1 - i)) | 0x1_0000;
                     let last = match st.decode_bin_branchy(cabac_win, pos, lc) {
                         Ok(b) => b,
                         Err(err) => {
@@ -4810,12 +4618,15 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                         break;
                     }
                 }
-                bit >>= 1;
             }
             if reached_end {
-                rev_mask |= bit;
+                rev_mask += 0x1_0001;
             }
 
+            // `pNonZeroCountCache` is a per-MB scratch array discarded on error returns, so
+            // storing the nonzero count now frees its spill slot across the level loop.
+            qn[off + 8] = (rev_mask >> 16) as u8;
+            rev_mask &= 0xffff;
             let coeff: &mut [i16; 16] = (&mut quad_coeffs[sub * 16..sub * 16 + 16])
                 .try_into()
                 .unwrap();
@@ -4824,11 +4635,9 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
             }
             let mut c1: usize = 1;
             let mut c2: usize = 0;
-            let mut count: u8 = 0;
-            while rev_mask != 0 {
+            loop {
                 let r = (rev_mask.trailing_zeros() & 15) as usize;
                 rev_mask &= rev_mask.wrapping_sub(1);
-                count += 1;
                 let gt1 = match st.decode_bin_branchy(cabac_win, pos, &mut one_ctx[c1.min(4)]) {
                     Ok(b) => b,
                     Err(err) => {
@@ -4846,7 +4655,7 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                         }
                     };
                     sig_val += extra as i32;
-                    c2 = (c2 + 1).min(max_c2);
+                    c2 = (c2 + 1).min(4);
                     c1 = 0;
                 } else if c1 != 0 {
                     c1 = (c1 + 1).min(4);
@@ -4866,13 +4675,15 @@ fn parse_residual_blocks_cabac_ac_impl<const SCALED: bool>(
                     let mul = custom_scan[r] as i64;
                     coeff[scan_idx] = (((sig_val as i64 * mul) + 8) >> 4) as i16;
                 } else {
-                    let packed = scan_mul[r];
+                    let packed = scan_mul_rev[r];
                     let scan_idx = ((packed >> 16) & 15) as usize;
                     let mul = (packed as u16) as i32;
                     coeff[scan_idx] = sig_val.wrapping_mul(mul) as i16;
                 }
+                if rev_mask == 0 {
+                    break;
+                }
             }
-            pNonZeroCountCache[cur_nzc_idx] = count;
         }
     }
 
@@ -5069,6 +4880,8 @@ pub(crate) fn ParseResidualBlocksCabacChromaDc(
     Ok(dc_mask)
 }
 
+#[cold]
+#[inline(never)]
 pub fn ParseIPCMInfoCabac(
     pCtx: &mut SliceCtx<'_>,
     pBsAux: &mut BsReader,
@@ -5093,7 +4906,10 @@ pub fn ParseIPCMInfoCabac(
     }
     let iPcmStart = pBsAux.cursor.pos();
     if !pCtx.bParseOnly {
-        let src = &pCtx.sRawData.window_from(pBsAux.start)[iPcmStart..];
+        let src: &[u8; 384] = (&pCtx.sRawData.window_from(pBsAux.start)
+            [iPcmStart..iPcmStart + 384])
+            .try_into()
+            .unwrap();
         let mut s = 0usize;
         for (plane_idx, rows, width, stride, mb_offset) in [
             (
@@ -5108,21 +4924,34 @@ pub fn ParseIPCMInfoCabac(
         ] {
             let base = pDec.plane(plane_idx).origin() + mb_offset;
             let dst = pDec.plane_mut(plane_idx).as_mut_slice();
-            for r in 0..rows {
-                let row = base + r * stride;
-                dst[row..row + width].copy_from_slice(&src[s..s + width]);
-                s += width;
+            assert!(
+                stride >= width
+                    && base <= dst.len()
+                    && (rows - 1)
+                        .checked_mul(stride)
+                        .and_then(|n| n.checked_add(width))
+                        .is_some_and(|n| n <= dst.len() - base)
+            );
+            for (row_dst, row_src) in dst[base..]
+                .chunks_mut(stride)
+                .take(rows)
+                .zip(src[s..s + rows * width].chunks_exact(width))
+            {
+                row_dst[..width].copy_from_slice(row_src);
             }
+            s += rows * width;
         }
     }
 
     pBsAux.cursor.set_pos(iPcmStart + 384);
 
-    *pCurDqLayer.grid.luma_qp.get_mut(iMbXy) = 0;
-    let pChromaQp = pCurDqLayer.grid.chroma_qp.get_mut(iMbXy);
-    pChromaQp[0] = 0;
-    pChromaQp[1] = 0;
-    pCurDqLayer.grid.nzc.get_mut(iMbXy).fill(16);
+    let lqp = pCurDqLayer.grid.luma_qp.as_mut_slice();
+    let cqp = pCurDqLayer.grid.chroma_qp.as_mut_slice();
+    let nzc = pCurDqLayer.grid.nzc.as_mut_slice();
+    assert!(iMbXy < lqp.len() && iMbXy < cqp.len() && iMbXy < nzc.len());
+    lqp[iMbXy] = 0;
+    cqp[iMbXy] = [0, 0];
+    nzc[iMbXy].fill(16);
 
     let (buf, cursor) = pBsAux.split(pCtx.sRawData);
     let mut err = InitReadBits(buf, cursor, 1);

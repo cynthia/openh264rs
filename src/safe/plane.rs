@@ -51,7 +51,8 @@ pub struct PaddedPlane {
     /// rounded up (as `AllocPicture` does) is accepted as-is.
     buf: Vec<u8>,
     stride: usize,
-    /// Byte offset of logical `(0, 0)`: `pad * stride + pad`.
+    /// Byte offset of logical `(0, 0)`: `lead + pad * stride + pad` (`lead == 0` unless
+    /// built via [`from_parts_colored`](Self::from_parts_colored)).
     origin: usize,
     width: usize,
     height: usize,
@@ -135,6 +136,50 @@ impl PaddedPlane {
         }
     }
 
+    /// Adopts an existing buffer with `lead` unused bytes ahead of row `-pad`, placing
+    /// logical `(0, 0)` at `lead + pad * stride + pad`.
+    ///
+    /// Used by `PicPool` to give each plane a distinct cache-line alignment mod 4 KiB
+    /// while leaving [`from_parts`](Self::from_parts)'s strict contract unchanged.
+    ///
+    /// # Panics
+    /// If `stride == 0`, `stride > u32::MAX`, `stride < width + 2 * pad`, or `buf` is
+    /// shorter than `lead + (height + 2 * pad) * stride`.
+    pub(crate) fn from_parts_colored(
+        buf: Vec<u8>,
+        stride: usize,
+        pad: usize,
+        lead: usize,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        assert!(stride > 0, "stride must be non-zero");
+        assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
+        assert!(
+            stride >= width + 2 * pad,
+            "stride {stride} cannot hold a padded row of {width} + 2*{pad}"
+        );
+        let need = (height + 2 * pad)
+            .checked_mul(stride)
+            .expect("plane byte size overflow");
+        let total = lead.checked_add(need).expect("plane lead offset overflow");
+        assert!(
+            buf.len() >= total,
+            "buffer of {} bytes cannot hold lead {lead} plus {} rows of {stride}",
+            buf.len(),
+            height + 2 * pad
+        );
+        let origin = lead + pad * stride + pad;
+        Self {
+            buf,
+            stride,
+            origin,
+            width,
+            height,
+            pad,
+        }
+    }
+
     /// A plane with a stride and no bytes.
     ///
     /// `AllocPicture`'s `bParseOnly` arm builds this: `iLinesize[i]` from the picture
@@ -203,6 +248,20 @@ impl PaddedPlane {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Leading byte offset ahead of padded row `-pad` (`0` except for colored planes).
+    #[inline]
+    pub(crate) fn lead(&self) -> usize {
+        self.origin - (self.pad * self.stride + self.pad)
+    }
+
+    /// Mutable view of the padded allocation starting at row `-pad` (excluding any
+    /// leading cache-line coloring offset).
+    #[inline]
+    pub(crate) fn padded_slice_mut(&mut self) -> &mut [u8] {
+        let lead = self.lead();
+        &mut self.buf[lead..]
     }
 
     /// Mutable form of [`as_slice`](Self::as_slice).
@@ -304,8 +363,9 @@ impl PaddedPlane {
             "band rows [{y_start}..{y_end}) out of bounds for plane height {}",
             self.height
         );
-        let start = (self.pad + y_start) * self.stride;
-        let end = (self.pad + y_end) * self.stride;
+        let lead = self.lead();
+        let start = lead + (self.pad + y_start) * self.stride;
+        let end = lead + (self.pad + y_end) * self.stride;
         PlaneBand {
             buf: &self.buf[start..end],
             stride: self.stride,
@@ -328,8 +388,9 @@ impl PaddedPlane {
             "band rows [{y_start}..{y_end}) out of bounds for plane height {}",
             self.height
         );
-        let start = (self.pad + y_start) * self.stride;
-        let end = (self.pad + y_end) * self.stride;
+        let lead = self.lead();
+        let start = lead + (self.pad + y_start) * self.stride;
+        let end = lead + (self.pad + y_end) * self.stride;
         PlaneBandMut {
             buf: &mut self.buf[start..end],
             stride: self.stride,
@@ -375,7 +436,8 @@ impl PaddedPlane {
         let stride = self.stride;
         let pad = self.pad;
         let height = self.height;
-        let (_, mut rest) = self.buf.split_at_mut(pad * stride);
+        let lead = self.lead();
+        let (_, mut rest) = self.buf.split_at_mut(lead + pad * stride);
         let mut cur_y = 0usize;
         for (&(r_start, r_end), slot) in ranges.iter().zip(out.iter_mut()) {
             let y_start = r_start * scale;
@@ -828,6 +890,19 @@ pub trait RefSamples: sealed::Sealed {
     /// panics at the slice rather than reading anything.
     fn span<const W: usize, const H: usize>(&self, dy0: isize, dx0: isize) -> Self::Span<'_>;
 
+    /// Runtime-height twin of [`span`](Self::span), returning the sliced backing bytes
+    /// and narrowed `u32` stride (or `None` when a source does not expose raw parts).
+    #[inline(always)]
+    fn span_parts_rt(
+        &self,
+        _dy0: isize,
+        _dx0: isize,
+        _w: usize,
+        _h: usize,
+    ) -> Option<(&[u8], u32)> {
+        None
+    }
+
     /// The same anchor moved by `(dx, dy)` — `pSrc.add(dy * stride + dx)`.
     ///
     /// Both plane cursors and the shared cell cursor have an inherent `advance` with this
@@ -902,6 +977,18 @@ impl RefSamples for PlaneCursor<'_> {
         )
     }
 
+    #[inline(always)]
+    fn span_parts_rt(&self, dy0: isize, dx0: isize, w: usize, h: usize) -> Option<(&[u8], u32)> {
+        let s = PlaneSpan::cut(
+            self.buf,
+            idx(self.center, dx0, dy0, self.stride),
+            self.stride,
+            w,
+            h,
+        );
+        Some((s.buf, s.stride))
+    }
+
     type Row<'a>
         = &'a [u8]
     where
@@ -974,6 +1061,42 @@ impl<'a> PlaneSpan<'a> {
             buf: &buf[start..][..len],
             stride,
         }
+    }
+
+    /// Runtime-height split returning `PRIME` leading rows, an exact-length iterator over
+    /// the next `h - 1` rows, and the final row. Peeling `PRIME * stride` before splitting
+    /// `(h - 1) * stride` lets `dh.zip(sh)` drop per-row checks without emitting `div`.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn split_rows_rt<const W: usize, const PRIME: usize>(
+        buf: &'a [u8],
+        stride: u32,
+        h: usize,
+    ) -> Option<(
+        [&'a [u8; W]; PRIME],
+        impl Iterator<Item = &'a [u8; W]>,
+        &'a [u8; W],
+    )> {
+        if W == 0 || h == 0 || h > 64 {
+            return None;
+        }
+        let s = (stride as usize).checked_sub(W)? + W;
+        let hm1 = h - 1;
+        let pre_len = PRIME.checked_mul(s)?;
+        let head_len = hm1.checked_mul(s)?;
+        let total = pre_len.checked_add(head_len)?.checked_add(W)?;
+        let buf = buf.get(..total)?;
+        let (pre, rest) = buf.split_at_checked(pre_len)?;
+        let (head, tail) = rest.split_at_checked(head_len)?;
+        let last = tail.first_chunk::<W>()?;
+        let mut pre_rows = [last; PRIME];
+        let mut cur = pre;
+        for slot in &mut pre_rows {
+            let (a, b) = cur.split_at_checked(s)?;
+            cur = b;
+            *slot = a.first_chunk::<W>()?;
+        }
+        Some((pre_rows, head.chunks_exact(s).map(plane_row_ref::<W>), last))
     }
 }
 
@@ -1224,6 +1347,27 @@ impl<'a> PlaneSpanMut<'a> {
         let last = tail.first_chunk_mut::<W>()?;
         Some((head.chunks_exact_mut(s_nz).map(plane_row_mut::<W>), last))
     }
+
+    /// Runtime-height twin of [`split_rows_mut`](Self::split_rows_mut).
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn split_rows_mut_rt<const W: usize>(
+        buf: &'a mut [u8],
+        stride: u32,
+        h: usize,
+    ) -> Option<(impl Iterator<Item = &'a mut [u8; W]>, &'a mut [u8; W])> {
+        if W == 0 || h == 0 || h > 64 {
+            return None;
+        }
+        let s = (stride as usize).checked_sub(W)? + W;
+        let hm1 = h - 1;
+        let head_len = hm1.checked_mul(s)?;
+        let total = head_len.checked_add(W)?;
+        let buf = buf.get_mut(..total)?;
+        let (head, tail) = buf.split_at_mut_checked(head_len)?;
+        let last = tail.first_chunk_mut::<W>()?;
+        Some((head.chunks_exact_mut(s).map(plane_row_mut::<W>), last))
+    }
 }
 
 impl<'a> PlaneCursor<'a> {
@@ -1392,6 +1536,21 @@ impl<'a> PlaneCursorMut<'a> {
         PlaneSpanMut::cut(self.buf, start, self.stride, W, H)
     }
 
+    /// Runtime-height twin of [`span_mut`](Self::span_mut).
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn span_mut_parts_rt(
+        &mut self,
+        dy0: isize,
+        dx0: isize,
+        w: usize,
+        h: usize,
+    ) -> (&mut [u8], u32) {
+        let start = idx(self.center, dx0, dy0, self.stride);
+        let s = PlaneSpanMut::cut(self.buf, start, self.stride, w, h);
+        (s.buf, s.stride)
+    }
+
     /// `len` samples of relative row `sy` starting at relative column `sx0`, copied
     /// onto relative row `dy` starting at column `0`, within this one plane.
     ///
@@ -1446,6 +1605,17 @@ impl<'a> PlaneCursorMut<'a> {
             center,
             stride: self.stride,
         }
+    }
+
+    /// Temporarily shifts this cursor's anchor by `(dx, dy)` while running `f`,
+    /// restoring the original anchor afterward without copying `buf` or `stride`.
+    #[inline(always)]
+    pub fn with_offset<R>(&mut self, dx: isize, dy: isize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.center;
+        self.center = idx(saved, dx, dy, self.stride);
+        let out = f(self);
+        self.center = saved;
+        out
     }
 
     /// A read-only cursor at the same anchor, borrowing this one.
@@ -1515,6 +1685,18 @@ impl RefSamples for PlaneCursorMut<'_> {
             W,
             H,
         )
+    }
+
+    #[inline(always)]
+    fn span_parts_rt(&self, dy0: isize, dx0: isize, w: usize, h: usize) -> Option<(&[u8], u32)> {
+        let s = PlaneSpan::cut(
+            self.buf,
+            idx(self.center, dx0, dy0, self.stride),
+            self.stride,
+            w,
+            h,
+        );
+        Some((s.buf, s.stride))
     }
 
     type Row<'a>
@@ -1665,6 +1847,36 @@ mod tests {
         let stride = 240usize;
         let buf = vec![0u8; 100 * stride];
         PaddedPlane::from_parts(buf, stride, 32 * stride + 32, 176, 144);
+    }
+
+    #[test]
+    fn from_parts_colored_preserves_cursors_bands_and_expand() {
+        let (w, h, pad, stride, lead) = (16usize, 8usize, 4usize, 32usize, 192usize);
+        let buf = vec![0xAAu8; lead + (h + 2 * pad) * stride + 77];
+        let mut p = PaddedPlane::from_parts_colored(buf, stride, pad, lead, w, h);
+        assert_eq!(p.pad(), pad);
+        assert_eq!(p.lead(), lead);
+        assert_eq!(p.origin(), lead + pad * stride + pad);
+
+        p.cursor_mut(0, 0).row_mut(0, 0, w).fill(0x11);
+        p.cursor_mut(0, 7).row_mut(0, 0, w).fill(0x22);
+        p.set(w as isize - 1, 0, 0x33);
+        assert_eq!(p.cursor(0, 0).at(0, 0), 0x11);
+        assert_eq!(p.cursor(0, 0).at(w as isize - 1, 0), 0x33);
+        assert_eq!(p.band(0, 4).cursor(0, 0).at(0, 0), 0x11);
+        assert_eq!(p.band(4, 8).cursor(0, 4).at(0, 3), 0x22);
+
+        let mut bands = [PlaneBandMut::empty(), PlaneBandMut::empty()];
+        p.split_scaled_bands_mut_into(&[(0, 1), (1, 2)], 4, &mut bands);
+        bands[1].cursor_mut(0, 4).set(1, 3, 0x44);
+        assert_eq!(p.at(1, 7), 0x44);
+
+        crate::common::expand_pic::expand_picture(p.padded_slice_mut(), stride, w, h, pad);
+        assert_eq!(p.at(-(pad as isize), -(pad as isize)), 0x11);
+        assert_eq!(p.at((w + pad - 1) as isize, -(pad as isize)), 0x33);
+        assert_eq!(p.at(-(pad as isize), (h + pad - 1) as isize), 0x22);
+        // Leading coloring slack stays untouched.
+        assert!(p.as_slice()[..lead].iter().all(|&b| b == 0xAA));
     }
 
     #[test]
@@ -1851,5 +2063,43 @@ mod tests {
         let bands = p.split_bands_mut(&[(0, 16), (16, 32)]);
         // Reading row 16 from a band ending at row 16 must panic.
         let _ = bands[0].cursor(0, 15).at(0, 1);
+    }
+
+    #[test]
+    fn split_rows_rt_edges_and_prime() {
+        let mut buf: Vec<u8> = (0..64).collect();
+        // Reject invalid shapes, short buffers, and narrow strides.
+        assert!(PlaneSpan::split_rows_rt::<0, 0>(&buf, 8, 1).is_none());
+        assert!(PlaneSpan::split_rows_rt::<4, 0>(&buf, 8, 0).is_none());
+        assert!(PlaneSpan::split_rows_rt::<4, 0>(&buf, 8, 65).is_none());
+        assert!(PlaneSpan::split_rows_rt::<4, 0>(&buf, 3, 1).is_none());
+        assert!(PlaneSpan::split_rows_rt::<4, 2>(&buf[..4 * 8 + 3], 8, 3).is_none());
+        assert!(PlaneSpanMut::split_rows_mut_rt::<4>(&mut buf, 8, 0).is_none());
+        assert!(PlaneSpanMut::split_rows_mut_rt::<4>(&mut buf, 8, 65).is_none());
+        assert!(PlaneSpanMut::split_rows_mut_rt::<4>(&mut buf, 3, 2).is_none());
+        assert!(PlaneSpanMut::split_rows_mut_rt::<4>(&mut buf[..11], 8, 2).is_none());
+
+        // h == 1 with PRIME == 0 and PRIME == 2 (exact minimum length).
+        let ([], mut h0, last0) = PlaneSpan::split_rows_rt::<4, 0>(&buf[..4], 8, 1).unwrap();
+        assert!(h0.next().is_none());
+        assert_eq!(last0, &[0, 1, 2, 3]);
+        let ([p0, p1], mut h1, last1) =
+            PlaneSpan::split_rows_rt::<4, 2>(&buf[..2 * 8 + 4], 8, 1).unwrap();
+        assert!(h1.next().is_none());
+        assert_eq!((p0, p1, last1), (&[0, 1, 2, 3], &[8, 9, 10, 11], &[16, 17, 18, 19]));
+
+        // Multi-row read/write zip yields identical row counts and updates all h rows.
+        let mut dst = vec![0u8; 3 * 6 + 4];
+        let ([q0, q1], sh, st) = PlaneSpan::split_rows_rt::<4, 2>(&buf, 8, 4).unwrap();
+        let (dh, dt) = PlaneSpanMut::split_rows_mut_rt::<4>(&mut dst, 6, 4).unwrap();
+        assert_eq!((q0[0], q1[0]), (0, 8));
+        for (o, s) in dh.zip(sh) {
+            *o = *s;
+        }
+        *dt = *st;
+        assert_eq!(&dst[0..4], &[16, 17, 18, 19]);
+        assert_eq!(&dst[6..10], &[24, 25, 26, 27]);
+        assert_eq!(&dst[12..16], &[32, 33, 34, 35]);
+        assert_eq!(&dst[18..22], &[40, 41, 42, 43]);
     }
 }
