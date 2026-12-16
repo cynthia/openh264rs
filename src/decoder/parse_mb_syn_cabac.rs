@@ -2179,7 +2179,7 @@ pub(crate) fn parse_inter_p_16x16_cabac(
     let ds = dq.grid.mvd[LIST_0].as_mut_slice();
     assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
     rs[mb_xy] = [iref; 16];
-    ms[mb_xy] = [mv; 16];
+    ms[mb_xy].fill(mv);
     ds[mb_xy] = [mvd; 16];
     ERR_NONE
 }
@@ -2305,7 +2305,7 @@ pub(crate) fn parse_inter_b_16x16_cabac(
         let ds = dq.grid.mvd[list].as_mut_slice();
         assert!(mb_xy < rs.len() && mb_xy < ms.len() && mb_xy < ds.len());
         rs[mb_xy] = [iref[list]; 16];
-        ms[mb_xy] = [mv; 16];
+        ms[mb_xy].fill(mv);
         ds[mb_xy] = [mvd; 16];
     }
     st.store(engine);
