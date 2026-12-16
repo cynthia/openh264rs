@@ -617,6 +617,84 @@ pub const g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
 // Neighborhood Availability & Context Loading
 // ============================================================================
 
+#[cold]
+#[inline(never)]
+fn get_neighbor_avail_mb_type_slow(
+    na: &mut SWelsNeighAvail,
+    dq: &DqLayerState,
+    pDec: &SPicture,
+) {
+    let iCurXy = dq.iMbXyIndex;
+    let iCurX = dq.iMbX;
+    let iCurY = dq.iMbY;
+    let s_idc = dq.grid.slice_idc.as_slice();
+    let cbp = dq.grid.cbp.as_slice();
+    let mb_type = pDec.pMbType.as_slice();
+    let iCurSliceIdc = s_idc[iCurXy as usize];
+
+    let mut iLeftXy = 0usize;
+    let mut iTopXy = 0usize;
+    let mut iLeftTopXy = 0usize;
+    let mut iRightTopXy = 0usize;
+
+    if iCurX != 0 {
+        iLeftXy = (iCurXy - 1) as usize;
+        na.iLeftAvail = if s_idc[iLeftXy] == iCurSliceIdc { 1 } else { 0 };
+        na.iLeftCbp = if na.iLeftAvail != 0 {
+            cbp[iLeftXy] as u8
+        } else {
+            0
+        };
+    } else {
+        na.iLeftAvail = 0;
+        na.iLeftTopAvail = 0;
+        na.iLeftCbp = 0;
+    }
+
+    if iCurY != 0 {
+        let top = iCurXy - dq.iMbWidth;
+        iTopXy = top as usize;
+        na.iTopAvail = if s_idc[iTopXy] == iCurSliceIdc { 1 } else { 0 };
+        na.iTopCbp = if na.iTopAvail != 0 {
+            cbp[iTopXy] as u8
+        } else {
+            0
+        };
+
+        if iCurX != 0 {
+            iLeftTopXy = (top - 1) as usize;
+            na.iLeftTopAvail = if s_idc[iLeftTopXy] == iCurSliceIdc {
+                1
+            } else {
+                0
+            };
+        } else {
+            na.iLeftTopAvail = 0;
+        }
+
+        if iCurX != (dq.iMbWidth - 1) {
+            iRightTopXy = (top + 1) as usize;
+            na.iRightTopAvail = if s_idc[iRightTopXy] == iCurSliceIdc {
+                1
+            } else {
+                0
+            };
+        } else {
+            na.iRightTopAvail = 0;
+        }
+    } else {
+        na.iTopAvail = 0;
+        na.iLeftTopAvail = 0;
+        na.iRightTopAvail = 0;
+        na.iTopCbp = 0;
+    }
+
+    na.iLeftType = if na.iLeftAvail != 0 { mb_type[iLeftXy] } else { 0 };
+    na.iTopType = if na.iTopAvail != 0 { mb_type[iTopXy] } else { 0 };
+    na.iLeftTopType = if na.iLeftTopAvail != 0 { mb_type[iLeftTopXy] } else { 0 };
+    na.iRightTopType = if na.iRightTopAvail != 0 { mb_type[iRightTopXy] } else { 0 };
+}
+
 /// Evaluates spatial neighborhood availability (Left, Top, Top-Left, Top-Right)
 /// for the current macroblock across slice boundaries.
 pub fn GetNeighborAvailMbType(
@@ -624,98 +702,122 @@ pub fn GetNeighborAvailMbType(
     pCurDqLayer: Option<&DqLayerState>,
     pDec: &SPicture,
 ) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
+    let Some(dq) = pCurDqLayer else {
         return;
     };
-    {
-        let dq = pCurDqLayer;
-        let na = &mut *pNeighAvail;
-
-        let iCurXy = dq.iMbXyIndex;
-        let iCurX = dq.iMbX;
-        let iCurY = dq.iMbY;
-        let iCurSliceIdc = *dq.grid.slice_idc.get(iCurXy as usize);
-
-        let mut iLeftXy = 0;
-        let mut iTopXy = 0;
-        let mut iLeftTopXy = 0;
-        let mut iRightTopXy = 0;
-
-        if iCurX != 0 {
-            iLeftXy = iCurXy - 1;
-            let iLeftSliceIdc = *dq.grid.slice_idc.get(iLeftXy as usize);
-            na.iLeftAvail = if iLeftSliceIdc == iCurSliceIdc { 1 } else { 0 };
-            na.iLeftCbp = if na.iLeftAvail != 0 {
-                *dq.grid.cbp.get(iLeftXy as usize) as u8
-            } else {
-                0
-            };
-        } else {
-            na.iLeftAvail = 0;
-            na.iLeftTopAvail = 0;
-            na.iLeftCbp = 0;
-        }
-
-        if iCurY != 0 {
-            iTopXy = iCurXy - dq.iMbWidth;
-            let iTopSliceIdc = *dq.grid.slice_idc.get(iTopXy as usize);
-            na.iTopAvail = if iTopSliceIdc == iCurSliceIdc { 1 } else { 0 };
-            na.iTopCbp = if na.iTopAvail != 0 {
-                *dq.grid.cbp.get(iTopXy as usize) as u8
-            } else {
-                0
-            };
-
-            if iCurX != 0 {
-                iLeftTopXy = iTopXy - 1;
-                let iLeftTopSliceIdc = *dq.grid.slice_idc.get(iLeftTopXy as usize);
-                na.iLeftTopAvail = if iLeftTopSliceIdc == iCurSliceIdc {
-                    1
-                } else {
-                    0
-                };
-            } else {
-                na.iLeftTopAvail = 0;
+    let iCurX = dq.iMbX;
+    let iCurY = dq.iMbY;
+    let w = dq.iMbWidth;
+    if iCurX > 0 && iCurY > 0 && w >= 3 && iCurX < w - 1 && dq.iMbXyIndex >= 0 {
+        let wu = w as usize;
+        let cur = dq.iMbXyIndex as usize;
+        if cur > wu {
+            let left = cur - 1;
+            let top = cur - wu;
+            let lt = top - 1;
+            let rt = top + 1;
+            if let (Some(s_idc), Some(cbp), Some(mb_type)) = (
+                dq.grid.slice_idc.as_slice().get(..=cur),
+                dq.grid.cbp.as_slice().get(..cur),
+                pDec.pMbType.as_slice().get(..cur),
+            ) {
+                let cs = s_idc[cur];
+                if ((s_idc[left] ^ cs) | (s_idc[top] ^ cs) | (s_idc[lt] ^ cs) | (s_idc[rt] ^ cs))
+                    == 0
+                {
+                    pNeighAvail.iLeftAvail = 1;
+                    pNeighAvail.iTopAvail = 1;
+                    pNeighAvail.iLeftTopAvail = 1;
+                    pNeighAvail.iRightTopAvail = 1;
+                    pNeighAvail.iLeftCbp = cbp[left] as u8;
+                    pNeighAvail.iTopCbp = cbp[top] as u8;
+                    pNeighAvail.iLeftType = mb_type[left];
+                    pNeighAvail.iTopType = mb_type[top];
+                    pNeighAvail.iLeftTopType = mb_type[lt];
+                    pNeighAvail.iRightTopType = mb_type[rt];
+                    return;
+                }
             }
-
-            if iCurX != (dq.iMbWidth - 1) {
-                iRightTopXy = iTopXy + 1;
-                let iRightTopSliceIdc = *dq.grid.slice_idc.get(iRightTopXy as usize);
-                na.iRightTopAvail = if iRightTopSliceIdc == iCurSliceIdc {
-                    1
-                } else {
-                    0
-                };
-            } else {
-                na.iRightTopAvail = 0;
-            }
-        } else {
-            na.iTopAvail = 0;
-            na.iLeftTopAvail = 0;
-            na.iRightTopAvail = 0;
-            na.iTopCbp = 0;
         }
+    }
+    get_neighbor_avail_mb_type_slow(pNeighAvail, dq, pDec);
+}
 
-        na.iLeftType = if na.iLeftAvail != 0 {
-            *pDec.pMbType.get(iLeftXy as usize)
-        } else {
-            0
-        };
-        na.iTopType = if na.iTopAvail != 0 {
-            *pDec.pMbType.get(iTopXy as usize)
-        } else {
-            0
-        };
-        na.iLeftTopType = if na.iLeftTopAvail != 0 {
-            *pDec.pMbType.get(iLeftTopXy as usize)
-        } else {
-            0
-        };
-        na.iRightTopType = if na.iRightTopAvail != 0 {
-            *pDec.pMbType.get(iRightTopXy as usize)
-        } else {
-            0
-        };
+#[inline(always)]
+fn fill_cache_nzc_both(pNonZeroCount: &mut [u8; 48], pTopNzc: &[i8; 24], pLeftNzc: &[i8; 24]) {
+    pNonZeroCount[0] = 0;
+    pNonZeroCount[1] = pTopNzc[12] as u8;
+    pNonZeroCount[2] = pTopNzc[13] as u8;
+    pNonZeroCount[3] = pTopNzc[14] as u8;
+    pNonZeroCount[4] = pTopNzc[15] as u8;
+    pNonZeroCount[5] = 0;
+    pNonZeroCount[6] = pTopNzc[20] as u8;
+    pNonZeroCount[7] = pTopNzc[21] as u8;
+    pNonZeroCount[29] = 0;
+    pNonZeroCount[30] = pTopNzc[22] as u8;
+    pNonZeroCount[31] = pTopNzc[23] as u8;
+
+    pNonZeroCount[8 * 1] = pLeftNzc[3] as u8;
+    pNonZeroCount[8 * 2] = pLeftNzc[7] as u8;
+    pNonZeroCount[8 * 3] = pLeftNzc[11] as u8;
+    pNonZeroCount[8 * 4] = pLeftNzc[15] as u8;
+    pNonZeroCount[5 + 8 * 1] = pLeftNzc[17] as u8;
+    pNonZeroCount[5 + 8 * 2] = pLeftNzc[21] as u8;
+    pNonZeroCount[5 + 8 * 4] = pLeftNzc[19] as u8;
+    pNonZeroCount[5 + 8 * 5] = pLeftNzc[23] as u8;
+}
+
+#[cold]
+#[inline(never)]
+fn fill_cache_nzc_slow(na: &SWelsNeighAvail, pNonZeroCount: &mut [u8; 48], dq: &DqLayerState) {
+    let iCurXy = dq.iMbXyIndex;
+    let nzc = dq.grid.nzc.as_slice();
+    if na.iTopAvail != 0 {
+        let pTopNzc = &nzc[(iCurXy - dq.iMbWidth) as usize];
+        for k in 0..4 {
+            pNonZeroCount[1 + k] = pTopNzc[12 + k] as u8;
+        }
+        pNonZeroCount[0] = 0;
+        pNonZeroCount[5] = 0;
+        pNonZeroCount[29] = 0;
+        for k in 0..2 {
+            pNonZeroCount[6 + k] = pTopNzc[20 + k] as u8;
+            pNonZeroCount[30 + k] = pTopNzc[22 + k] as u8;
+        }
+    } else {
+        for k in 0..4 {
+            pNonZeroCount[1 + k] = 0xFF;
+        }
+        pNonZeroCount[0] = 0xFF;
+        pNonZeroCount[5] = 0xFF;
+        pNonZeroCount[29] = 0xFF;
+        for k in 0..2 {
+            pNonZeroCount[6 + k] = 0xFF;
+            pNonZeroCount[30 + k] = 0xFF;
+        }
+    }
+
+    if na.iLeftAvail != 0 {
+        let pLeftNzc = &nzc[(iCurXy - 1) as usize];
+        pNonZeroCount[8 * 1] = pLeftNzc[3] as u8;
+        pNonZeroCount[8 * 2] = pLeftNzc[7] as u8;
+        pNonZeroCount[8 * 3] = pLeftNzc[11] as u8;
+        pNonZeroCount[8 * 4] = pLeftNzc[15] as u8;
+
+        pNonZeroCount[5 + 8 * 1] = pLeftNzc[17] as u8;
+        pNonZeroCount[5 + 8 * 2] = pLeftNzc[21] as u8;
+        pNonZeroCount[5 + 8 * 4] = pLeftNzc[19] as u8;
+        pNonZeroCount[5 + 8 * 5] = pLeftNzc[23] as u8;
+    } else {
+        pNonZeroCount[8 * 1] = 0xFF;
+        pNonZeroCount[8 * 2] = 0xFF;
+        pNonZeroCount[8 * 3] = 0xFF;
+        pNonZeroCount[8 * 4] = 0xFF;
+
+        pNonZeroCount[5 + 8 * 1] = 0xFF;
+        pNonZeroCount[5 + 8 * 2] = 0xFF;
+        pNonZeroCount[5 + 8 * 4] = 0xFF;
+        pNonZeroCount[5 + 8 * 5] = 0xFF;
     }
 }
 
@@ -725,65 +827,16 @@ pub fn WelsFillCacheNonZeroCount(
     pNonZeroCount: &mut [u8; 48],
     pCurDqLayer: Option<&DqLayerState>,
 ) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
+    let Some(dq) = pCurDqLayer else {
         return;
     };
-    {
-        let na = pNeighAvail;
-        let dq = pCurDqLayer;
-        let iCurXy = dq.iMbXyIndex;
-        let iTopXy: i32;
-        let iLeftXy: i32;
-
-        if na.iTopAvail != 0 {
-            iTopXy = iCurXy - dq.iMbWidth;
-            let pTopNzc = dq.grid.nzc.get(iTopXy as usize);
-            for k in 0..4 {
-                pNonZeroCount[1 + k] = pTopNzc[12 + k] as u8;
-            }
-            pNonZeroCount[0] = 0;
-            pNonZeroCount[5] = 0;
-            pNonZeroCount[29] = 0;
-            for k in 0..2 {
-                pNonZeroCount[6 + k] = pTopNzc[20 + k] as u8;
-                pNonZeroCount[30 + k] = pTopNzc[22 + k] as u8;
-            }
-        } else {
-            for k in 0..4 {
-                pNonZeroCount[1 + k] = 0xFF;
-            }
-            pNonZeroCount[0] = 0xFF;
-            pNonZeroCount[5] = 0xFF;
-            pNonZeroCount[29] = 0xFF;
-            for k in 0..2 {
-                pNonZeroCount[6 + k] = 0xFF;
-                pNonZeroCount[30 + k] = 0xFF;
-            }
-        }
-
-        if na.iLeftAvail != 0 {
-            iLeftXy = iCurXy - 1;
-            let pLeftNzc = dq.grid.nzc.get(iLeftXy as usize);
-            pNonZeroCount[8 * 1] = pLeftNzc[3] as u8;
-            pNonZeroCount[8 * 2] = pLeftNzc[7] as u8;
-            pNonZeroCount[8 * 3] = pLeftNzc[11] as u8;
-            pNonZeroCount[8 * 4] = pLeftNzc[15] as u8;
-
-            pNonZeroCount[5 + 8 * 1] = pLeftNzc[17] as u8;
-            pNonZeroCount[5 + 8 * 2] = pLeftNzc[21] as u8;
-            pNonZeroCount[5 + 8 * 4] = pLeftNzc[19] as u8;
-            pNonZeroCount[5 + 8 * 5] = pLeftNzc[23] as u8;
-        } else {
-            pNonZeroCount[8 * 1] = 0xFF;
-            pNonZeroCount[8 * 2] = 0xFF;
-            pNonZeroCount[8 * 3] = 0xFF;
-            pNonZeroCount[8 * 4] = 0xFF;
-
-            pNonZeroCount[5 + 8 * 1] = 0xFF;
-            pNonZeroCount[5 + 8 * 2] = 0xFF;
-            pNonZeroCount[5 + 8 * 4] = 0xFF;
-            pNonZeroCount[5 + 8 * 5] = 0xFF;
-        }
+    if pNeighAvail.iTopAvail != 0 && pNeighAvail.iLeftAvail != 0 && dq.iMbWidth >= 1 && dq.iMbXyIndex >= dq.iMbWidth {
+        let cur = dq.iMbXyIndex as usize;
+        let w = dq.iMbWidth as usize;
+        let nzc = &dq.grid.nzc.as_slice()[..cur];
+        fill_cache_nzc_both(pNonZeroCount, &nzc[cur - w], &nzc[cur - 1]);
+    } else {
+        fill_cache_nzc_slow(pNeighAvail, pNonZeroCount, dq);
     }
 }
 
@@ -843,6 +896,122 @@ pub fn WelsFillCacheConstrain1IntraNxN(
     }
 }
 
+#[inline(always)]
+fn all_neigh_inter(na: &SWelsNeighAvail) -> bool {
+    na.iLeftAvail != 0
+        && na.iTopAvail != 0
+        && na.iLeftTopAvail != 0
+        && na.iRightTopAvail != 0
+        && IS_INTER(na.iLeftType)
+        && IS_INTER(na.iTopType)
+        && IS_INTER(na.iLeftTopType)
+        && IS_INTER(na.iRightTopType)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_cache_inter_cabac_slow(
+    na: &SWelsNeighAvail,
+    iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
+    iMvdCache: &mut [[[i16; 2]; 30]; LIST_A],
+    iRefIdxArray: &mut [[i8; 30]; LIST_A],
+    dq: &DqLayerState,
+    pDec: &SPicture,
+    listCount: usize,
+) {
+    let cur = dq.iMbXyIndex as usize;
+    let w = dq.iMbWidth as usize;
+    for listIdx in 0..listCount {
+        let mvs = &pDec.pMv[listIdx].as_slice()[..cur];
+        let mvds = &dq.grid.mvd[listIdx].as_slice()[..cur];
+        let refs = &pDec.pRefIndex[listIdx].as_slice()[..cur];
+        let dst_mv = &mut iMvArray[listIdx];
+        let dst_mvd = &mut iMvdCache[listIdx];
+        let dst_ref = &mut iRefIdxArray[listIdx];
+
+        if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
+            let idx = cur - 1;
+            let (pMv, pMvd, pRef) = (&mvs[idx], &mvds[idx], &refs[idx]);
+            dst_mv[6] = pMv[3];
+            dst_mv[12] = pMv[7];
+            dst_mv[18] = pMv[11];
+            dst_mv[24] = pMv[15];
+            dst_mvd[6] = pMvd[3];
+            dst_mvd[12] = pMvd[7];
+            dst_mvd[18] = pMvd[11];
+            dst_mvd[24] = pMvd[15];
+            dst_ref[6] = pRef[3];
+            dst_ref[12] = pRef[7];
+            dst_ref[18] = pRef[11];
+            dst_ref[24] = pRef[15];
+        } else {
+            dst_mv[6] = [0, 0];
+            dst_mv[12] = [0, 0];
+            dst_mv[18] = [0, 0];
+            dst_mv[24] = [0, 0];
+            dst_mvd[6] = [0, 0];
+            dst_mvd[12] = [0, 0];
+            dst_mvd[18] = [0, 0];
+            dst_mvd[24] = [0, 0];
+            let val = if na.iLeftAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+            dst_ref[6] = val;
+            dst_ref[12] = val;
+            dst_ref[18] = val;
+            dst_ref[24] = val;
+        }
+
+        if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
+            let idx = cur - 1 - w;
+            dst_mv[0] = mvs[idx][15];
+            dst_mvd[0] = mvds[idx][15];
+            dst_ref[0] = refs[idx][15];
+        } else {
+            dst_mv[0] = [0, 0];
+            dst_mvd[0] = [0, 0];
+            dst_ref[0] = if na.iLeftTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+        }
+
+        if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
+            let idx = cur - w;
+            dst_mv[1..5].copy_from_slice(&mvs[idx][12..16]);
+            dst_mvd[1..5].copy_from_slice(&mvds[idx][12..16]);
+            dst_ref[1..5].copy_from_slice(&refs[idx][12..16]);
+        } else {
+            dst_mv[1..5].fill([0, 0]);
+            dst_mvd[1..5].fill([0, 0]);
+            let val = if na.iTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+            dst_ref[1..5].fill(val);
+        }
+
+        if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
+            let idx = cur + 1 - w;
+            dst_mv[5] = mvs[idx][12];
+            dst_mvd[5] = mvds[idx][12];
+            dst_ref[5] = refs[idx][12];
+        } else {
+            dst_mv[5] = [0, 0];
+            dst_mvd[5] = [0, 0];
+            dst_ref[5] = if na.iRightTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+        }
+
+        dst_mv[9] = [0, 0];
+        dst_mv[21] = [0, 0];
+        dst_mv[11] = [0, 0];
+        dst_mv[17] = [0, 0];
+        dst_mv[23] = [0, 0];
+        dst_mvd[9] = [0, 0];
+        dst_mvd[21] = [0, 0];
+        dst_mvd[11] = [0, 0];
+        dst_mvd[17] = [0, 0];
+        dst_mvd[23] = [0, 0];
+        dst_ref[9] = REF_NOT_AVAIL;
+        dst_ref[21] = REF_NOT_AVAIL;
+        dst_ref[11] = REF_NOT_AVAIL;
+        dst_ref[17] = REF_NOT_AVAIL;
+        dst_ref[23] = REF_NOT_AVAIL;
+    }
+}
+
 pub fn WelsFillCacheInterCabac(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
@@ -852,170 +1021,160 @@ pub fn WelsFillCacheInterCabac(
     pCurDqLayer: &DqLayerState,
     pDec: &SPicture,
 ) {
-    let na = pNeighAvail;
     let dq = pCurDqLayer;
-    let iCurXy = dq.iMbXyIndex as usize;
-    let mut iTopXy = 0usize;
-    let mut iLeftXy = 0usize;
-    let mut iLeftTopXy = 0usize;
-    let mut iRightTopXy = 0usize;
-
-    let pSlice = &dq.sLayerInfo.sSliceInLayer;
-    let pSliceHeader = &pSlice.sSliceHeaderExt.sSliceHeader;
+    let pSliceHeader = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
     let listCount = if pSliceHeader.eSliceType == EWelsSliceType::B_SLICE {
         2
     } else {
         1
     };
 
-    WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(pCurDqLayer));
+    let w = dq.iMbWidth;
+    if all_neigh_inter(pNeighAvail) && w >= 2 && dq.iMbXyIndex >= 0 && (dq.iMbXyIndex as usize) > (w as usize) {
+        let cur = dq.iMbXyIndex as usize;
+        let wu = w as usize;
+        let left = cur - 1;
+        let top = cur - wu;
+        let lt = top - 1;
+        let rt = top + 1;
+        let nzc = &dq.grid.nzc.as_slice()[..cur];
+        fill_cache_nzc_both(pNonZeroCount, &nzc[top], &nzc[left]);
 
-    if na.iTopAvail != 0 {
-        iTopXy = iCurXy - dq.iMbWidth as usize;
-    }
-    if na.iLeftAvail != 0 {
-        iLeftXy = iCurXy - 1;
-    }
-    if na.iLeftTopAvail != 0 {
-        iLeftTopXy = iCurXy - 1 - dq.iMbWidth as usize;
-    }
-    if na.iRightTopAvail != 0 {
-        iRightTopXy = iCurXy + 1 - dq.iMbWidth as usize;
+        for listIdx in 0..listCount {
+            let mvs = &pDec.pMv[listIdx].as_slice()[..cur];
+            let mvds = &dq.grid.mvd[listIdx].as_slice()[..cur];
+            let refs = &pDec.pRefIndex[listIdx].as_slice()[..cur];
+            let dst_mv = &mut iMvArray[listIdx];
+            let dst_mvd = &mut iMvdCache[listIdx];
+            let dst_ref = &mut iRefIdxArray[listIdx];
+
+            let (lmv, lmvd, lref) = (&mvs[left], &mvds[left], &refs[left]);
+            dst_mv[6] = lmv[3];
+            dst_mv[12] = lmv[7];
+            dst_mv[18] = lmv[11];
+            dst_mv[24] = lmv[15];
+            dst_mvd[6] = lmvd[3];
+            dst_mvd[12] = lmvd[7];
+            dst_mvd[18] = lmvd[11];
+            dst_mvd[24] = lmvd[15];
+            dst_ref[6] = lref[3];
+            dst_ref[12] = lref[7];
+            dst_ref[18] = lref[11];
+            dst_ref[24] = lref[15];
+
+            dst_mv[0] = mvs[lt][15];
+            dst_mvd[0] = mvds[lt][15];
+            dst_ref[0] = refs[lt][15];
+
+            dst_mv[1..5].copy_from_slice(&mvs[top][12..16]);
+            dst_mvd[1..5].copy_from_slice(&mvds[top][12..16]);
+            dst_ref[1..5].copy_from_slice(&refs[top][12..16]);
+
+            dst_mv[5] = mvs[rt][12];
+            dst_mvd[5] = mvds[rt][12];
+            dst_ref[5] = refs[rt][12];
+
+            dst_mv[9] = [0, 0];
+            dst_mv[21] = [0, 0];
+            dst_mv[11] = [0, 0];
+            dst_mv[17] = [0, 0];
+            dst_mv[23] = [0, 0];
+            dst_mvd[9] = [0, 0];
+            dst_mvd[21] = [0, 0];
+            dst_mvd[11] = [0, 0];
+            dst_mvd[17] = [0, 0];
+            dst_mvd[23] = [0, 0];
+            dst_ref[9] = REF_NOT_AVAIL;
+            dst_ref[21] = REF_NOT_AVAIL;
+            dst_ref[11] = REF_NOT_AVAIL;
+            dst_ref[17] = REF_NOT_AVAIL;
+            dst_ref[23] = REF_NOT_AVAIL;
+        }
+        return;
     }
 
+    WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(dq));
+    fill_cache_inter_cabac_slow(pNeighAvail, iMvArray, iMvdCache, iRefIdxArray, dq, pDec, listCount);
+}
+
+#[inline(never)]
+fn fill_cache_inter_slow(
+    na: &SWelsNeighAvail,
+    iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
+    iRefIdxArray: &mut [[i8; 30]; LIST_A],
+    dq: &DqLayerState,
+    pDec: &SPicture,
+    listCount: usize,
+) {
+    let cur = dq.iMbXyIndex as usize;
+    let w = dq.iMbWidth as usize;
     for listIdx in 0..listCount {
+        let mvs = &pDec.pMv[listIdx].as_slice()[..cur];
+        let refs = &pDec.pRefIndex[listIdx].as_slice()[..cur];
+        let dst_mv = &mut iMvArray[listIdx];
+        let dst_ref = &mut iRefIdxArray[listIdx];
+
         if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftXy);
-            let pMvd = dq.grid.mvd[listIdx].get(iLeftXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftXy);
-            iMvArray[listIdx][6] = pMv[3];
-            iMvArray[listIdx][12] = pMv[7];
-            iMvArray[listIdx][18] = pMv[11];
-            iMvArray[listIdx][24] = pMv[15];
-
-            iMvdCache[listIdx][6] = pMvd[3];
-            iMvdCache[listIdx][12] = pMvd[7];
-            iMvdCache[listIdx][18] = pMvd[11];
-            iMvdCache[listIdx][24] = pMvd[15];
-
-            iRefIdxArray[listIdx][6] = pRef[3];
-            iRefIdxArray[listIdx][12] = pRef[7];
-            iRefIdxArray[listIdx][18] = pRef[11];
-            iRefIdxArray[listIdx][24] = pRef[15];
+            let idx = cur - 1;
+            let (pMv, pRef) = (&mvs[idx], &refs[idx]);
+            dst_mv[6] = pMv[3];
+            dst_mv[12] = pMv[7];
+            dst_mv[18] = pMv[11];
+            dst_mv[24] = pMv[15];
+            dst_ref[6] = pRef[3];
+            dst_ref[12] = pRef[7];
+            dst_ref[18] = pRef[11];
+            dst_ref[24] = pRef[15];
         } else {
-            iMvArray[listIdx][6] = [0, 0];
-            iMvArray[listIdx][12] = [0, 0];
-            iMvArray[listIdx][18] = [0, 0];
-            iMvArray[listIdx][24] = [0, 0];
-
-            iMvdCache[listIdx][6] = [0, 0];
-            iMvdCache[listIdx][12] = [0, 0];
-            iMvdCache[listIdx][18] = [0, 0];
-            iMvdCache[listIdx][24] = [0, 0];
-
-            let val = if na.iLeftAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][6] = val;
-            iRefIdxArray[listIdx][12] = val;
-            iRefIdxArray[listIdx][18] = val;
-            iRefIdxArray[listIdx][24] = val;
+            dst_mv[6] = [0, 0];
+            dst_mv[12] = [0, 0];
+            dst_mv[18] = [0, 0];
+            dst_mv[24] = [0, 0];
+            let val = if na.iLeftAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+            dst_ref[6] = val;
+            dst_ref[12] = val;
+            dst_ref[18] = val;
+            dst_ref[24] = val;
         }
 
         if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftTopXy);
-            let pMvd = dq.grid.mvd[listIdx].get(iLeftTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftTopXy);
-            iMvArray[listIdx][0] = pMv[15];
-            iMvdCache[listIdx][0] = pMvd[15];
-            iRefIdxArray[listIdx][0] = pRef[15];
+            let idx = cur - 1 - w;
+            dst_mv[0] = mvs[idx][15];
+            dst_ref[0] = refs[idx][15];
         } else {
-            iMvArray[listIdx][0] = [0, 0];
-            iMvdCache[listIdx][0] = [0, 0];
-            let val = if na.iLeftTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][0] = val;
+            dst_mv[0] = [0, 0];
+            dst_ref[0] = if na.iLeftTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
         }
 
         if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-            let pMv = pDec.pMv[listIdx].get(iTopXy);
-            let pMvd = dq.grid.mvd[listIdx].get(iTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iTopXy);
-            iMvArray[listIdx][1] = pMv[12];
-            iMvArray[listIdx][2] = pMv[13];
-            iMvArray[listIdx][3] = pMv[14];
-            iMvArray[listIdx][4] = pMv[15];
-
-            iMvdCache[listIdx][1] = pMvd[12];
-            iMvdCache[listIdx][2] = pMvd[13];
-            iMvdCache[listIdx][3] = pMvd[14];
-            iMvdCache[listIdx][4] = pMvd[15];
-
-            iRefIdxArray[listIdx][1] = pRef[12];
-            iRefIdxArray[listIdx][2] = pRef[13];
-            iRefIdxArray[listIdx][3] = pRef[14];
-            iRefIdxArray[listIdx][4] = pRef[15];
+            let idx = cur - w;
+            dst_mv[1..5].copy_from_slice(&mvs[idx][12..16]);
+            dst_ref[1..5].copy_from_slice(&refs[idx][12..16]);
         } else {
-            iMvArray[listIdx][1] = [0, 0];
-            iMvArray[listIdx][2] = [0, 0];
-            iMvArray[listIdx][3] = [0, 0];
-            iMvArray[listIdx][4] = [0, 0];
-
-            iMvdCache[listIdx][1] = [0, 0];
-            iMvdCache[listIdx][2] = [0, 0];
-            iMvdCache[listIdx][3] = [0, 0];
-            iMvdCache[listIdx][4] = [0, 0];
-
-            let val = if na.iTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][1] = val;
-            iRefIdxArray[listIdx][2] = val;
-            iRefIdxArray[listIdx][3] = val;
-            iRefIdxArray[listIdx][4] = val;
+            dst_mv[1..5].fill([0, 0]);
+            let val = if na.iTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
+            dst_ref[1..5].fill(val);
         }
 
         if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
-            let pMv = pDec.pMv[listIdx].get(iRightTopXy);
-            let pMvd = dq.grid.mvd[listIdx].get(iRightTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iRightTopXy);
-            iMvArray[listIdx][5] = pMv[12];
-            iMvdCache[listIdx][5] = pMvd[12];
-            iRefIdxArray[listIdx][5] = pRef[12];
+            let idx = cur + 1 - w;
+            dst_mv[5] = mvs[idx][12];
+            dst_ref[5] = refs[idx][12];
         } else {
-            iMvArray[listIdx][5] = [0, 0];
-            iMvdCache[listIdx][5] = [0, 0];
-            let val = if na.iRightTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][5] = val;
+            dst_mv[5] = [0, 0];
+            dst_ref[5] = if na.iRightTopAvail == 0 { REF_NOT_AVAIL } else { REF_NOT_IN_LIST };
         }
 
-        iMvArray[listIdx][9] = [0, 0];
-        iMvArray[listIdx][21] = [0, 0];
-        iMvArray[listIdx][11] = [0, 0];
-        iMvArray[listIdx][17] = [0, 0];
-        iMvArray[listIdx][23] = [0, 0];
-        iMvdCache[listIdx][9] = [0, 0];
-        iMvdCache[listIdx][21] = [0, 0];
-        iMvdCache[listIdx][11] = [0, 0];
-        iMvdCache[listIdx][17] = [0, 0];
-        iMvdCache[listIdx][23] = [0, 0];
-
-        iRefIdxArray[listIdx][9] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][21] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][11] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][17] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][23] = REF_NOT_AVAIL;
+        dst_mv[9] = [0, 0];
+        dst_mv[21] = [0, 0];
+        dst_mv[11] = [0, 0];
+        dst_mv[17] = [0, 0];
+        dst_mv[23] = [0, 0];
+        dst_ref[9] = REF_NOT_AVAIL;
+        dst_ref[21] = REF_NOT_AVAIL;
+        dst_ref[11] = REF_NOT_AVAIL;
+        dst_ref[17] = REF_NOT_AVAIL;
+        dst_ref[23] = REF_NOT_AVAIL;
     }
 }
 
@@ -1029,134 +1188,66 @@ pub fn WelsFillCacheInter(
     pCurDqLayer: &DqLayerState,
     pDec: &SPicture,
 ) {
-    let na = pNeighAvail;
     let dq = pCurDqLayer;
-    let iCurXy = dq.iMbXyIndex as usize;
-    let mut iTopXy = 0usize;
-    let mut iLeftXy = 0usize;
-    let mut iLeftTopXy = 0usize;
-    let mut iRightTopXy = 0usize;
-
-    let pSlice = &dq.sLayerInfo.sSliceInLayer;
-    let pSliceHeader = &pSlice.sSliceHeaderExt.sSliceHeader;
+    let pSliceHeader = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
     let listCount = if pSliceHeader.eSliceType == EWelsSliceType::B_SLICE {
         2
     } else {
         1
     };
 
-    WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(pCurDqLayer));
+    let w = dq.iMbWidth;
+    if all_neigh_inter(pNeighAvail) && w >= 2 && dq.iMbXyIndex >= 0 && (dq.iMbXyIndex as usize) > (w as usize) {
+        let cur = dq.iMbXyIndex as usize;
+        let wu = w as usize;
+        let left = cur - 1;
+        let top = cur - wu;
+        let lt = top - 1;
+        let rt = top + 1;
+        let nzc = &dq.grid.nzc.as_slice()[..cur];
+        fill_cache_nzc_both(pNonZeroCount, &nzc[top], &nzc[left]);
 
-    if na.iTopAvail != 0 {
-        iTopXy = iCurXy - dq.iMbWidth as usize;
-    }
-    if na.iLeftAvail != 0 {
-        iLeftXy = iCurXy - 1;
-    }
-    if na.iLeftTopAvail != 0 {
-        iLeftTopXy = iCurXy - 1 - dq.iMbWidth as usize;
-    }
-    if na.iRightTopAvail != 0 {
-        iRightTopXy = iCurXy + 1 - dq.iMbWidth as usize;
-    }
+        for listIdx in 0..listCount {
+            let mvs = &pDec.pMv[listIdx].as_slice()[..cur];
+            let refs = &pDec.pRefIndex[listIdx].as_slice()[..cur];
+            let dst_mv = &mut iMvArray[listIdx];
+            let dst_ref = &mut iRefIdxArray[listIdx];
 
-    for listIdx in 0..listCount {
-        if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftXy);
-            iMvArray[listIdx][6] = pMv[3];
-            iMvArray[listIdx][12] = pMv[7];
-            iMvArray[listIdx][18] = pMv[11];
-            iMvArray[listIdx][24] = pMv[15];
-            iRefIdxArray[listIdx][6] = pRef[3];
-            iRefIdxArray[listIdx][12] = pRef[7];
-            iRefIdxArray[listIdx][18] = pRef[11];
-            iRefIdxArray[listIdx][24] = pRef[15];
-        } else {
-            iMvArray[listIdx][6] = [0, 0];
-            iMvArray[listIdx][12] = [0, 0];
-            iMvArray[listIdx][18] = [0, 0];
-            iMvArray[listIdx][24] = [0, 0];
-            let val = if na.iLeftAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][6] = val;
-            iRefIdxArray[listIdx][12] = val;
-            iRefIdxArray[listIdx][18] = val;
-            iRefIdxArray[listIdx][24] = val;
+            let (lmv, lref) = (&mvs[left], &refs[left]);
+            dst_mv[6] = lmv[3];
+            dst_mv[12] = lmv[7];
+            dst_mv[18] = lmv[11];
+            dst_mv[24] = lmv[15];
+            dst_ref[6] = lref[3];
+            dst_ref[12] = lref[7];
+            dst_ref[18] = lref[11];
+            dst_ref[24] = lref[15];
+
+            dst_mv[0] = mvs[lt][15];
+            dst_ref[0] = refs[lt][15];
+
+            dst_mv[1..5].copy_from_slice(&mvs[top][12..16]);
+            dst_ref[1..5].copy_from_slice(&refs[top][12..16]);
+
+            dst_mv[5] = mvs[rt][12];
+            dst_ref[5] = refs[rt][12];
+
+            dst_mv[9] = [0, 0];
+            dst_mv[21] = [0, 0];
+            dst_mv[11] = [0, 0];
+            dst_mv[17] = [0, 0];
+            dst_mv[23] = [0, 0];
+            dst_ref[9] = REF_NOT_AVAIL;
+            dst_ref[21] = REF_NOT_AVAIL;
+            dst_ref[11] = REF_NOT_AVAIL;
+            dst_ref[17] = REF_NOT_AVAIL;
+            dst_ref[23] = REF_NOT_AVAIL;
         }
-
-        if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftTopXy);
-            iMvArray[listIdx][0] = pMv[15];
-            iRefIdxArray[listIdx][0] = pRef[15];
-        } else {
-            iMvArray[listIdx][0] = [0, 0];
-            let val = if na.iLeftTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][0] = val;
-        }
-
-        if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-            let pMv = pDec.pMv[listIdx].get(iTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iTopXy);
-            iMvArray[listIdx][1] = pMv[12];
-            iMvArray[listIdx][2] = pMv[13];
-            iMvArray[listIdx][3] = pMv[14];
-            iMvArray[listIdx][4] = pMv[15];
-            iRefIdxArray[listIdx][1] = pRef[12];
-            iRefIdxArray[listIdx][2] = pRef[13];
-            iRefIdxArray[listIdx][3] = pRef[14];
-            iRefIdxArray[listIdx][4] = pRef[15];
-        } else {
-            iMvArray[listIdx][1] = [0, 0];
-            iMvArray[listIdx][2] = [0, 0];
-            iMvArray[listIdx][3] = [0, 0];
-            iMvArray[listIdx][4] = [0, 0];
-            let val = if na.iTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][1] = val;
-            iRefIdxArray[listIdx][2] = val;
-            iRefIdxArray[listIdx][3] = val;
-            iRefIdxArray[listIdx][4] = val;
-        }
-
-        if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
-            let pMv = pDec.pMv[listIdx].get(iRightTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iRightTopXy);
-            iMvArray[listIdx][5] = pMv[12];
-            iRefIdxArray[listIdx][5] = pRef[12];
-        } else {
-            iMvArray[listIdx][5] = [0, 0];
-            let val = if na.iRightTopAvail == 0 {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-            iRefIdxArray[listIdx][5] = val;
-        }
-
-        // right-top 4x4 block unavailable positions
-        iMvArray[listIdx][9] = [0, 0];
-        iMvArray[listIdx][21] = [0, 0];
-        iMvArray[listIdx][11] = [0, 0];
-        iMvArray[listIdx][17] = [0, 0];
-        iMvArray[listIdx][23] = [0, 0];
-        iRefIdxArray[listIdx][9] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][21] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][11] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][17] = REF_NOT_AVAIL;
-        iRefIdxArray[listIdx][23] = REF_NOT_AVAIL;
+        return;
     }
+
+    WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(dq));
+    fill_cache_inter_slow(pNeighAvail, iMvArray, iRefIdxArray, dq, pDec, listCount);
 }
 
 /// C++: `ParseInterInfo`, `parse_mb_syn_cavlc.cpp`.
@@ -3230,9 +3321,9 @@ fn cavlc_refill_cold(cache: u64, remain: i32, rest: &[u8]) -> (u64, i32, &[u8]) 
     (new_cache, new_remain, &rest[n..])
 }
 
-macro_rules! cavlc_ensure32 {
-    ($cache:ident, $remain:ident, $rest:ident) => {
-        if $remain < 32 {
+macro_rules! cavlc_ensure_n {
+    ($cache:ident, $remain:ident, $rest:ident, $min_bits:expr) => {
+        if $remain < $min_bits {
             if let Some((&chunk, tail)) = $rest.split_first_chunk::<4>() {
                 $cache |= (u32::from_be_bytes(chunk) as u64).wrapping_shl((32 - $remain) as u32);
                 $remain += 32;
@@ -3244,6 +3335,12 @@ macro_rules! cavlc_ensure32 {
                 $rest = s;
             }
         }
+    };
+}
+
+macro_rules! cavlc_ensure32 {
+    ($cache:ident, $remain:ident, $rest:ident) => {
+        cavlc_ensure_n!($cache, $remain, $rest, 32)
     };
 }
 
@@ -3394,7 +3491,7 @@ macro_rules! cavlc_decode_levels_reg {
 
 macro_rules! cavlc_read_tz_luma {
     ($cache:ident, $remain:ident, $rest:ident, $tc:expr) => {{
-        cavlc_ensure32!($cache, $remain, $rest);
+        cavlc_ensure_n!($cache, $remain, $rest, 10);
         if $tc == 1 {
             let e = FLAT_VLC.tz_tc1[($cache >> 55) as usize];
             $cache = $cache.wrapping_shl(e[1] as u32);
@@ -3444,7 +3541,7 @@ macro_rules! cavlc_scatter_down_reg {
                 done = true;
                 break;
             }
-            cavlc_ensure32!($cache, $remain, $rest);
+            cavlc_ensure_n!($cache, $remain, $rest, 3);
             let e = FLAT_VLC.run_before[zeros_left & 15][($cache >> 61) as usize];
             $cache = $cache.wrapping_shl((e >> 4) as u32);
             $remain -= (e >> 4) as i32;
@@ -3474,6 +3571,7 @@ macro_rules! cavlc_scatter_down_reg {
     }};
 }
 
+#[cfg(test)]
 const QUAD_NZC_OFF: [usize; 4] = [0, 1, 8, 9];
 
 #[inline(always)]
@@ -3513,7 +3611,7 @@ fn decode_cavlc_4x4_quad_default(
 
     let ret = 'quad: {
         for q in 0..4usize {
-            let nzc_idx = nzc_base + QUAD_NZC_OFF[q];
+            let nzc_idx = nzc_base + ((q & 1) | ((q & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
                 cache,
                 remain,
@@ -3604,7 +3702,7 @@ fn decode_cavlc_4x4_quad_custom(
 
     let ret = 'quad: {
         for q in 0..4usize {
-            let nzc_idx = nzc_base + QUAD_NZC_OFF[q];
+            let nzc_idx = nzc_base + ((q & 1) | ((q & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
                 cache,
                 remain,
@@ -3675,7 +3773,7 @@ fn decode_cavlc_8x8_quad(
 
     let ret = 'quad: {
         for idx4x4 in 0..4usize {
-            let nzc_idx = nzc_base + QUAD_NZC_OFF[idx4x4];
+            let nzc_idx = nzc_base + ((idx4x4 & 1) | ((idx4x4 & 2) << 2));
             let (t1, tc) = cavlc_read_ct!(
                 cache,
                 remain,
@@ -3687,6 +3785,32 @@ fn decode_cavlc_8x8_quad(
             nzc[nzc_idx] = tc as u8;
             if tc == 0 {
                 cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                continue;
+            }
+            if tc == 1 && t1 == 1 {
+                let neg = (cache as i64) < 0;
+                cache = cache.wrapping_shl(1);
+                remain -= 1;
+                let tz = if 1 < max_num {
+                    let e = FLAT_VLC.tz_tc1[(cache >> 55) as usize];
+                    cache = cache.wrapping_shl(e[1] as u32);
+                    remain -= e[1] as i32;
+                    e[0] as usize
+                } else {
+                    0
+                };
+                if tz + 1 > max_num {
+                    break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
+                }
+                cavlc_check_eof!(remain, rest, safe_rem, buf_len, limit_bit, 'quad);
+                let j = (g_kuiZigzagScan8x8[(scan_start + (tz << 2) + idx4x4) & 63] & 63) as usize;
+                let d = dequant[j] as i32;
+                let signed_d = if neg { -d } else { d };
+                blk64[j] = if qp >= 36 {
+                    (signed_d << (qp_div6 - 6)) as i16
+                } else {
+                    ((signed_d + (1i32 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
+                };
                 continue;
             }
             if t1 > 3 || tc > 16 {
@@ -3934,7 +4058,7 @@ pub fn decode_mb_cavlc_residual(
     uiCbpC: u32,
 ) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
-    let mb_type = *pDec.pMbType.get(iMbXy);
+    let mb_type = pDec.pMbType.as_slice()[iMbXy];
     let has_chroma = uiCbpC == 1 || uiCbpC == 2;
     let start_bit = pBs.cavlc_bit_pos();
     let limit_bit = pBs.bits() as isize - 1;
@@ -3944,12 +4068,12 @@ pub fn decode_mb_cavlc_residual(
     }
 
     let is_intra = IS_INTRA(mb_type);
-    let luma_qp = (*dq.grid.luma_qp.get(iMbXy) as u8).min(51);
-    let chroma_qp = *dq.grid.chroma_qp.get(iMbXy);
-    let is_8x8 = mb_type != MB_TYPE_INTRA16x16 && *dq.grid.transform_size8x8_flag.get(iMbXy);
+    let luma_qp = (dq.grid.luma_qp.as_slice()[iMbXy] as u8).min(51);
+    let chroma_qp = dq.grid.chroma_qp.as_slice()[iMbXy];
+    let is_8x8 = mb_type != MB_TYPE_INTRA16x16 && dq.grid.transform_size8x8_flag.as_slice()[iMbXy];
     let tcoeff_idx = dq.tcoeff_index(iMbXy);
-    let pNzc = dq.grid.nzc.get_mut(iMbXy);
-    let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(tcoeff_idx);
+    let pNzc = &mut dq.grid.nzc.as_mut_slice()[iMbXy];
+    let scaled_tcoeff_mb = &mut dq.grid.scaled_tcoeff.as_mut_slice()[tcoeff_idx];
 
     let use_custom = pCtx.bUseScalingList && pCtx.bDequantCoeff4x4Init;
     let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {
