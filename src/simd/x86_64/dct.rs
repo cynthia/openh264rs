@@ -251,6 +251,35 @@ fn idct_col_butterfly_i32_avx2(g0: __m128i, g1: __m128i, g2: __m128i, g3: __m128
 }
 
 #[target_feature(enable = "avx2")]
+#[cold]
+#[inline(never)]
+fn idct_quad_col_i32_avx2_cold(
+    pred: &mut PlaneCursorMut<'_>,
+    g0: __m256i,
+    g1: __m256i,
+    g2: __m256i,
+    g3: __m256i,
+) {
+    let mut span = pred.span_mut::<8, 8>(0, 0);
+    let top_rows = idct_col_butterfly_i32_avx2(
+        _mm256_castsi256_si128(g0),
+        _mm256_castsi256_si128(g1),
+        _mm256_castsi256_si128(g2),
+        _mm256_castsi256_si128(g3),
+    );
+    let mut top = span.window_mut::<8>(0, 4);
+    add_res_4x8_avx2(&mut top, top_rows);
+    let bot_rows = idct_col_butterfly_i32_avx2(
+        _mm256_extracti128_si256::<1>(g0),
+        _mm256_extracti128_si256::<1>(g1),
+        _mm256_extracti128_si256::<1>(g2),
+        _mm256_extracti128_si256::<1>(g3),
+    );
+    let mut bot = span.window_mut::<8>(4, 4);
+    add_res_4x8_avx2(&mut bot, bot_rows);
+}
+
+#[target_feature(enable = "avx2")]
 #[inline]
 fn add_res_4x8_avx2(s: &mut PlaneSpanMut<'_>, rows: [__m128i; 4]) {
     let r0 = s.row_mut::<8>(0, 0);
@@ -334,24 +363,50 @@ fn idct_four_active_avx2_impl(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], mas
     let g2 = _mm256_unpacklo_epi64(q1, q3);
     let g3 = _mm256_unpackhi_epi64(q1, q3);
 
-    let mut span = pred.span_mut::<8, 8>(0, 0);
-    let top_rows = idct_col_butterfly_i32_avx2(
-        _mm256_castsi256_si128(g0),
-        _mm256_castsi256_si128(g1),
-        _mm256_castsi256_si128(g2),
-        _mm256_castsi256_si128(g3),
+    // Exact 16-lane i16 vertical butterfly whenever every horizontal-pass output lies in
+    // `[-8191, 8192]` (`(g + 8191) & 0xc000 == 0`). Then every intermediate sits strictly
+    // inside `[-28639, 28704]`, matching the widening `i32` butterfly bit-for-bit.
+    let bias = _mm256_set1_epi16(8191);
+    let oob = _mm256_or_si256(
+        _mm256_or_si256(_mm256_add_epi16(g0, bias), _mm256_add_epi16(g1, bias)),
+        _mm256_or_si256(_mm256_add_epi16(g2, bias), _mm256_add_epi16(g3, bias)),
     );
-    let mut top = span.window_mut::<8>(0, 4);
-    add_res_4x8_avx2(&mut top, top_rows);
+    if _mm256_testz_si256(oob, _mm256_set1_epi16(0xc000u16 as i16)) == 0 {
+        idct_quad_col_i32_avx2_cold(pred, g0, g1, g2, g3);
+        return;
+    }
+    let s0 = _mm256_add_epi16(g0, _mm256_set1_epi16(32));
+    let t1a = _mm256_add_epi16(s0, g2);
+    let t2a = _mm256_add_epi16(g1, _mm256_srai_epi16::<1>(g3));
+    let r0 = _mm256_srai_epi16::<6>(_mm256_add_epi16(t1a, t2a));
+    let r3 = _mm256_srai_epi16::<6>(_mm256_sub_epi16(t1a, t2a));
 
-    let bot_rows = idct_col_butterfly_i32_avx2(
-        _mm256_extracti128_si256::<1>(g0),
-        _mm256_extracti128_si256::<1>(g1),
-        _mm256_extracti128_si256::<1>(g2),
-        _mm256_extracti128_si256::<1>(g3),
+    let t1b = _mm256_sub_epi16(s0, g2);
+    let t2b = _mm256_sub_epi16(_mm256_srai_epi16::<1>(g1), g3);
+    let r1 = _mm256_srai_epi16::<6>(_mm256_add_epi16(t1b, t2b));
+    let r2 = _mm256_srai_epi16::<6>(_mm256_sub_epi16(t1b, t2b));
+
+    let mut span = pred.span_mut::<8, 8>(0, 0);
+    let mut top = span.window_mut::<8>(0, 4);
+    add_res_4x8_avx2(
+        &mut top,
+        [
+            _mm256_castsi256_si128(r0),
+            _mm256_castsi256_si128(r1),
+            _mm256_castsi256_si128(r2),
+            _mm256_castsi256_si128(r3),
+        ],
     );
     let mut bot = span.window_mut::<8>(4, 4);
-    add_res_4x8_avx2(&mut bot, bot_rows);
+    add_res_4x8_avx2(
+        &mut bot,
+        [
+            _mm256_extracti128_si256::<1>(r0),
+            _mm256_extracti128_si256::<1>(r1),
+            _mm256_extracti128_si256::<1>(r2),
+            _mm256_extracti128_si256::<1>(r3),
+        ],
+    );
 }
 
 /// Branchless DC-only AVX2 fast path when all four `nzc` entries are zero (chroma `cbp == 1`
@@ -1481,6 +1536,99 @@ mod tests {
                 );
                 assert_eq!(want, got, "sse2 fallback mismatch mask={mask:#x} stride={stride}");
             }
+        }
+    }
+
+    #[test]
+    fn test_idct_four_active_avx2_range_guard_parity() {
+        let Some(token) = Avx2Token::try_new_enabled() else {
+            return;
+        };
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let check_case = |rs: &[i16; 64], mask: u8, seed: &mut u64| {
+            let mut nzc = [0i8; 6];
+            for (k, &idx) in [0usize, 1, 4, 5].iter().enumerate() {
+                if (mask & (1 << k)) != 0 {
+                    nzc[idx] = 1;
+                }
+            }
+            let stride = 32usize;
+            let mut want = vec![0u8; stride * 12];
+            for b in &mut want {
+                *b = lcg(seed);
+            }
+            let mut got = want.clone();
+            let center = stride + 5;
+            crate::decoder::decode_mb_aux::idct_four_res_add_pred_c(
+                &mut PlaneCursorMut::new(&mut want, center, stride),
+                rs,
+                &nzc,
+            );
+            idct_four_active_avx2(
+                &mut PlaneCursorMut::new(&mut got, center, stride),
+                rs,
+                mask,
+                token,
+            );
+            assert_eq!(want, got, "avx2 range-guard mismatch mask={mask:#x}");
+        };
+        // Exact boundary probes around `[-8191, 8192]` in horizontal-pass outputs (DC-only
+        // rows propagate `dc` identically to all 4 columns).
+        for &dc in &[-32768i16, -20000, -8193, -8192, -8191, 8191, 8192, 8193, 20000, 32767] {
+            for blk in 0..4usize {
+                for row in 0..4usize {
+                    let mut rs = [0i16; 64];
+                    rs[blk * 16 + row * 4] = dc;
+                    check_case(&rs, 1 << blk, &mut seed);
+                    check_case(&rs, 0x0f, &mut seed);
+                }
+            }
+        }
+        // Known 16-bit-wrap case: rs[0] = rs[8] = 20000 and cancelling rs[4] = -20000.
+        for blk in 0..4usize {
+            let mut rs = [0i16; 64];
+            rs[blk * 16] = 20000;
+            rs[blk * 16 + 8] = 20000;
+            check_case(&rs, 1 << blk, &mut seed);
+            rs[blk * 16 + 4] = -20000;
+            check_case(&rs, 1 << blk, &mut seed);
+        }
+        // Worst-case extreme signs inside `[-8191, 8192]`.
+        for &pat in &[
+            [8192i16, 8192, 8192, 8192],
+            [-8191, -8191, -8191, -8191],
+            [8192, -8191, 8192, -8191],
+            [-8191, 8192, -8191, 8192],
+            [8192, 8192, -8191, -8191],
+        ] {
+            let mut rs = [0i16; 64];
+            for r in 0..4 {
+                rs[r * 4] = pat[r];
+                rs[16 + r * 4] = pat[r];
+                rs[32 + r * 4] = pat[r];
+                rs[48 + r * 4] = pat[r];
+            }
+            check_case(&rs, 0x0f, &mut seed);
+        }
+        // Full-range and in-range random blocks.
+        for _ in 0..200 {
+            let mut rs = coeffs::<64>(&mut seed);
+            let mask = (lcg(&mut seed) % 15) + 1;
+            for k in 0..4 {
+                if (mask & (1 << k)) == 0 {
+                    rs[k << 4] = 0;
+                }
+            }
+            check_case(&rs, mask, &mut seed);
+            for c in &mut rs {
+                *c >>= 3;
+            }
+            for k in 0..4 {
+                if (mask & (1 << k)) == 0 {
+                    rs[k << 4] = 0;
+                }
+            }
+            check_case(&rs, mask, &mut seed);
         }
     }
 }

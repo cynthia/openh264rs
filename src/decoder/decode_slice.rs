@@ -905,29 +905,28 @@ fn slice_array<T, const N: usize>(slice: &[T], offset: usize) -> Option<&[T; N]>
     slice.get(offset..offset.checked_add(N)?)?.try_into().ok()
 }
 
-pub fn WelsMbInterSampleConstruction(
-    pCtx: &mut SliceCtx<'_>,
-    pCurDqLayer: &mut DqLayerState,
-    pDec: Option<&mut SPicture>,
-) -> i32 {
-    let Some(pDec) = pDec else {
-        return ERR_NONE;
-    };
-    let ctx = &*pCtx;
-    let dq: &mut DqLayerState = pCurDqLayer;
-    let iMbXy = dq.iMbXyIndex as usize;
-    let (mb_x, mb_y) = (dq.iMbX as isize, dq.iMbY as isize);
-
-    let cbp = *dq.grid.cbp.get(iMbXy) as u8;
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn inter_add_residual(
+    dq: &DqLayerState,
+    pDec: &mut SPicture,
+    iMbXy: usize,
+    mb_x: isize,
+    mb_y: isize,
+    cbp: u8,
+    has_idct4: bool,
+    has_idct8: bool,
+) {
     let cbp_luma = cbp & 15;
     let cbp_chroma = cbp >> 4;
-    let pTransformSize8x8 = *dq.grid.transform_size8x8_flag.get(iMbXy);
-    let pNzc = *dq.grid.nzc.get(iMbXy);
-    let tcoeff: &[i16; 384] = dq.grid.scaled_tcoeff.get(dq.tcoeff_index(iMbXy));
+    let pNzc = dq.grid.nzc.get(iMbXy);
+    let tcoeff_idx = if dq.tcoeff_row_reuse { mb_x as usize } else { iMbXy };
+    let tcoeff: &[i16; 384] = dq.grid.scaled_tcoeff.get(tcoeff_idx);
 
     if cbp_luma != 0 {
+        let pTransformSize8x8 = *dq.grid.transform_size8x8_flag.get(iMbXy);
         if pTransformSize8x8 {
-            if let Some(idct8x8) = ctx.pIdctResAddPredFunc8x8 {
+            if has_idct8 {
                 for i in 0..4 {
                     if (cbp_luma & (1 << i)) != 0 {
                         let iIndex = g_kuiMbCountScan4Idx[i << 2] as usize;
@@ -939,7 +938,7 @@ pub fn WelsMbInterSampleConstruction(
                             let (dx, dy) =
                                 (((iIndex % 4) << 2) as isize, ((iIndex >> 2) << 2) as isize);
                             if let Some(rs) = slice_array::<i16, 64>(tcoeff, i << 6) {
-                                idct8x8(
+                                crate::decoder::decode_mb_aux::idct_res_add_pred8x8(
                                     &mut pDec
                                         .plane_mut(0)
                                         .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
@@ -950,7 +949,7 @@ pub fn WelsMbInterSampleConstruction(
                     }
                 }
             }
-        } else if let Some(idct4x4) = ctx.pIdctFourResAddPredFunc {
+        } else if has_idct4 {
             for (q, (dx, dy, nz)) in [(0, 0, 0usize), (8, 0, 2), (0, 8, 8), (8, 8, 10)]
                 .into_iter()
                 .enumerate()
@@ -958,9 +957,9 @@ pub fn WelsMbInterSampleConstruction(
                 if (cbp_luma & (1 << q)) != 0 {
                     if let (Some(rs), Some(nzc)) = (
                         slice_array::<i16, 64>(tcoeff, q << 6),
-                        slice_array::<i8, 6>(&pNzc, nz),
+                        slice_array::<i8, 6>(pNzc, nz),
                     ) {
-                        idct4x4(
+                        crate::decoder::decode_mb_aux::idct_four_res_add_pred(
                             &mut pDec
                                 .plane_mut(0)
                                 .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
@@ -973,23 +972,42 @@ pub fn WelsMbInterSampleConstruction(
         }
     }
 
-    if cbp_chroma != 0 {
-        if let Some(idct4x4) = ctx.pIdctFourResAddPredFunc {
-            for (plane, (coeff, nz)) in [(256usize, 16usize), (320, 18)].into_iter().enumerate() {
-                if let (Some(rs), Some(nzc)) = (
-                    slice_array::<i16, 64>(tcoeff, coeff),
-                    slice_array::<i8, 6>(&pNzc, nz),
-                ) {
-                    idct4x4(
-                        &mut pDec.plane_mut(plane + 1).cursor_mut(mb_x << 3, mb_y << 3),
-                        rs,
-                        nzc,
-                    );
-                }
+    if cbp_chroma != 0 && has_idct4 {
+        for (plane, (coeff, nz)) in [(256usize, 16usize), (320, 18)].into_iter().enumerate() {
+            if let (Some(rs), Some(nzc)) = (
+                slice_array::<i16, 64>(tcoeff, coeff),
+                slice_array::<i8, 6>(pNzc, nz),
+            ) {
+                crate::decoder::decode_mb_aux::idct_four_res_add_pred(
+                    &mut pDec.plane_mut(plane + 1).cursor_mut(mb_x << 3, mb_y << 3),
+                    rs,
+                    nzc,
+                );
             }
         }
     }
+}
 
+pub fn WelsMbInterSampleConstruction(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: Option<&mut SPicture>,
+) -> i32 {
+    let Some(pDec) = pDec else {
+        return ERR_NONE;
+    };
+    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
+    let cbp = *pCurDqLayer.grid.cbp.get(iMbXy) as u8;
+    inter_add_residual(
+        pCurDqLayer,
+        pDec,
+        iMbXy,
+        pCurDqLayer.iMbX as isize,
+        pCurDqLayer.iMbY as isize,
+        cbp,
+        pCtx.pIdctFourResAddPredFunc.is_some(),
+        pCtx.pIdctResAddPredFunc8x8.is_some(),
+    );
     ERR_NONE
 }
 
@@ -1090,6 +1108,14 @@ impl<'a> SliceRefs<'a> {
             }
         }
         out
+    }
+
+    #[inline(always)]
+    fn get_other_only(&self, iRefIdx: i8, listIdx: usize) -> Option<&'a SPicture> {
+        match self.list[listIdx].get(iRefIdx as usize).copied().flatten() {
+            Some(McSrc::Other(pic)) => Some(pic),
+            _ => None,
+        }
     }
 
     #[inline(always)]
@@ -1267,14 +1293,41 @@ fn base_mc_same(
     }
 }
 
-/// Motion-compensate one block from the reference into the destination.
-/// Matches `BaseMC` in `rec_mb.cpp` (single-thread path).
-///
-/// `geom` is `pack_mc_geom(iPicWidth, iPicHeight)` — the MV clamp's bounds.
+#[cold]
 #[inline(never)]
-fn BaseMC<const W: usize, const H: usize>(
+fn base_mc_same_mv(
     geom: u64,
-    src: &McSrc<'_>,
+    dst: &mut SPicture,
+    iXOffset: i32,
+    iYOffset: i32,
+    iMVs: [i16; 2],
+    bw: usize,
+    bh: usize,
+) {
+    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
+        clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
+    let (lx, ly) = (iXOffset as isize, iYOffset as isize);
+    base_mc_same(
+        dst,
+        lx,
+        ly,
+        lx >> 1,
+        ly >> 1,
+        sx_luma,
+        sy_luma,
+        sx_chroma,
+        sy_chroma,
+        mvx,
+        mvy,
+        bw,
+        bh,
+    );
+}
+
+#[inline(never)]
+fn base_mc_other<const W: usize, const H: usize>(
+    geom: u64,
+    pic: &SPicture,
     dst: &mut SPicture,
     iXOffset: i32,
     iYOffset: i32,
@@ -1285,32 +1338,104 @@ fn BaseMC<const W: usize, const H: usize>(
 
     let (lx, ly) = (iXOffset as isize, iYOffset as isize);
     let (cx, cy) = (lx >> 1, ly >> 1);
+    let [dy, du, dv] = dst.planes_mut();
+    mc_luma(
+        &pic.plane(0).cursor(sx_luma, sy_luma),
+        &mut dy.cursor_mut(lx, ly),
+        mvx,
+        mvy,
+        W,
+        H,
+    );
+    mc_chroma_uv(
+        &pic.plane(1).cursor(sx_chroma, sy_chroma),
+        &pic.plane(2).cursor(sx_chroma, sy_chroma),
+        &mut du.cursor_mut(cx, cy),
+        &mut dv.cursor_mut(cx, cy),
+        mvx,
+        mvy,
+        W >> 1,
+        H >> 1,
+    );
+}
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_plane_run(
+    src: &crate::safe::plane::PaddedPlane,
+    dst: &mut crate::safe::plane::PaddedPlane,
+    sx: isize,
+    sy: isize,
+    lx: isize,
+    ly: isize,
+    w: usize,
+    h: isize,
+) {
+    for r in 0..h {
+        dst.row_mut(ly + r, lx, w)
+            .copy_from_slice(src.row(sy + r, sx, w));
+    }
+}
+
+/// Copies `count` horizontally contiguous 16x16 macroblocks from `pic` to `dst` when every
+/// MV in the run is an identical unclipped full-pel eighth-pel-aligned vector (`mv & 7 == 0`).
+#[inline(never)]
+fn copy_mb_run_full_pel(
+    pic: &SPicture,
+    dst: &mut SPicture,
+    sx_luma: isize,
+    sy_luma: isize,
+    lx: isize,
+    ly: isize,
+    count: usize,
+) {
+    let (sx_c, sy_c) = (sx_luma >> 1, sy_luma >> 1);
+    let (cx, cy) = (lx >> 1, ly >> 1);
+    let [dy, du, dv] = dst.planes_mut();
+    let sy = pic.plane(0);
+    let su = pic.plane(1);
+    let sv = pic.plane(2);
+    if count == 1 {
+        crate::common::mc::copy_rows::<16, _>(
+            &sy.cursor(sx_luma, sy_luma),
+            &mut dy.cursor_mut(lx, ly),
+            16,
+        );
+        crate::common::mc::copy_rows::<8, _>(
+            &su.cursor(sx_c, sy_c),
+            &mut du.cursor_mut(cx, cy),
+            8,
+        );
+        crate::common::mc::copy_rows::<8, _>(
+            &sv.cursor(sx_c, sy_c),
+            &mut dv.cursor_mut(cx, cy),
+            8,
+        );
+        return;
+    }
+    let wy = count << 4;
+    let wc = count << 3;
+    copy_plane_run(sy, dy, sx_luma, sy_luma, lx, ly, wy, 16);
+    copy_plane_run(su, du, sx_c, sy_c, cx, cy, wc, 8);
+    copy_plane_run(sv, dv, sx_c, sy_c, cx, cy, wc, 8);
+}
+
+/// Motion-compensate one block from the reference into the destination.
+/// Matches `BaseMC` in `rec_mb.cpp` (single-thread path).
+///
+/// `geom` is `pack_mc_geom(iPicWidth, iPicHeight)` — the MV clamp's bounds.
+#[inline(always)]
+fn BaseMC<const W: usize, const H: usize>(
+    geom: u64,
+    src: &McSrc<'_>,
+    dst: &mut SPicture,
+    iXOffset: i32,
+    iYOffset: i32,
+    iMVs: [i16; 2],
+) {
     match *src {
-        McSrc::Other(pic) => {
-            let [dy, du, dv] = dst.planes_mut();
-            mc_luma(
-                &pic.plane(0).cursor(sx_luma, sy_luma),
-                &mut dy.cursor_mut(lx, ly),
-                mvx,
-                mvy,
-                W,
-                H,
-            );
-            mc_chroma_uv(
-                &pic.plane(1).cursor(sx_chroma, sy_chroma),
-                &pic.plane(2).cursor(sx_chroma, sy_chroma),
-                &mut du.cursor_mut(cx, cy),
-                &mut dv.cursor_mut(cx, cy),
-                mvx,
-                mvy,
-                W >> 1,
-                H >> 1,
-            );
-        }
-        McSrc::Dst => base_mc_same(
-            dst, lx, ly, cx, cy, sx_luma, sy_luma, sx_chroma, sy_chroma, mvx, mvy, W, H,
-        ),
+        McSrc::Other(pic) => base_mc_other::<W, H>(geom, pic, dst, iXOffset, iYOffset, iMVs),
+        McSrc::Dst => base_mc_same_mv(geom, dst, iXOffset, iYOffset, iMVs, W, H),
     }
 }
 
@@ -2182,8 +2307,8 @@ pub fn RecChroma(
     };
 
     if uiCbpC == 1 || uiCbpC == 2 {
-        if let Some(func) = pIdctFourResAddPredFunc {
-            let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
+        if pIdctFourResAddPredFunc.is_some() {
+            let pNzc = pDqLayer.grid.nzc.get(iMBXY as usize);
             let tcoeff: &[i16; 384] = pDqLayer
                 .grid
                 .scaled_tcoeff
@@ -2191,9 +2316,9 @@ pub fn RecChroma(
             for i in 0..2 {
                 if let (Some(rs), Some(nzc)) = (
                     slice_array::<i16, 64>(tcoeff, 256 + (i << 6)),
-                    slice_array::<i8, 6>(&pNzc, 16 + 2 * i),
+                    slice_array::<i8, 6>(pNzc, 16 + 2 * i),
                 ) {
-                    func(
+                    crate::decoder::decode_mb_aux::idct_four_res_add_pred(
                         &mut pDec.plane_mut(i + 1).cursor_mut(mb_x << 3, mb_y << 3),
                         rs,
                         nzc,
@@ -2275,8 +2400,8 @@ pub fn RecI8x8Luma(
     pDec: &mut SPicture,
     pDqLayer: &mut DqLayerState,
 ) -> i32 {
-    let pIntra8x8PredMode = *pDqLayer.grid.intra4x4_final_mode.get(iMbXy as usize);
-    let pNzc = *pDqLayer.grid.nzc.get(iMbXy as usize);
+    let pIntra8x8PredMode = pDqLayer.grid.intra4x4_final_mode.get(iMbXy as usize);
+    let pNzc = pDqLayer.grid.nzc.get(iMbXy as usize);
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
     let tcoeff: &[i16; 384] = pDqLayer
         .grid
@@ -2312,9 +2437,12 @@ pub fn RecI8x8Luma(
             || pNzc[iIndex + 4] != 0
             || pNzc[iIndex + 5] != 0
         {
-            if let Some(idct_func) = pIdctResAddPredFunc {
+            if pIdctResAddPredFunc.is_some() {
                 if let Some(rs) = slice_array::<i16, 64>(tcoeff, i << 6) {
-                    idct_func(&mut pDec.plane_mut(0).cursor_mut(x, y), rs);
+                    crate::decoder::decode_mb_aux::idct_res_add_pred8x8(
+                        &mut pDec.plane_mut(0).cursor_mut(x, y),
+                        rs,
+                    );
                 }
             }
         }
@@ -2348,8 +2476,8 @@ pub fn RecI16x16Mb(
         func(&mut pDec.plane_mut(0).cursor_mut(mb_x << 4, mb_y << 4));
     }
 
-    if let Some(idct_func) = pIdctFourResAddPredFunc {
-        let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
+    if pIdctFourResAddPredFunc.is_some() {
+        let pNzc = pDqLayer.grid.nzc.get(iMBXY as usize);
         let tcoeff: &[i16; 384] = pDqLayer
             .grid
             .scaled_tcoeff
@@ -2360,9 +2488,9 @@ pub fn RecI16x16Mb(
         {
             if let (Some(rs), Some(nzc)) = (
                 slice_array::<i16, 64>(tcoeff, q << 6),
-                slice_array::<i8, 6>(&pNzc, nz),
+                slice_array::<i8, 6>(pNzc, nz),
             ) {
-                idct_func(
+                crate::decoder::decode_mb_aux::idct_four_res_add_pred(
                     &mut pDec
                         .plane_mut(0)
                         .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
@@ -5883,6 +6011,40 @@ struct StripDecodeOut {
     done: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn record_strip_concealed(
+    flags: &mut [bool],
+    start: usize,
+    mb: usize,
+    concealed: bool,
+    any_concealed: &mut bool,
+) {
+    if concealed && !*any_concealed {
+        flags[start..mb].fill(false);
+        *any_concealed = true;
+    }
+    flags[mb] = concealed;
+}
+
+#[cold]
+#[inline(never)]
+fn finish_strip_recon_err(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    r0: usize,
+    mb_xy: usize,
+    rmb: i32,
+    rx: i32,
+    total_rec: i32,
+) -> i32 {
+    dq.grid.mb_correctly_decoded_flag.as_mut_slice()[r0..mb_xy].fill(true);
+    *pCtx.iTotalNumMbRec = total_rec + (mb_xy - r0) as i32;
+    dq.iMbXyIndex = rmb;
+    dq.iMbX = rx;
+    ERR_INFO_MB_RECON_FAIL
+}
+
 #[inline(never)]
 fn decode_slice_strip_p1(
     pCtx: &mut SliceCtx<'_>,
@@ -5900,15 +6062,23 @@ fn decode_slice_strip_p1(
     let mut any_concealed = false;
     let mut ret_out = ERR_NONE;
     let mut done = false;
+    *pCtx.bMbRefConcealed = false;
     while mb < span.end {
         dq.iMbXyIndex = mb;
         dq.iMbX = x;
         *dq.grid.slice_idc.get_mut(mb as usize) = span.slice_idc;
-        *pCtx.bMbRefConcealed = false;
         let ret = dec_mb_func(pCtx, dq, pDec, pRefs, pNalCur, ui_eos_flag);
         let concealed = *pCtx.bMbRefConcealed;
-        *dq.grid.mb_ref_concealed_flag.get_mut(mb as usize) = concealed;
-        any_concealed |= concealed;
+        if concealed || any_concealed {
+            *pCtx.bMbRefConcealed = false;
+            record_strip_concealed(
+                dq.grid.mb_ref_concealed_flag.as_mut_slice(),
+                span.start as usize,
+                mb as usize,
+                concealed,
+                &mut any_concealed,
+            );
+        }
         if ret != ERR_NONE {
             ret_out = ret;
             done = true;
@@ -5921,6 +6091,11 @@ fn decode_slice_strip_p1(
             break;
         }
     }
+    if !any_concealed {
+        let written_end = if ret_out != ERR_NONE { mb + 1 } else { mb };
+        dq.grid.mb_ref_concealed_flag.as_mut_slice()[span.start as usize..written_end as usize]
+            .fill(false);
+    }
     dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice += mb - span.start;
     StripDecodeOut {
         end: mb,
@@ -5928,6 +6103,156 @@ fn decode_slice_strip_p1(
         any_concealed,
         done,
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_p_strip_fast(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    slice_refs: &SliceRefs<'_>,
+    strip_start: i32,
+    strip_end: i32,
+    strip_x0: i32,
+    strip_y0: i32,
+    total_rec: i32,
+    skipped_nzc_mbs: &mut Vec<i32>,
+) -> i32 {
+    let r0 = strip_start as usize;
+    let len = (strip_end - strip_start) as usize;
+    if len == 0 {
+        return ERR_NONE;
+    }
+    let sh = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
+    let geom_w = sh.iMbWidth << 4;
+    let geom_h = sh.iMbHeight << 4;
+    let geom = pack_mc_geom(geom_w, geom_h);
+    let ly = strip_y0 << 4;
+    let max_sx = geom_w + 13;
+    let max_sy = geom_h + 13;
+    let ref0_pic = slice_refs.get_other_only(0, LIST_0);
+    let has_idct4 = pCtx.pIdctFourResAddPredFunc.is_some();
+    let has_idct8 = pCtx.pIdctResAddPredFunc8x8.is_some();
+    let mut off = 0usize;
+    while off < len {
+        let mb_xy = r0 + off;
+        let rmb = strip_start + off as i32;
+        let rx = strip_x0 + off as i32;
+        let mb_type = pDec.pMbType.as_slice()[mb_xy];
+        if mb_type == MB_TYPE_SKIP || mb_type == MB_TYPE_16x16 {
+            let cbp = dq.grid.cbp.as_slice()[mb_xy] as u8;
+            let ref_idx = pDec.pRefIndex[LIST_0].as_slice()[mb_xy][0];
+            let mv0 = pDec.pMv[LIST_0].as_slice()[mb_xy][0];
+            let pic = if ref_idx == 0 {
+                ref0_pic
+            } else {
+                slice_refs.get_other_only(ref_idx, LIST_0)
+            };
+            let Some(pic) = pic else {
+                if cbp == 0 {
+                    return finish_strip_recon_err(pCtx, dq, r0, mb_xy, rmb, rx, total_rec);
+                }
+                skipped_nzc_mbs.push(rmb);
+                off += 1;
+                continue;
+            };
+            let lx = rx << 4;
+            if ((mv0[0] | mv0[1]) & 7) == 0 {
+                let sx = lx + (mv0[0] >> 2) as i32;
+                let sy = ly + (mv0[1] >> 2) as i32;
+                if (-30..=max_sy).contains(&sy) && (-30..=max_sx).contains(&sx) {
+                    let mut run = 1usize;
+                    if cbp == 0 {
+                        let mb_types = &pDec.pMbType.as_slice()[mb_xy..r0 + len];
+                        let cbps = &dq.grid.cbp.as_slice()[mb_xy..r0 + len];
+                        let refs = &pDec.pRefIndex[LIST_0].as_slice()[mb_xy..r0 + len];
+                        let mvs = &pDec.pMv[LIST_0].as_slice()[mb_xy..r0 + len];
+                        while run < mb_types.len()
+                            && (mb_types[run] == MB_TYPE_SKIP || mb_types[run] == MB_TYPE_16x16)
+                            && cbps[run] == 0
+                            && refs[run][0] == ref_idx
+                            && mvs[run][0] == mv0
+                            && sx + ((run as i32) << 4) <= max_sx
+                        {
+                            run += 1;
+                        }
+                    }
+                    copy_mb_run_full_pel(
+                        pic,
+                        pDec,
+                        sx as isize,
+                        sy as isize,
+                        lx as isize,
+                        ly as isize,
+                        run,
+                    );
+                    if cbp != 0 {
+                        inter_add_residual(
+                            dq,
+                            pDec,
+                            mb_xy,
+                            rx as isize,
+                            strip_y0 as isize,
+                            cbp,
+                            has_idct4,
+                            has_idct8,
+                        );
+                    }
+                    off += run;
+                    continue;
+                }
+            }
+            base_mc_other::<16, 16>(geom, pic, pDec, lx, ly, mv0);
+            if cbp != 0 {
+                inter_add_residual(
+                    dq,
+                    pDec,
+                    mb_xy,
+                    rx as isize,
+                    strip_y0 as isize,
+                    cbp,
+                    has_idct4,
+                    has_idct8,
+                );
+            }
+        } else if IS_INTER(mb_type) {
+            dq.iMbXyIndex = rmb;
+            dq.iMbX = rx;
+            let cbp = dq.grid.cbp.as_slice()[mb_xy] as u8;
+            let ret = GetInterPred(slice_refs, pDec, dq);
+            if ret != ERR_NONE {
+                if cbp == 0 {
+                    return finish_strip_recon_err(pCtx, dq, r0, mb_xy, rmb, rx, total_rec);
+                }
+                skipped_nzc_mbs.push(rmb);
+            } else if cbp != 0 {
+                inter_add_residual(
+                    dq,
+                    pDec,
+                    mb_xy,
+                    rx as isize,
+                    strip_y0 as isize,
+                    cbp,
+                    has_idct4,
+                    has_idct8,
+                );
+            }
+        } else if mb_type == MB_TYPE_INTRA_PCM {
+        } else if IS_INTRA(mb_type) {
+            dq.iMbXyIndex = rmb;
+            dq.iMbX = rx;
+            WelsMbIntraPredictionConstruction(pCtx, Some(pDec), dq, true);
+        } else {
+            return finish_strip_recon_err(pCtx, dq, r0, mb_xy, rmb, rx, total_rec);
+        }
+        off += 1;
+    }
+    dq.grid.mb_correctly_decoded_flag.as_mut_slice()[r0..r0 + len].fill(true);
+    *pCtx.iTotalNumMbRec = total_rec + len as i32;
+    dq.iMbXyIndex = strip_end - 1;
+    dq.iMbX = strip_x0 + len as i32 - 1;
+    ERR_NONE
 }
 
 #[inline(never)]
@@ -5942,6 +6267,7 @@ fn reconstruct_slice_strip_p2(
     strip_x0: i32,
     strip_y0: i32,
     any_concealed: bool,
+    fresh_decoded: bool,
     total_mb_count: i32,
     skipped_nzc_mbs: &mut Vec<i32>,
 ) -> i32 {
@@ -5949,6 +6275,45 @@ fn reconstruct_slice_strip_p2(
     let mut rx = strip_x0;
     let mut total_rec = *pCtx.iTotalNumMbRec;
     let check_exceed = total_rec.saturating_add(strip_end - strip_start) > total_mb_count;
+    if fresh_decoded && !any_concealed && !check_exceed {
+        if slice_meta.is_p_slice && !dq.bUseWeightPredictionFlag {
+            return reconstruct_p_strip_fast(
+                pCtx,
+                dq,
+                pDec,
+                slice_meta.refs,
+                strip_start,
+                strip_end,
+                strip_x0,
+                strip_y0,
+                total_rec,
+                skipped_nzc_mbs,
+            );
+        }
+        for rmb in strip_start..strip_end {
+            dq.iMbXyIndex = rmb;
+            dq.iMbX = rx;
+            rx += 1;
+            let (ret, skipped_nzc) =
+                wels_target_mb_construction_inner(pCtx, dq, pDec, slice_meta, false);
+            if ret != ERR_NONE {
+                dq.grid.mb_correctly_decoded_flag.as_mut_slice()[strip_start as usize..rmb as usize]
+                    .fill(true);
+                *pCtx.iTotalNumMbRec = total_rec + (rmb - strip_start);
+                return ERR_INFO_MB_RECON_FAIL;
+            }
+            if skipped_nzc {
+                skipped_nzc_mbs.push(rmb);
+            }
+        }
+        if strip_end > strip_start {
+            dq.grid.mb_correctly_decoded_flag.as_mut_slice()
+                [strip_start as usize..strip_end as usize]
+                .fill(true);
+            *pCtx.iTotalNumMbRec = total_rec + (strip_end - strip_start);
+        }
+        return ERR_NONE;
+    }
     for rmb in strip_start..strip_end {
         dq.iMbXyIndex = rmb;
         dq.iMbX = rx;
@@ -5989,6 +6354,51 @@ fn resolve_ref_one_slice(
 }
 
 #[inline(always)]
+fn nonzero_count_luma(nzc: &mut [i8; 24]) {
+    for v in &mut nzc[..16] {
+        *v = (*v as u8).min(1) as i8;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn record_ref_list_and_nzc_row(
+    mb_types: &[u32],
+    ref_indices: &[[i8; 16]],
+    ref_pics: &mut [[Option<crate::decoder::pic_queue::PicId>; 4]],
+    ref_list: &[Option<crate::decoder::pic_queue::PicId>],
+    cbps: &[i8],
+    nzcs: &mut [[i8; 24]],
+    is_p_slice: bool,
+) {
+    for ((((&mb_type, ri), dst), &cbp), nzc) in mb_types
+        .iter()
+        .zip(ref_indices.iter())
+        .zip(ref_pics.iter_mut())
+        .zip(cbps.iter())
+        .zip(nzcs.iter_mut())
+    {
+        if IS_INTRA(mb_type) {
+            *dst = [None; 4];
+        } else {
+            if IS_INTER_16x16(mb_type) || (is_p_slice && (mb_type & MB_TYPE_SKIP) != 0) {
+                *dst = [resolve_ref_one_slice(ref_list, ri[0]); 4];
+            } else {
+                *dst = [
+                    resolve_ref_one_slice(ref_list, ri[0]),
+                    resolve_ref_one_slice(ref_list, ri[2]),
+                    resolve_ref_one_slice(ref_list, ri[8]),
+                    resolve_ref_one_slice(ref_list, ri[10]),
+                ];
+            }
+            if (cbp & 0x0f) != 0 && IS_INTER(mb_type) {
+                nonzero_count_luma(nzc);
+            }
+        }
+    }
+}
+
+#[inline(never)]
 fn record_ref_list_row(
     mb_types: &[u32],
     ref_indices: &[[i8; 16]],
@@ -6053,7 +6463,8 @@ fn finish_slice_pass3(
         let r0 = row_start as usize;
         let r1 = row_end as usize;
 
-        // 1. Batch-record per-8x8 reference pictures for this single row (hot in L1d).
+        // 1 & 2. Batch-record per-8x8 reference pictures and normalize luma `nzc[..16]`
+        // (deblocking strictly reads `nzc[0..16]`, never chroma `16..24`).
         {
             let mb_types = &pDec.pMbType.as_slice()[r0..r1];
             let [rp0_arr, rp1_arr] = &mut pDec.pRefPicture;
@@ -6064,20 +6475,50 @@ fn finish_slice_pass3(
                 }
             } else if is_p_slice {
                 let ri0 = &pDec.pRefIndex[LIST_0].as_slice()[r0..r1];
-                record_ref_list_row(mb_types, ri0, &mut rp0_arr.as_mut_slice()[r0..r1], rl0, true);
+                if !has_skipped {
+                    record_ref_list_and_nzc_row(
+                        mb_types,
+                        ri0,
+                        &mut rp0_arr.as_mut_slice()[r0..r1],
+                        rl0,
+                        &dq.grid.cbp.as_slice()[r0..r1],
+                        &mut dq.grid.nzc.as_mut_slice()[r0..r1],
+                        true,
+                    );
+                } else {
+                    record_ref_list_row(
+                        mb_types,
+                        ri0,
+                        &mut rp0_arr.as_mut_slice()[r0..r1],
+                        rl0,
+                        true,
+                    );
+                }
                 if !list1_already_none {
                     rp1_arr.as_mut_slice()[r0..r1].fill([None; 4]);
                 }
             } else if is_b_slice {
                 let ri0 = &pDec.pRefIndex[LIST_0].as_slice()[r0..r1];
                 let ri1 = &pDec.pRefIndex[LIST_1].as_slice()[r0..r1];
-                record_ref_list_row(
-                    mb_types,
-                    ri0,
-                    &mut rp0_arr.as_mut_slice()[r0..r1],
-                    rl0,
-                    false,
-                );
+                if !has_skipped {
+                    record_ref_list_and_nzc_row(
+                        mb_types,
+                        ri0,
+                        &mut rp0_arr.as_mut_slice()[r0..r1],
+                        rl0,
+                        &dq.grid.cbp.as_slice()[r0..r1],
+                        &mut dq.grid.nzc.as_mut_slice()[r0..r1],
+                        false,
+                    );
+                } else {
+                    record_ref_list_row(
+                        mb_types,
+                        ri0,
+                        &mut rp0_arr.as_mut_slice()[r0..r1],
+                        rl0,
+                        false,
+                    );
+                }
                 record_ref_list_row(
                     mb_types,
                     ri1,
@@ -6088,32 +6529,19 @@ fn finish_slice_pass3(
             }
         }
 
-        // 2. Normalize nonzero_count inline for coded inter macroblocks in this row.
-        if !is_i_slice {
+        if !is_i_slice && has_skipped {
             let mb_types = &pDec.pMbType.as_slice()[r0..r1];
             let cbps = &dq.grid.cbp.as_slice()[r0..r1];
             let nzcs = &mut dq.grid.nzc.as_mut_slice()[r0..r1];
-            if !has_skipped {
-                for ((&mb_type, &cbp), nzc) in mb_types
-                    .iter()
-                    .zip(cbps.iter())
-                    .zip(nzcs.iter_mut())
-                {
-                    if IS_INTER(mb_type) && cbp != 0 {
-                        nonzero_count(nzc);
-                    }
-                }
-            } else {
-                for (off, ((&mb_type, &cbp), nzc)) in mb_types
-                    .iter()
-                    .zip(cbps.iter())
-                    .zip(nzcs.iter_mut())
-                    .enumerate()
-                {
-                    let mb = row_start + off as i32;
-                    if IS_INTER(mb_type) && cbp != 0 && !skipped_nzc_mbs.contains(&mb) {
-                        nonzero_count(nzc);
-                    }
+            for (off, ((&mb_type, &cbp), nzc)) in mb_types
+                .iter()
+                .zip(cbps.iter())
+                .zip(nzcs.iter_mut())
+                .enumerate()
+            {
+                let mb = row_start + off as i32;
+                if IS_INTER(mb_type) && cbp != 0 && !skipped_nzc_mbs.contains(&mb) {
+                    nonzero_count(nzc);
                 }
             }
         }
@@ -6222,6 +6650,8 @@ pub(crate) fn WelsDecodeAndConstructSlice(
     let b_weighted_bipred_idc_is_1 =
         pps_of(&pCtx.sSpsPpsCtx, dq_pps_id).is_some_and(|p| p.uiWeightedBipredIdc == 1);
     let has_active_sps = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).is_some();
+    let active_sps_mb_num =
+        active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| (s.iMbWidth * s.iMbHeight) as usize);
     let active_sps_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.iSpsId);
     let active_pps_id = active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).map(|p| p.iPpsId);
     let quality_id = dq.sLayerInfo.sNalHeaderExt.uiQualityId;
@@ -6359,6 +6789,8 @@ pub(crate) fn WelsDecodeAndConstructSlice(
         i32::MAX
     };
     let fresh_pic = first_mb == 0 && *pCtx.iTotalNumMbRec == 0;
+    let fresh_decoded =
+        fresh_pic && active_sps_mb_num.is_some_and(|n| n >= total_mb_count as usize);
     let mut filter = SDeblockingFilter::default();
     filter.eSliceType = slice_type as i32;
     filter.iSliceAlphaC0Offset = alpha_off;
@@ -6419,6 +6851,7 @@ pub(crate) fn WelsDecodeAndConstructSlice(
             strip_x0,
             strip_y0,
             p1.any_concealed,
+            fresh_decoded,
             total_mb_count,
             &mut skipped_nzc_mbs,
         );
