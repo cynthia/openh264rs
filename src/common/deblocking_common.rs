@@ -206,6 +206,7 @@ pub fn deblock_luma_lt4(
 /// Directional horizontal luma bS < 4 filter taking `tc_w` packed in native byte order
 /// (caller guarantees `alpha > 0 && beta > 0` and at least one non-negative lane).
 #[inline(always)]
+#[allow(dead_code)]
 pub fn deblock_luma_lt4_h_packed(
     pix: &mut PlaneCursorMut<'_>,
     stride: isize,
@@ -220,6 +221,7 @@ pub fn deblock_luma_lt4_h_packed(
 
 /// Directional vertical luma bS < 4 filter taking `tc_w` packed in native byte order.
 #[inline(always)]
+#[allow(dead_code)]
 pub fn deblock_luma_lt4_v_packed(
     pix: &mut PlaneCursorMut<'_>,
     stride: isize,
@@ -233,6 +235,38 @@ pub fn deblock_luma_lt4_v_packed(
 }
 
 /// Directional horizontal luma bS == 4 filter (caller guarantees `alpha > 0 && beta > 0`).
+/// Directional bS < 4 filter taking packed `ab_tbl = [tc0..3, alpha - 1, beta - 1, 0, 0]`
+/// and packed `bs_w` (each lane in `0..=3`); `tc0` lookup runs via `vpshufb` inside AVX2.
+#[inline(always)]
+pub fn deblock_luma_lt4_h_bs_packed(pix: &mut PlaneCursorMut<'_>, ab_tbl: u64, bs_w: u32) {
+    kernels::deblock::deblock_luma_lt4_h_bs(pix, ab_tbl, bs_w);
+}
+
+#[inline(always)]
+pub fn deblock_luma_lt4_v_bs_packed(pix: &mut PlaneCursorMut<'_>, ab_tbl: u64, bs_w: u32) {
+    kernels::deblock::deblock_luma_lt4_v_bs(pix, ab_tbl, bs_w);
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_h_bs_packed(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    ab_tbl: u64,
+    bs_w: u32,
+) {
+    kernels::deblock::deblock_chroma_lt4_h_bs(cb, cr, ab_tbl, bs_w);
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_v_bs_packed(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    ab_tbl: u64,
+    bs_w: u32,
+) {
+    kernels::deblock::deblock_chroma_lt4_v_bs(cb, cr, ab_tbl, bs_w);
+}
+
 #[inline(always)]
 pub fn deblock_luma_eq4_h_fast(pix: &mut PlaneCursorMut<'_>, stride: isize, alpha: i32, beta: i32) {
     debug_assert_eq!(stride, pix.stride() as isize);
@@ -250,6 +284,7 @@ pub fn deblock_luma_eq4_v_fast(pix: &mut PlaneCursorMut<'_>, stride: isize, alph
 
 /// Directional horizontal chroma bS < 4 filter taking `tc_w` packed in native byte order.
 #[inline(always)]
+#[allow(dead_code)]
 pub fn deblock_chroma_lt4_h_packed(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,
@@ -266,6 +301,7 @@ pub fn deblock_chroma_lt4_h_packed(
 
 /// Directional vertical chroma bS < 4 filter taking `tc_w` packed in native byte order.
 #[inline(always)]
+#[allow(dead_code)]
 pub fn deblock_chroma_lt4_v_packed(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,

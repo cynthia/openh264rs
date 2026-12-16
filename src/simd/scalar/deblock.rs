@@ -75,6 +75,53 @@ pub fn deblock_luma_lt4_v_u32(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i3
 }
 
 #[inline(always)]
+fn unpack_ab_bs(ab_tbl: u64, bs_w: u32) -> (i32, i32, u32) {
+    let b = ab_tbl.to_ne_bytes();
+    let s = bs_w.to_ne_bytes();
+    let tc = u32::from_ne_bytes([
+        b[(s[0] & 3) as usize],
+        b[(s[1] & 3) as usize],
+        b[(s[2] & 3) as usize],
+        b[(s[3] & 3) as usize],
+    ]);
+    (b[4] as i32 + 1, b[5] as i32 + 1, tc)
+}
+
+#[inline(always)]
+pub fn deblock_luma_lt4_h_bs(pix: &mut PlaneCursorMut<'_>, ab_tbl: u64, bs_w: u32) {
+    let (a, b, tc) = unpack_ab_bs(ab_tbl, bs_w);
+    deblock_luma_lt4_h_u32(pix, a, b, tc);
+}
+
+#[inline(always)]
+pub fn deblock_luma_lt4_v_bs(pix: &mut PlaneCursorMut<'_>, ab_tbl: u64, bs_w: u32) {
+    let (a, b, tc) = unpack_ab_bs(ab_tbl, bs_w);
+    deblock_luma_lt4_v_u32(pix, a, b, tc);
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_h_bs(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    ab_tbl: u64,
+    bs_w: u32,
+) {
+    let (a, b, tc) = unpack_ab_bs(ab_tbl, bs_w);
+    deblock_chroma_lt4_h_u32(cb, cr, a, b, tc);
+}
+
+#[inline(always)]
+pub fn deblock_chroma_lt4_v_bs(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    ab_tbl: u64,
+    bs_w: u32,
+) {
+    let (a, b, tc) = unpack_ab_bs(ab_tbl, bs_w);
+    deblock_chroma_lt4_v_u32(cb, cr, a, b, tc);
+}
+
+#[inline(always)]
 pub fn deblock_luma_eq4_h_fast(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
     let s = pix.stride() as isize;
     deblock_luma_eq4_scalar(pix, s, 1, alpha, beta)

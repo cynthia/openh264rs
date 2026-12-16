@@ -213,15 +213,69 @@ fn slice_pair_lt<T>(s: &[T], lo: usize, hi: usize) -> (&T, &T) {
     (&p[lo], &p[hi])
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < g_kiTc0Table.len() {
+        let r = g_kiTc0Table[i];
+        assert!(
+            r[0] == -1
+                && r[1] >= 0
+                && r[1] <= 126
+                && r[2] >= 0
+                && r[2] <= 126
+                && r[3] >= 0
+                && r[3] <= 126
+        );
+        let a = g_kuiAlphaTable[i];
+        let b = g_kiBetaTable[i];
+        assert!((a == 0 || a >= 2) && (b == 0 || b >= 2));
+        i += 1;
+    }
+};
+
+#[cfg(target_endian = "little")]
 #[inline(always)]
-fn tc0_pack_tbl(tbl: &[i8; 4], bs_w: u32, bChroma: i8) -> u32 {
-    let b = bs_w.to_ne_bytes();
-    pack_bs4(
-        tbl[(b[0] & 3) as usize].wrapping_add(bChroma) as u8,
-        tbl[(b[1] & 3) as usize].wrapping_add(bChroma) as u8,
-        tbl[(b[2] & 3) as usize].wrapping_add(bChroma) as u8,
-        tbl[(b[3] & 3) as usize].wrapping_add(bChroma) as u8,
-    )
+fn luma_pack_to_chroma(lp: u64) -> u64 {
+    if lp == 0 {
+        0
+    } else {
+        (lp & !0xFF) + 0x0101_0100
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline(always)]
+fn luma_pack_to_chroma(lp: u64) -> u64 {
+    if lp == 0 {
+        return 0;
+    }
+    let mut b = lp.to_ne_bytes();
+    b[0] = b[0].wrapping_add(1);
+    b[1] = b[1].wrapping_add(1);
+    b[2] = b[2].wrapping_add(1);
+    b[3] = b[3].wrapping_add(1);
+    u64::from_ne_bytes(b)
+}
+
+#[inline(always)]
+fn pack_qp_luma(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    let idx_a = qp + alpha_off;
+    let a = alpha_table(idx_a);
+    let b = beta_table(qp + beta_off);
+    if a == 0 || b <= 0 {
+        return 0;
+    }
+    let t = tc0_table(idx_a);
+    u64::from_ne_bytes([
+        t[0] as u8,
+        t[1] as u8,
+        t[2] as u8,
+        t[3] as u8,
+        a - 1,
+        (b - 1) as u8,
+        0,
+        0,
+    ])
 }
 
 #[cfg(test)]
@@ -1119,9 +1173,13 @@ fn resolve_ref_one(ref_list: &[Option<PicId>; MAX_DPB_COUNT], idx: i8) -> Option
 }
 
 #[inline(never)]
-fn alpha_beta_from_qp_ool(iQp: i32, iAlphaOffset: i32, iBetaOffset: i32) -> (i32, i32, i32) {
-    let idx_a = iQp + iAlphaOffset;
-    (idx_a, alpha_table(idx_a) as i32, beta_table(iQp + iBetaOffset) as i32)
+fn pack_qp_luma_ool(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    pack_qp_luma(qp, alpha_off, beta_off)
+}
+
+#[inline(never)]
+fn pack_qp_chroma_ool(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    luma_pack_to_chroma(pack_qp_luma(qp, alpha_off, beta_off))
 }
 
 #[inline(never)]
@@ -1157,12 +1215,9 @@ fn deblocking_inter_chunk_u32(
 
     let mut prev_off = 0usize;
     let mut cached_luma_qp = i32::MIN;
-    let (mut cur_alpha, mut cur_beta) = (0i32, 0i32);
-    let mut cur_luma_tbl = tc0_table(0);
-    let mut luma_inner_active = false;
+    let mut cur_lp = 0u64;
     let mut cached_cqp = i32::MIN;
-    let (mut cur_c_alpha, mut cur_c_beta) = (0i32, 0i32);
-    let mut cur_chroma_tbl = cur_luma_tbl;
+    let mut cur_cp = 0u64;
     let mut last_luma_qp = 0i8;
     let mut last_cqp = [0i8; 2];
 
@@ -1187,17 +1242,7 @@ fn deblocking_inter_chunk_u32(
 
         if iCurLumaQp != cached_luma_qp {
             cached_luma_qp = iCurLumaQp;
-            let mut cur_index_a = 0i32;
-            GET_ALPHA_BETA_FROM_QP(
-                iCurLumaQp,
-                alpha_off,
-                beta_off,
-                &mut cur_index_a,
-                &mut cur_alpha,
-                &mut cur_beta,
-            );
-            luma_inner_active = cur_alpha > 0 && cur_beta > 0;
-            cur_luma_tbl = tc0_table(cur_index_a);
+            cur_lp = pack_qp_luma(iCurLumaQp, alpha_off, beta_off);
         }
 
         let same_cur_cqp = pCurChromaQp[0] == pCurChromaQp[1];
@@ -1205,22 +1250,11 @@ fn deblocking_inter_chunk_u32(
             let cq0 = pCurChromaQp[0] as i32;
             if cq0 != cached_cqp {
                 cached_cqp = cq0;
-                if cq0 == iCurLumaQp {
-                    cur_c_alpha = cur_alpha;
-                    cur_c_beta = cur_beta;
-                    cur_chroma_tbl = cur_luma_tbl;
+                cur_cp = if cq0 == iCurLumaQp {
+                    luma_pack_to_chroma(cur_lp)
                 } else {
-                    let mut cur_c_index_a = 0i32;
-                    GET_ALPHA_BETA_FROM_QP(
-                        cq0,
-                        alpha_off,
-                        beta_off,
-                        &mut cur_c_index_a,
-                        &mut cur_c_alpha,
-                        &mut cur_c_beta,
-                    );
-                    cur_chroma_tbl = tc0_table(cur_c_index_a);
-                }
+                    pack_qp_chroma_ool(cq0, alpha_off, beta_off)
+                };
             }
         }
 
@@ -1235,49 +1269,40 @@ fn deblocking_inter_chunk_u32(
             ];
             if bs_v0.to_ne_bytes()[0] == 0x04 {
                 filtering_edge_inter_margin_eq4(
-                    pFilter,
-                    left_luma_qp,
-                    cqp,
-                    &mut curY,
-                    &mut curCb,
-                    &mut curCr,
-                    iLineSize,
-                    iLineSizeUV,
-                    false,
+                    pFilter, left_luma_qp, cqp, &mut curY, &mut curCb, &mut curCr, iLineSize,
+                    iLineSizeUV, false,
                 );
             } else {
-                let (tbl, a, b) = if left_luma_qp == iCurLumaQp {
-                    (cur_luma_tbl, cur_alpha, cur_beta)
+                let lp = if left_luma_qp == iCurLumaQp {
+                    cur_lp
                 } else {
-                    let (ia, al, be) = alpha_beta_from_qp_ool(left_luma_qp, alpha_off, beta_off);
-                    (tc0_table(ia), al, be)
+                    pack_qp_luma_ool(left_luma_qp, alpha_off, beta_off)
                 };
-                if a > 0 && b > 0 {
-                    let tc_w = tc0_pack_tbl(tbl, bs_v0, 0);
-                    deblock_luma_lt4_v_packed(&mut curY, iLineSize as isize, a, b, tc_w);
+                if lp != 0 {
+                    deblock_luma_lt4_v_bs_packed(&mut curY, lp, bs_v0);
                 }
                 if cqp[0] == cqp[1] {
-                    let (tbl, a, b) = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
-                        (cur_chroma_tbl, cur_c_alpha, cur_c_beta)
+                    let cp = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
+                        cur_cp
                     } else {
-                        let (ia, al, be) = alpha_beta_from_qp_ool(cqp[0] as i32, alpha_off, beta_off);
-                        (tc0_table(ia), al, be)
+                        pack_qp_chroma_ool(cqp[0] as i32, alpha_off, beta_off)
                     };
-                    if a > 0 && b > 0 {
-                        let tc_w = tc0_pack_tbl(tbl, bs_v0, 1);
-                        deblock_chroma_lt4_v_packed(&mut curCb, &mut curCr, iLineSizeUV as isize, a, b, tc_w);
+                    if cp != 0 {
+                        deblock_chroma_lt4_v_bs_packed(&mut curCb, &mut curCr, cp, bs_v0);
                     }
                 } else {
-                    filtering_edge_chroma_split_lt4(cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_v0, false);
+                    filtering_edge_chroma_split_lt4(
+                        cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_v0,
+                        false,
+                    );
                 }
             }
         }
 
         let h0_eq4 = bs_h0.to_ne_bytes()[0] == 0x04;
 
-        if bs_inner_v != 0 && luma_inner_active && bs_v1 != 0 {
-            let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_v1, 0);
-            curY.with_offset(4, 0, |c| deblock_luma_lt4_v_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+        if bs_inner_v != 0 && cur_lp != 0 && bs_v1 != 0 {
+            curY.with_offset(4, 0, |c| deblock_luma_lt4_v_bs_packed(c, cur_lp, bs_v1));
         }
 
         // Interleave independent chroma edges (preserving cv0 -> cv2 -> ch0 -> ch2) between
@@ -1286,76 +1311,57 @@ fn deblocking_inter_chunk_u32(
             curCb.with_offset(4, 0, |cb| {
                 curCr.with_offset(4, 0, |cr| {
                     if same_cur_cqp {
-                        if cur_c_alpha > 0 && cur_c_beta > 0 {
-                            let tc_w = tc0_pack_tbl(cur_chroma_tbl, bs_v2, 1);
-                            deblock_chroma_lt4_v_packed(cb, cr, iLineSizeUV as isize, cur_c_alpha, cur_c_beta, tc_w);
+                        if cur_cp != 0 {
+                            deblock_chroma_lt4_v_bs_packed(cb, cr, cur_cp, bs_v2);
                         }
                     } else {
                         filtering_edge_chroma_split_lt4(
-                            pCurChromaQp,
-                            alpha_off,
-                            beta_off,
-                            cb,
-                            cr,
-                            iLineSizeUV,
-                            bs_v2,
-                            false,
+                            pCurChromaQp, alpha_off, beta_off, cb, cr, iLineSizeUV, bs_v2, false,
                         );
                     }
                 });
             });
-            if luma_inner_active {
-                let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_v2, 0);
-                curY.with_offset(8, 0, |c| deblock_luma_lt4_v_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+            if cur_lp != 0 {
+                curY.with_offset(8, 0, |c| deblock_luma_lt4_v_bs_packed(c, cur_lp, bs_v2));
             }
         }
 
         if bs_h0 != 0 && !h0_eq4 {
-            let top_xy = mb_xy - mb_w;
-            let top_cq = chroma_qps[top_xy];
+            let top_cq = chroma_qps[mb_xy - mb_w];
             let cqp = [
                 ((pCurChromaQp[0] as i32 + top_cq[0] as i32 + 1) >> 1) as i8,
                 ((pCurChromaQp[1] as i32 + top_cq[1] as i32 + 1) >> 1) as i8,
             ];
             if cqp[0] == cqp[1] {
-                let (tbl, a, b) = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
-                    (cur_chroma_tbl, cur_c_alpha, cur_c_beta)
+                let cp = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
+                    cur_cp
                 } else {
-                    let (ia, al, be) = alpha_beta_from_qp_ool(cqp[0] as i32, alpha_off, beta_off);
-                    (tc0_table(ia), al, be)
+                    pack_qp_chroma_ool(cqp[0] as i32, alpha_off, beta_off)
                 };
-                if a > 0 && b > 0 {
-                    let tc_w = tc0_pack_tbl(tbl, bs_h0, 1);
-                    deblock_chroma_lt4_h_packed(&mut curCb, &mut curCr, iLineSizeUV as isize, a, b, tc_w);
+                if cp != 0 {
+                    deblock_chroma_lt4_h_bs_packed(&mut curCb, &mut curCr, cp, bs_h0);
                 }
             } else {
-                filtering_edge_chroma_split_lt4(cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_h0, true);
+                filtering_edge_chroma_split_lt4(
+                    cqp, alpha_off, beta_off, &mut curCb, &mut curCr, iLineSizeUV, bs_h0, true,
+                );
             }
         }
 
-        if bs_inner_v != 0 && luma_inner_active && bs_v3 != 0 {
-            let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_v3, 0);
-            curY.with_offset(12, 0, |c| deblock_luma_lt4_v_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+        if bs_inner_v != 0 && cur_lp != 0 && bs_v3 != 0 {
+            curY.with_offset(12, 0, |c| deblock_luma_lt4_v_bs_packed(c, cur_lp, bs_v3));
         }
 
         if bs_h2 != 0 && !h0_eq4 {
             curCb.with_offset(0, 4, |cb| {
                 curCr.with_offset(0, 4, |cr| {
                     if same_cur_cqp {
-                        if cur_c_alpha > 0 && cur_c_beta > 0 {
-                            let tc_w = tc0_pack_tbl(cur_chroma_tbl, bs_h2, 1);
-                            deblock_chroma_lt4_h_packed(cb, cr, iLineSizeUV as isize, cur_c_alpha, cur_c_beta, tc_w);
+                        if cur_cp != 0 {
+                            deblock_chroma_lt4_h_bs_packed(cb, cr, cur_cp, bs_h2);
                         }
                     } else {
                         filtering_edge_chroma_split_lt4(
-                            pCurChromaQp,
-                            alpha_off,
-                            beta_off,
-                            cb,
-                            cr,
-                            iLineSizeUV,
-                            bs_h2,
-                            true,
+                            pCurChromaQp, alpha_off, beta_off, cb, cr, iLineSizeUV, bs_h2, true,
                         );
                     }
                 });
@@ -1373,58 +1379,40 @@ fn deblocking_inter_chunk_u32(
                     ((pCurChromaQp[1] as i32 + top_cq[1] as i32 + 1) >> 1) as i8,
                 ];
                 filtering_edge_inter_margin_eq4(
-                    pFilter,
-                    top_luma_qp,
-                    cqp,
-                    &mut curY,
-                    &mut curCb,
-                    &mut curCr,
-                    iLineSize,
-                    iLineSizeUV,
-                    true,
+                    pFilter, top_luma_qp, cqp, &mut curY, &mut curCb, &mut curCr, iLineSize,
+                    iLineSizeUV, true,
                 );
                 if bs_h2 != 0 {
                     curCb.with_offset(0, 4, |cb| {
                         curCr.with_offset(0, 4, |cr| {
                             filtering_edge_chroma_split_lt4(
-                                pCurChromaQp,
-                                alpha_off,
-                                beta_off,
-                                cb,
-                                cr,
-                                iLineSizeUV,
-                                bs_h2,
+                                pCurChromaQp, alpha_off, beta_off, cb, cr, iLineSizeUV, bs_h2,
                                 true,
                             );
                         });
                     });
                 }
             } else {
-                let (tbl, a, b) = if top_luma_qp == iCurLumaQp {
-                    (cur_luma_tbl, cur_alpha, cur_beta)
+                let lp = if top_luma_qp == iCurLumaQp {
+                    cur_lp
                 } else {
-                    let (ia, al, be) = alpha_beta_from_qp_ool(top_luma_qp, alpha_off, beta_off);
-                    (tc0_table(ia), al, be)
+                    pack_qp_luma_ool(top_luma_qp, alpha_off, beta_off)
                 };
-                if a > 0 && b > 0 {
-                    let tc_w = tc0_pack_tbl(tbl, bs_h0, 0);
-                    deblock_luma_lt4_h_packed(&mut curY, iLineSize as isize, a, b, tc_w);
+                if lp != 0 {
+                    deblock_luma_lt4_h_bs_packed(&mut curY, lp, bs_h0);
                 }
             }
         }
 
-        if bs_inner_h != 0 && luma_inner_active {
+        if bs_inner_h != 0 && cur_lp != 0 {
             if bs_h1 != 0 {
-                let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_h1, 0);
-                curY.with_offset(0, 4, |c| deblock_luma_lt4_h_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+                curY.with_offset(0, 4, |c| deblock_luma_lt4_h_bs_packed(c, cur_lp, bs_h1));
             }
             if bs_h2 != 0 {
-                let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_h2, 0);
-                curY.with_offset(0, 8, |c| deblock_luma_lt4_h_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+                curY.with_offset(0, 8, |c| deblock_luma_lt4_h_bs_packed(c, cur_lp, bs_h2));
             }
             if bs_h3 != 0 {
-                let tc_w = tc0_pack_tbl(cur_luma_tbl, bs_h3, 0);
-                curY.with_offset(0, 12, |c| deblock_luma_lt4_h_packed(c, iLineSize as isize, cur_alpha, cur_beta, tc_w));
+                curY.with_offset(0, 12, |c| deblock_luma_lt4_h_bs_packed(c, cur_lp, bs_h3));
             }
         }
     }
@@ -1463,89 +1451,37 @@ pub fn FilteringEdgeLumaHV(
     }
 
     pFilter.iLumaQP = iCurQp as i8;
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
-
-    GET_ALPHA_BETA_FROM_QP(
-        pFilter.iLumaQP as i32,
+    let lp = pack_qp_luma(
+        iCurQp,
         pFilter.iSliceAlphaC0Offset as i32,
         pFilter.iSliceBetaOffset as i32,
-        &mut iIndexA,
-        &mut iAlpha,
-        &mut iBeta,
     );
-
     let is_8x8 = pCurDqLayer.grid.transform_size8x8_flag.as_slice()[mb_xy];
-
-    let mut tc_w = 0u32;
-
-    if iAlpha > 0 && iBeta > 0 {
-        tc_w = (tc0_table(iIndexA)[3] as u8 as u32).wrapping_mul(0x0101_0101);
-
+    if lp != 0 {
         if !is_8x8 {
-            deblock_luma_lt4_v_packed(
-                &mut curY.reborrow(4, 0),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
-            );
+            deblock_luma_lt4_v_bs_packed(&mut curY.reborrow(4, 0), lp, 0x0303_0303);
         }
-
-        deblock_luma_lt4_v_packed(
-            &mut curY.reborrow(8, 0),
-            iLineSize as isize,
-            iAlpha,
-            iBeta,
-            tc_w,
-        );
-
+        deblock_luma_lt4_v_bs_packed(&mut curY.reborrow(8, 0), lp, 0x0303_0303);
         if !is_8x8 {
-            deblock_luma_lt4_v_packed(
-                &mut curY.reborrow(12, 0),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
-            );
+            deblock_luma_lt4_v_bs_packed(&mut curY.reborrow(12, 0), lp, 0x0303_0303);
         }
     }
 
     // Luma H
     if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
-        pFilter.iLumaQP = ((iCurQp + luma_qps[(iMbXyIndex - iMbWidth) as usize] as i32 + 1) >> 1) as i8;
+        pFilter.iLumaQP =
+            ((iCurQp + luma_qps[(iMbXyIndex - iMbWidth) as usize] as i32 + 1) >> 1) as i8;
         FilteringEdgeLumaIntraH(pFilter, &mut curY, iLineSize);
     }
 
     pFilter.iLumaQP = iCurQp as i8;
-    if iAlpha > 0 && iBeta > 0 {
+    if lp != 0 {
         if !is_8x8 {
-            deblock_luma_lt4_h_packed(
-                &mut curY.reborrow(0, 4),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
-            );
+            deblock_luma_lt4_h_bs_packed(&mut curY.reborrow(0, 4), lp, 0x0303_0303);
         }
-
-        deblock_luma_lt4_h_packed(
-            &mut curY.reborrow(0, 8),
-            iLineSize as isize,
-            iAlpha,
-            iBeta,
-            tc_w,
-        );
-
+        deblock_luma_lt4_h_bs_packed(&mut curY.reborrow(0, 8), lp, 0x0303_0303);
         if !is_8x8 {
-            deblock_luma_lt4_h_packed(
-                &mut curY.reborrow(0, 12),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
-            );
+            deblock_luma_lt4_h_bs_packed(&mut curY.reborrow(0, 12), lp, 0x0303_0303);
         }
     }
 }
@@ -1582,33 +1518,22 @@ pub fn FilteringEdgeChromaHV(
 
     pFilter.iChromaQP = pCurQp;
 
-    let mut iIndexA = 0i32;
-    let mut iAlpha = 0i32;
-    let mut iBeta = 0i32;
     let same_qp = pCurQp[0] == pCurQp[1];
     let alpha_off = pFilter.iSliceAlphaC0Offset as i32;
     let beta_off = pFilter.iSliceBetaOffset as i32;
-
-    let mut tc_w = 0u32;
+    let cp = if same_qp {
+        luma_pack_to_chroma(pack_qp_luma(pCurQp[0] as i32, alpha_off, beta_off))
+    } else {
+        0
+    };
 
     if same_qp {
-        GET_ALPHA_BETA_FROM_QP(
-            pCurQp[0] as i32,
-            alpha_off,
-            beta_off,
-            &mut iIndexA,
-            &mut iAlpha,
-            &mut iBeta,
-        );
-        if iAlpha > 0 && iBeta > 0 {
-            tc_w = ((tc0_table(iIndexA)[3] + 1) as u8 as u32).wrapping_mul(0x0101_0101);
-            deblock_chroma_lt4_v_packed(
+        if cp != 0 {
+            deblock_chroma_lt4_v_bs_packed(
                 &mut curCb.reborrow(4, 0),
                 &mut curCr.reborrow(4, 0),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
+                cp,
+                0x0303_0303,
             );
         }
     } else {
@@ -1636,14 +1561,12 @@ pub fn FilteringEdgeChromaHV(
     pFilter.iChromaQP = pCurQp;
 
     if same_qp {
-        if iAlpha > 0 && iBeta > 0 {
-            deblock_chroma_lt4_h_packed(
+        if cp != 0 {
+            deblock_chroma_lt4_h_bs_packed(
                 &mut curCb.reborrow(0, 4),
                 &mut curCr.reborrow(0, 4),
-                iLineSize as isize,
-                iAlpha,
-                iBeta,
-                tc_w,
+                cp,
+                0x0303_0303,
             );
         }
     } else {
@@ -2628,6 +2551,47 @@ mod tests {
                     pic_bat.plane(p).row(r, 0, w),
                     "plane={p} row={r}",
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_qp_luma_and_chroma_match_tables() {
+        assert_eq!(luma_pack_to_chroma(0), 0);
+        for qp in -20..=70 {
+            for alpha_off in (-12..=12).step_by(2) {
+                for beta_off in (-12..=12).step_by(2) {
+                    let idx_a = qp + alpha_off;
+                    let a = alpha_table(idx_a);
+                    let b = beta_table(qp + beta_off);
+                    let lp = pack_qp_luma(qp, alpha_off, beta_off);
+                    assert_eq!(lp, pack_qp_luma_ool(qp, alpha_off, beta_off));
+                    let cp = luma_pack_to_chroma(lp);
+                    assert_eq!(cp, pack_qp_chroma_ool(qp, alpha_off, beta_off));
+                    if a == 0 || b <= 0 {
+                        assert_eq!(lp, 0);
+                        assert_eq!(cp, 0);
+                    } else {
+                        let t = tc0_table(idx_a);
+                        assert_eq!(
+                            lp.to_ne_bytes(),
+                            [t[0] as u8, t[1] as u8, t[2] as u8, t[3] as u8, a - 1, (b - 1) as u8, 0, 0],
+                        );
+                        assert_eq!(
+                            cp.to_ne_bytes(),
+                            [
+                                t[0].wrapping_add(1) as u8,
+                                t[1].wrapping_add(1) as u8,
+                                t[2].wrapping_add(1) as u8,
+                                t[3].wrapping_add(1) as u8,
+                                a - 1,
+                                (b - 1) as u8,
+                                0,
+                                0,
+                            ],
+                        );
+                    }
+                }
             }
         }
     }
