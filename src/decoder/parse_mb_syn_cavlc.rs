@@ -361,6 +361,7 @@ pub fn InitVlcTable(pVlcTable: &mut SVlcTable) {
 }
 
 // Forward definitions of the decoder ABI structs
+use crate::common::macros::WelsMedian;
 use crate::decoder::decoder_context::{PicRefs, SliceCtx};
 pub use crate::decoder::picture::SPicture;
 
@@ -1248,6 +1249,300 @@ pub fn WelsFillCacheInter(
 
     WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(dq));
     fill_cache_inter_slow(pNeighAvail, iMvArray, iRefIdxArray, dq, pDec, listCount);
+}
+
+#[cold]
+#[inline(never)]
+fn handle_invalid_ref_idx_cavlc<const CHECK_NULL_AFTER_EC: bool>(
+    pCtx: &mut SliceCtx<'_>,
+    list: usize,
+    iref: &mut i8,
+) -> i32 {
+    *pCtx.bMbRefConcealed = true;
+    if pCtx.bEcActive {
+        *iref = 0;
+        *pCtx.iErrorCode |= dsBitstreamError;
+        if CHECK_NULL_AFTER_EC && pCtx.sRefPic.pRefList[list][0].is_none() {
+            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
+        }
+        ERR_NONE
+    } else {
+        GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX)
+    }
+}
+
+#[inline(always)]
+fn note_ref_concealed_cavlc(
+    pCtx: &mut SliceCtx<'_>,
+    pDec: &SPicture,
+    pRefs: PicRefs<'_>,
+    list: usize,
+    iref: i8,
+    b_is_pending: bool,
+) {
+    let p = pRefs
+        .resolve(pCtx.ref_id(list, iref as usize), Some(pDec))
+        .map(|p| p.bIsComplete);
+    *pCtx.bMbRefConcealed =
+        pCtx.bRPLRError || *pCtx.bMbRefConcealed || !p.is_some_and(|c| c || b_is_pending);
+}
+
+#[cold]
+#[inline(never)]
+fn load_neigh_16x16_cavlc_slow(
+    na: &SWelsNeighAvail,
+    refs: &[[i8; 16]],
+    mvs: &[[[i16; 2]; 16]],
+    mb_xy: usize,
+    mb_w: usize,
+) -> (i8, [i16; 2], i8, [i16; 2], i8, [i16; 2]) {
+    let refs = &refs[..mb_xy];
+    let mvs = &mvs[..mb_xy];
+    let (ref_a, mv_a) = if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
+        let lx = mb_xy - 1;
+        (refs[lx][3], mvs[lx][3])
+    } else {
+        let r = if na.iLeftAvail == 0 {
+            REF_NOT_AVAIL
+        } else {
+            REF_NOT_IN_LIST
+        };
+        (r, [0, 0])
+    };
+    let (ref_b, mv_b) = if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
+        let tx = mb_xy - mb_w;
+        (refs[tx][12], mvs[tx][12])
+    } else {
+        let r = if na.iTopAvail == 0 {
+            REF_NOT_AVAIL
+        } else {
+            REF_NOT_IN_LIST
+        };
+        (r, [0, 0])
+    };
+    let (mut ref_d, mut mv_d) = if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
+        let rtx = mb_xy + 1 - mb_w;
+        (refs[rtx][12], mvs[rtx][12])
+    } else {
+        let r = if na.iRightTopAvail == 0 {
+            REF_NOT_AVAIL
+        } else {
+            REF_NOT_IN_LIST
+        };
+        (r, [0, 0])
+    };
+    if ref_d == REF_NOT_AVAIL {
+        if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
+            let ltx = mb_xy - 1 - mb_w;
+            ref_d = refs[ltx][15];
+            mv_d = mvs[ltx][15];
+        } else if na.iLeftTopAvail != 0 {
+            ref_d = REF_NOT_IN_LIST;
+            mv_d = [0, 0];
+        }
+    }
+    (ref_a, mv_a, ref_b, mv_b, ref_d, mv_d)
+}
+
+#[inline(always)]
+fn pred_mv_16x16_cavlc(
+    na: &SWelsNeighAvail,
+    refs: &[[i8; 16]],
+    mvs: &[[[i16; 2]; 16]],
+    mb_xy: usize,
+    mb_w: usize,
+    iref: i8,
+) -> [i16; 2] {
+    let (ref_a, mv_a, ref_b, mv_b, ref_d, mv_d) = if na.iLeftAvail != 0
+        && na.iTopAvail != 0
+        && na.iRightTopAvail != 0
+        && IS_INTER(na.iLeftType)
+        && IS_INTER(na.iTopType)
+        && IS_INTER(na.iRightTopType)
+        && mb_w >= 2
+        && mb_xy >= mb_w
+        && mb_xy <= refs.len()
+        && mb_xy <= mvs.len()
+    {
+        let refs_p = &refs[..mb_xy];
+        let mvs_p = &mvs[..mb_xy];
+        let left = mb_xy - 1;
+        let top = mb_xy - mb_w;
+        let rt = top + 1;
+        let rd = refs_p[rt][12];
+        if rd != REF_NOT_AVAIL {
+            (
+                refs_p[left][3],
+                mvs_p[left][3],
+                refs_p[top][12],
+                mvs_p[top][12],
+                rd,
+                mvs_p[rt][12],
+            )
+        } else {
+            load_neigh_16x16_cavlc_slow(na, refs, mvs, mb_xy, mb_w)
+        }
+    } else {
+        load_neigh_16x16_cavlc_slow(na, refs, mvs, mb_xy, mb_w)
+    };
+    if ref_b == REF_NOT_AVAIL && ref_d == REF_NOT_AVAIL && ref_a >= REF_NOT_IN_LIST {
+        return mv_a;
+    }
+    let matches = (iref == ref_a) as u32 + (iref == ref_b) as u32 + (iref == ref_d) as u32;
+    if matches == 1 {
+        if iref == ref_a {
+            mv_a
+        } else if iref == ref_b {
+            mv_b
+        } else {
+            mv_d
+        }
+    } else {
+        [
+            WelsMedian(mv_a[0], mv_b[0], mv_d[0]),
+            WelsMedian(mv_a[1], mv_b[1], mv_d[1]),
+        ]
+    }
+}
+
+/// Direct zero-cache fast path for CAVLC `P_L0_16x16` when SVC motion-prediction
+/// flags are off. Preserves `ParseInterInfo`'s exact `ref_idx` validation
+/// (including not returning early on `ppRefPic[0].is_none()` under EC).
+#[inline(never)]
+pub(crate) fn parse_inter_p_16x16_cavlc(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    na: &SWelsNeighAvail,
+    buf: &[u8],
+    pBs: &mut BsCursor,
+) -> i32 {
+    let ref_count0 = dq
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .uiRefCount[LIST_0];
+    let mb_xy = dq.iMbXyIndex as usize;
+    let mb_w = dq.iMbWidth as usize;
+    let mut ui_code = 0u32;
+    let ret = BsGetTe0(buf, pBs, ref_count0, &mut ui_code);
+    if ret != 0 {
+        return ret;
+    }
+    let i_ref = ui_code as i32;
+    let mut iref = i_ref as i8;
+    if i_ref < 0
+        || i_ref >= ref_count0
+        || pCtx.sRefPic.pRefList[LIST_0][i_ref as usize].is_none()
+    {
+        let r = handle_invalid_ref_idx_cavlc::<false>(pCtx, LIST_0, &mut iref);
+        if r != ERR_NONE {
+            return r;
+        }
+    }
+    note_ref_concealed_cavlc(pCtx, pDec, pRefs, LIST_0, iref, pCtx.iThreadCount > 1);
+    let mut mv = pred_mv_16x16_cavlc(
+        na,
+        pDec.pRefIndex[LIST_0].as_slice(),
+        pDec.pMv[LIST_0].as_slice(),
+        mb_xy,
+        mb_w,
+        iref,
+    );
+    let mut i_code = 0i32;
+    let ret = BsGetSe(buf, pBs, &mut i_code);
+    if ret != 0 {
+        return ret;
+    }
+    mv[0] = mv[0].wrapping_add(i_code as i16);
+    let ret = BsGetSe(buf, pBs, &mut i_code);
+    if ret != 0 {
+        return ret;
+    }
+    mv[1] = mv[1].wrapping_add(i_code as i16);
+    *pDec.pRefIndex[LIST_0].get_mut(mb_xy) = [iref; 16];
+    *pDec.pMv[LIST_0].get_mut(mb_xy) = [mv; 16];
+    ERR_NONE
+}
+
+/// Direct zero-cache fast path for CAVLC `B_{L0,L1,Bi}_16x16` when SVC
+/// motion-prediction flags are off. Parses both lists' `ref_idx` before `mvd`
+/// and preserves `ParseInterBInfo`'s EC null-check semantics.
+#[inline(never)]
+pub(crate) fn parse_inter_b_16x16_cavlc(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    na: &SWelsNeighAvail,
+    mb_type: u32,
+    buf: &[u8],
+    pBs: &mut BsCursor,
+) -> i32 {
+    let ref_count = dq
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .uiRefCount;
+    let mb_xy = dq.iMbXyIndex as usize;
+    let mb_w = dq.iMbWidth as usize;
+    let b_is_pending = pCtx.iThreadCount > 1;
+    let active = [IS_DIR(mb_type, 0, LIST_0), IS_DIR(mb_type, 0, LIST_1)];
+    let mut ref_idx = [REF_NOT_IN_LIST; LIST_A];
+    let mut ui_code = 0u32;
+    for list in LIST_0..LIST_A {
+        if !active[list] {
+            continue;
+        }
+        let ret = BsGetTe0(buf, pBs, ref_count[list], &mut ui_code);
+        if ret != 0 {
+            return ret;
+        }
+        let mut iref = ui_code as i8;
+        if iref < 0
+            || i32::from(iref) >= ref_count[list]
+            || pCtx.sRefPic.pRefList[list][iref as usize].is_none()
+        {
+            let r = handle_invalid_ref_idx_cavlc::<true>(pCtx, list, &mut iref);
+            if r != ERR_NONE {
+                return r;
+            }
+        }
+        note_ref_concealed_cavlc(pCtx, pDec, pRefs, list, iref, b_is_pending);
+        ref_idx[list] = iref;
+    }
+    let mut i_code = 0i32;
+    for list in LIST_0..LIST_A {
+        let mv = if active[list] {
+            let mut m = pred_mv_16x16_cavlc(
+                na,
+                pDec.pRefIndex[list].as_slice(),
+                pDec.pMv[list].as_slice(),
+                mb_xy,
+                mb_w,
+                ref_idx[list],
+            );
+            let ret = BsGetSe(buf, pBs, &mut i_code);
+            if ret != 0 {
+                return ret;
+            }
+            m[0] = m[0].wrapping_add(i_code as i16);
+            let ret = BsGetSe(buf, pBs, &mut i_code);
+            if ret != 0 {
+                return ret;
+            }
+            m[1] = m[1].wrapping_add(i_code as i16);
+            m
+        } else {
+            [0i16; 2]
+        };
+        *pDec.pRefIndex[list].get_mut(mb_xy) = [ref_idx[list]; 16];
+        *pDec.pMv[list].get_mut(mb_xy) = [mv; 16];
+    }
+    ERR_NONE
 }
 
 /// C++: `ParseInterInfo`, `parse_mb_syn_cavlc.cpp`.

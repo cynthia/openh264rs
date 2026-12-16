@@ -3188,6 +3188,39 @@ pub fn WelsDecodeMbCavlcISlice(
     }
 }
 
+#[inline(never)]
+fn decode_cavlc_p_inter_sub16(
+    pCtx: &mut SliceCtx<'_>,
+    sNeighAvail: &SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    buf: &[u8],
+    pBs: &mut BsCursor,
+) -> i32 {
+    let mut iMotionVector = [[[0i16; 2]; 30]; 2];
+    let mut iRefIndex = [[0i8; 30]; 2];
+    WelsFillCacheInter(
+        sNeighAvail,
+        pNonZeroCount,
+        &mut iMotionVector,
+        &mut iRefIndex,
+        dq,
+        pDec,
+    );
+    ParseInterInfo(
+        pCtx,
+        dq,
+        pDec,
+        pRefs,
+        &mut iMotionVector,
+        &mut iRefIndex,
+        buf,
+        pBs,
+    )
+}
+
 /// Matches `WelsActualDecodeMbCavlcPSlice` in `decode_slice.cpp`.
 pub fn WelsActualDecodeMbCavlcPSlice(
     pCtx: &mut SliceCtx<'_>,
@@ -3206,9 +3239,9 @@ pub fn WelsActualDecodeMbCavlcPSlice(
         let iMbXy = dq.iMbXyIndex as usize;
         let mut uiCode = 0u32;
         let mut iCode = 0i32;
-        let mut uiCbp;
         let mut uiCbpC = 0u32;
         let mut uiCbpL = 0u32;
+        let mut nzc_filled = false;
 
         let mut sNeighAvail = SWelsNeighAvail::default();
         let mut pNonZeroCount = [0u8; 48];
@@ -3219,30 +3252,30 @@ pub fn WelsActualDecodeMbCavlcPSlice(
             return ret as i32;
         }
         let mut uiMbType = uiCode;
+        let mb_type: u32;
         if uiMbType < 5 {
             // inter MB type
-            let mut iMotionVector = [[[0i16; 2]; 30]; 2];
-            let mut iRefIndex = [[0i8; 30]; 2];
-            *pDec.pMbType.get_mut(iMbXy) = g_ksInterPMbTypeInfo[uiMbType as usize].iType;
-            WelsFillCacheInter(
-                &sNeighAvail,
-                &mut pNonZeroCount,
-                &mut iMotionVector,
-                &mut iRefIndex,
-                &*dq,
-                &*pDec,
-            );
-
-            let ret = ParseInterInfo(
-                pCtx,
-                &mut *dq,
-                &mut *pDec,
-                pRefs,
-                &mut iMotionVector,
-                &mut iRefIndex,
-                buf,
-                pBs,
-            );
+            mb_type = g_ksInterPMbTypeInfo[uiMbType as usize].iType;
+            *pDec.pMbType.get_mut(iMbXy) = mb_type;
+            let sh_ext = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
+            let ret = if uiMbType == 0
+                && !sh_ext.bAdaptiveMotionPredFlag
+                && !sh_ext.bDefaultMotionPredFlag
+            {
+                parse_inter_p_16x16_cavlc(pCtx, dq, pDec, pRefs, &sNeighAvail, buf, pBs)
+            } else {
+                nzc_filled = true;
+                decode_cavlc_p_inter_sub16(
+                    pCtx,
+                    &sNeighAvail,
+                    &mut pNonZeroCount,
+                    dq,
+                    pDec,
+                    pRefs,
+                    buf,
+                    pBs,
+                )
+            };
             if ret != ERR_NONE {
                 return ret;
             }
@@ -3284,7 +3317,8 @@ pub fn WelsActualDecodeMbCavlcPSlice(
                 return DecodeMbCavlcPcm(pCtx, buf, pBs, dq, &mut *pDec);
             } else if 0 == uiMbType {
                 let mut pIntraPredMode = [0i8; 48];
-                *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA4x4;
+                let mut intra_type = MB_TYPE_INTRA4x4;
+                *pDec.pMbType.get_mut(iMbXy) = intra_type;
                 if pCtx.bTransform8x8ModeFlag() {
                     let ret = BsGetOneBit(buf, pBs, &mut uiCode);
                     if ret != 0 {
@@ -3292,9 +3326,12 @@ pub fn WelsActualDecodeMbCavlcPSlice(
                     }
                     *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = uiCode != 0;
                     if uiCode != 0 {
-                        *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA8x8;
+                        intra_type = MB_TYPE_INTRA8x8;
+                        *pDec.pMbType.get_mut(iMbXy) = intra_type;
                     }
                 }
+                mb_type = intra_type;
+                nzc_filled = true;
                 pCtx.eIntraPredConstraint.FillCacheIntraNxN(
                     &sNeighAvail,
                     &mut pNonZeroCount,
@@ -3326,18 +3363,20 @@ pub fn WelsActualDecodeMbCavlcPSlice(
                     return ret;
                 }
             } else {
-                *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA16x16;
+                mb_type = MB_TYPE_INTRA16x16;
+                *pDec.pMbType.get_mut(iMbXy) = mb_type;
                 *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = false;
                 *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get_mut(iMbXy) = true;
                 dq.grid.intra_pred_mode.get_mut(iMbXy)[7] = ((uiMbType - 1) & 3) as i8;
-                *dq.grid.cbp.get_mut(iMbXy) =
-                    g_kuiI16CbpTable[((uiMbType - 1) >> 2) as usize] as i8;
+                let i16_cbp = g_kuiI16CbpTable[((uiMbType - 1) >> 2) as usize];
+                *dq.grid.cbp.get_mut(iMbXy) = i16_cbp as i8;
                 uiCbpC = if pCtx.uiChromaFormatIdc() != 0 {
-                    (*dq.grid.cbp.get(iMbXy) as u32) >> 4
+                    (i16_cbp as u32) >> 4
                 } else {
                     0
                 };
-                uiCbpL = (*dq.grid.cbp.get(iMbXy) as u32) & 15;
+                uiCbpL = (i16_cbp as u32) & 15;
+                nzc_filled = true;
                 WelsFillCacheNonZeroCount(&sNeighAvail, &mut pNonZeroCount, Some(&*dq));
                 let ret = ParseIntra16x16Mode(pCtx, &mut *pDec, &mut sNeighAvail, buf, pBs, dq);
                 if ret != ERR_NONE {
@@ -3346,38 +3385,35 @@ pub fn WelsActualDecodeMbCavlcPSlice(
             }
         }
 
-        if MB_TYPE_INTRA16x16 != *pDec.pMbType.get(iMbXy) {
+        let has_chroma = pCtx.uiChromaFormatIdc() != 0;
+        let has_residual = if MB_TYPE_INTRA16x16 != mb_type {
             let ret = BsGetUe(buf, pBs, &mut uiCode);
             if ret != 0 {
                 return ret as i32;
             }
-            uiCbp = uiCode;
-            if pCtx.uiChromaFormatIdc() != 0 && uiCbp > 47 {
+            let raw_cbp = uiCode;
+            if has_chroma && raw_cbp > 47 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_CBP);
             }
-            if pCtx.uiChromaFormatIdc() == 0 && uiCbp > 15 {
+            if !has_chroma && raw_cbp > 15 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_CBP);
             }
-            let mb_type = *pDec.pMbType.get(iMbXy);
-            uiCbp = if MB_TYPE_INTRA4x4 == mb_type || MB_TYPE_INTRA8x8 == mb_type {
-                if pCtx.uiChromaFormatIdc() != 0 {
-                    g_kuiIntra4x4CbpTable[uiCbp as usize] as u32
+            let uiCbp = if MB_TYPE_INTRA4x4 == mb_type || MB_TYPE_INTRA8x8 == mb_type {
+                if has_chroma {
+                    g_kuiIntra4x4CbpTable[raw_cbp as usize] as u32
                 } else {
-                    g_kuiIntra4x4CbpTable400[uiCbp as usize] as u32
+                    g_kuiIntra4x4CbpTable400[raw_cbp as usize] as u32
                 }
+            } else if has_chroma {
+                g_kuiInterCbpTable[raw_cbp as usize] as u32
             } else {
-                if pCtx.uiChromaFormatIdc() != 0 {
-                    g_kuiInterCbpTable[uiCbp as usize] as u32
-                } else {
-                    g_kuiInterCbpTable400[uiCbp as usize] as u32
-                }
+                g_kuiInterCbpTable400[raw_cbp as usize] as u32
             };
 
             *dq.grid.cbp.get_mut(iMbXy) = uiCbp as i8;
             uiCbpC = uiCbp >> 4;
             uiCbpL = uiCbp & 15;
 
-            let mb_type = *pDec.pMbType.get(iMbXy);
             let bNeedParseTransformSize8x8Flag = should_parse_transform_size_8x8_flag(
                 pCtx.bTransform8x8ModeFlag(),
                 uiCbpL,
@@ -3394,78 +3430,76 @@ pub fn WelsActualDecodeMbCavlcPSlice(
                 }
                 *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = uiCode != 0;
             }
+            uiCbp != 0
+        } else {
+            true
+        };
+
+        dq.grid.nzc.get_mut(iMbXy).fill(0);
+
+        let pps_sh_chroma_qp_offset = pCtx
+            .pps_of(
+                dq.sLayerInfo
+                    .sSliceInLayer
+                    .sSliceHeaderExt
+                    .sSliceHeader
+                    .pps_id,
+            )
+            .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
+        if !has_residual {
+            if mb_type != MB_TYPE_INTRA_BL {
+                let qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
+                *dq.grid.luma_qp.get_mut(iMbXy) = qp as i8;
+                let cqp = dq.grid.chroma_qp.get_mut(iMbXy);
+                cqp[0] = g_kuiChromaQpTable
+                    [WELS_CLIP3(qp + pps_sh_chroma_qp_offset[0], 0, 51) as usize]
+                    as i8;
+                cqp[1] = g_kuiChromaQpTable
+                    [WELS_CLIP3(qp + pps_sh_chroma_qp_offset[1], 0, 51) as usize]
+                    as i8;
+            }
+            return ERR_NONE;
         }
 
-        let pNzc = dq.grid.nzc.get_mut(iMbXy);
-        pNzc.fill(0);
+        let ret = BsGetSe(buf, pBs, &mut iCode);
+        if ret != 0 {
+            return ret;
+        }
+        let iQpDelta = iCode;
+        if iQpDelta > 25 || iQpDelta < -26 {
+            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
+        }
+        let new_qp = (dq.sLayerInfo.sSliceInLayer.iLastMbQp + iQpDelta + 52) % 52;
+        *dq.grid.luma_qp.get_mut(iMbXy) = new_qp as i8;
+        dq.sLayerInfo.sSliceInLayer.iLastMbQp = new_qp;
+        let cqp = dq.grid.chroma_qp.get_mut(iMbXy);
+        cqp[0] = g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[0], 0, 51) as usize]
+            as i8;
+        cqp[1] = g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[1], 0, 51) as usize]
+            as i8;
 
-        let mb_type = *pDec.pMbType.get(iMbXy);
-        if *dq.grid.cbp.get(iMbXy) == 0 && !IS_INTRA16x16(mb_type) && mb_type != MB_TYPE_INTRA_BL {
-            let pps_sh_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            *dq.grid.luma_qp.get_mut(iMbXy) = dq.sLayerInfo.sSliceInLayer.iLastMbQp as i8;
-            for i in 0..2 {
-                let idx = WELS_CLIP3(
-                    *dq.grid.luma_qp.get(iMbXy) as i32 + pps_sh_chroma_qp_offset[i],
-                    0,
-                    51,
-                );
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+        if !nzc_filled {
+            WelsFillCacheNonZeroCount(&sNeighAvail, &mut pNonZeroCount, Some(&*dq));
         }
 
-        if *dq.grid.cbp.get(iMbXy) != 0 || MB_TYPE_INTRA16x16 == *pDec.pMbType.get(iMbXy) {
-            let ret = BsGetSe(buf, pBs, &mut iCode);
-            if ret != 0 {
-                return ret;
-            }
-            let iQpDelta = iCode;
-            if iQpDelta > 25 || iQpDelta < -26 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
-            }
-            let new_qp = (dq.sLayerInfo.sSliceInLayer.iLastMbQp + iQpDelta + 52) % 52;
-            *dq.grid.luma_qp.get_mut(iMbXy) = new_qp as i8;
-            dq.sLayerInfo.sSliceInLayer.iLastMbQp = new_qp;
-            let pps_sh_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            for i in 0..2 {
-                let idx = WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[i], 0, 51);
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+        pBs.start_cavlc();
 
-            pBs.start_cavlc();
-
-            let ret = WelsDecodeMbCavlcResidual(
-                pCtx,
-                buf,
-                pBs,
-                dq,
-                &mut *pDec,
-                pVlcTable,
-                &mut pNonZeroCount,
-                iScanIdxStart,
-                iScanIdxEnd,
-                uiCbpL,
-                uiCbpC,
-            );
-            pBs.end_cavlc(buf);
-            if ret != ERR_NONE {
-                return ret;
-            }
+        let ret = WelsDecodeMbCavlcResidual(
+            pCtx,
+            buf,
+            pBs,
+            dq,
+            &mut *pDec,
+            pVlcTable,
+            &mut pNonZeroCount,
+            iScanIdxStart,
+            iScanIdxEnd,
+            uiCbpL,
+            uiCbpC,
+        );
+        pBs.end_cavlc(buf);
+        if ret != ERR_NONE {
+            return ret;
         }
 
         ERR_NONE
@@ -3577,6 +3611,39 @@ pub fn WelsDecodeMbCavlcPSlice(
 
 /// Matches `WelsActualDecodeMbCavlcBSlice` in `decode_slice.cpp`.
 ///
+#[inline(never)]
+fn decode_cavlc_b_inter_sub16(
+    pCtx: &mut SliceCtx<'_>,
+    sNeighAvail: &SWelsNeighAvail,
+    pNonZeroCount: &mut [u8; 48],
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    buf: &[u8],
+    pBs: &mut BsCursor,
+) -> i32 {
+    let mut iMotionVector = [[[0i16; 2]; 30]; 2];
+    let mut iRefIndex = [[0i8; 30]; 2];
+    WelsFillCacheInter(
+        sNeighAvail,
+        pNonZeroCount,
+        &mut iMotionVector,
+        &mut iRefIndex,
+        dq,
+        pDec,
+    );
+    ParseInterBInfo(
+        pCtx,
+        dq,
+        pDec,
+        pRefs,
+        &mut iMotionVector,
+        &mut iRefIndex,
+        buf,
+        pBs,
+    )
+}
+
 /// Identical to [`WelsActualDecodeMbCavlcPSlice`] apart from the inter/intra
 /// `mb_type` split (23 instead of 5), the mb-type table and the motion parser,
 /// so the residual half is shared through [`WelsDecodeMbCavlcResidual`].
@@ -3597,9 +3664,9 @@ pub fn WelsActualDecodeMbCavlcBSlice(
         let iMbXy = dq.iMbXyIndex as usize;
         let mut uiCode = 0u32;
         let mut iCode = 0i32;
-        let mut uiCbp;
         let mut uiCbpC = 0u32;
         let mut uiCbpL = 0u32;
+        let mut nzc_filled = false;
 
         let mut sNeighAvail = SWelsNeighAvail::default();
         let mut pNonZeroCount = [0u8; 48];
@@ -3612,28 +3679,61 @@ pub fn WelsActualDecodeMbCavlcBSlice(
         let mut uiMbType = uiCode;
         if uiMbType < 23 {
             // inter MB type
-            let mut iMotionVector = [[[0i16; 2]; 30]; 2];
-            let mut iRefIndex = [[0i8; 30]; 2];
-            *pDec.pMbType.get_mut(iMbXy) = g_ksInterBMbTypeInfo[uiMbType as usize].iType;
-            WelsFillCacheInter(
-                &sNeighAvail,
-                &mut pNonZeroCount,
-                &mut iMotionVector,
-                &mut iRefIndex,
-                &*dq,
-                &*pDec,
-            );
-
-            let ret = ParseInterBInfo(
-                pCtx,
-                &mut *dq,
-                &mut *pDec,
-                pRefs,
-                &mut iMotionVector,
-                &mut iRefIndex,
-                buf,
-                pBs,
-            );
+            let init_mb_type = g_ksInterBMbTypeInfo[uiMbType as usize].iType;
+            *pDec.pMbType.get_mut(iMbXy) = init_mb_type;
+            let sh_ext = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
+            let ret = if uiMbType == 0 {
+                let mut pMvDirect = [[0i16; 2]; LIST_A];
+                let mut iRef = [0i8; LIST_A];
+                let mut subMbType: SubMbType = 0;
+                if sh_ext.sSliceHeader.iDirectSpatialMvPredFlag != 0 {
+                    PredMvBDirectSpatial(
+                        pCtx,
+                        dq,
+                        pDec,
+                        pRefs,
+                        &mut pMvDirect,
+                        &mut iRef,
+                        &mut subMbType,
+                    )
+                } else {
+                    PredBDirectTemporal(
+                        pCtx,
+                        dq,
+                        pDec,
+                        pRefs,
+                        &mut pMvDirect,
+                        &mut iRef,
+                        &mut subMbType,
+                    )
+                }
+            } else if uiMbType <= 3
+                && !sh_ext.bAdaptiveMotionPredFlag
+                && !sh_ext.bDefaultMotionPredFlag
+            {
+                parse_inter_b_16x16_cavlc(
+                    pCtx,
+                    dq,
+                    pDec,
+                    pRefs,
+                    &sNeighAvail,
+                    init_mb_type,
+                    buf,
+                    pBs,
+                )
+            } else {
+                nzc_filled = true;
+                decode_cavlc_b_inter_sub16(
+                    pCtx,
+                    &sNeighAvail,
+                    &mut pNonZeroCount,
+                    dq,
+                    pDec,
+                    pRefs,
+                    buf,
+                    pBs,
+                )
+            };
             if ret != ERR_NONE {
                 return ret;
             }
@@ -3686,6 +3786,7 @@ pub fn WelsActualDecodeMbCavlcBSlice(
                         *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA8x8;
                     }
                 }
+                nzc_filled = true;
                 pCtx.eIntraPredConstraint.FillCacheIntraNxN(
                     &sNeighAvail,
                     &mut pNonZeroCount,
@@ -3721,14 +3822,15 @@ pub fn WelsActualDecodeMbCavlcBSlice(
                 *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = false;
                 *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get_mut(iMbXy) = true;
                 dq.grid.intra_pred_mode.get_mut(iMbXy)[7] = ((uiMbType - 1) & 3) as i8;
-                *dq.grid.cbp.get_mut(iMbXy) =
-                    g_kuiI16CbpTable[((uiMbType - 1) >> 2) as usize] as i8;
+                let i16_cbp = g_kuiI16CbpTable[((uiMbType - 1) >> 2) as usize];
+                *dq.grid.cbp.get_mut(iMbXy) = i16_cbp as i8;
                 uiCbpC = if pCtx.uiChromaFormatIdc() != 0 {
-                    (*dq.grid.cbp.get(iMbXy) as u32) >> 4
+                    (i16_cbp as u32) >> 4
                 } else {
                     0
                 };
-                uiCbpL = (*dq.grid.cbp.get(iMbXy) as u32) & 15;
+                uiCbpL = (i16_cbp as u32) & 15;
+                nzc_filled = true;
                 WelsFillCacheNonZeroCount(&sNeighAvail, &mut pNonZeroCount, Some(&*dq));
                 let ret = ParseIntra16x16Mode(pCtx, &mut *pDec, &mut sNeighAvail, buf, pBs, dq);
                 if ret != ERR_NONE {
@@ -3737,38 +3839,37 @@ pub fn WelsActualDecodeMbCavlcBSlice(
             }
         }
 
-        if MB_TYPE_INTRA16x16 != *pDec.pMbType.get(iMbXy) {
+        // Reload once because `PredMvBDirectSpatial` / `PredBDirectTemporal` update `pMbType`.
+        let mb_type = *pDec.pMbType.get(iMbXy);
+        let has_chroma = pCtx.uiChromaFormatIdc() != 0;
+        let has_residual = if MB_TYPE_INTRA16x16 != mb_type {
             let ret = BsGetUe(buf, pBs, &mut uiCode);
             if ret != 0 {
                 return ret as i32;
             }
-            uiCbp = uiCode;
-            if pCtx.uiChromaFormatIdc() != 0 && uiCbp > 47 {
+            let raw_cbp = uiCode;
+            if has_chroma && raw_cbp > 47 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_CBP);
             }
-            if pCtx.uiChromaFormatIdc() == 0 && uiCbp > 15 {
+            if !has_chroma && raw_cbp > 15 {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_CBP);
             }
-            let mb_type = *pDec.pMbType.get(iMbXy);
-            uiCbp = if MB_TYPE_INTRA4x4 == mb_type || MB_TYPE_INTRA8x8 == mb_type {
-                if pCtx.uiChromaFormatIdc() != 0 {
-                    g_kuiIntra4x4CbpTable[uiCbp as usize] as u32
+            let uiCbp = if MB_TYPE_INTRA4x4 == mb_type || MB_TYPE_INTRA8x8 == mb_type {
+                if has_chroma {
+                    g_kuiIntra4x4CbpTable[raw_cbp as usize] as u32
                 } else {
-                    g_kuiIntra4x4CbpTable400[uiCbp as usize] as u32
+                    g_kuiIntra4x4CbpTable400[raw_cbp as usize] as u32
                 }
+            } else if has_chroma {
+                g_kuiInterCbpTable[raw_cbp as usize] as u32
             } else {
-                if pCtx.uiChromaFormatIdc() != 0 {
-                    g_kuiInterCbpTable[uiCbp as usize] as u32
-                } else {
-                    g_kuiInterCbpTable400[uiCbp as usize] as u32
-                }
+                g_kuiInterCbpTable400[raw_cbp as usize] as u32
             };
 
             *dq.grid.cbp.get_mut(iMbXy) = uiCbp as i8;
             uiCbpC = uiCbp >> 4;
             uiCbpL = uiCbp & 15;
 
-            let mb_type = *pDec.pMbType.get(iMbXy);
             let bNeedParseTransformSize8x8Flag = should_parse_transform_size_8x8_flag(
                 pCtx.bTransform8x8ModeFlag(),
                 uiCbpL,
@@ -3785,78 +3886,76 @@ pub fn WelsActualDecodeMbCavlcBSlice(
                 }
                 *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = uiCode != 0;
             }
+            uiCbp != 0
+        } else {
+            true
+        };
+
+        dq.grid.nzc.get_mut(iMbXy).fill(0);
+
+        let pps_sh_chroma_qp_offset = pCtx
+            .pps_of(
+                dq.sLayerInfo
+                    .sSliceInLayer
+                    .sSliceHeaderExt
+                    .sSliceHeader
+                    .pps_id,
+            )
+            .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
+        if !has_residual {
+            if mb_type != MB_TYPE_INTRA_BL {
+                let qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
+                *dq.grid.luma_qp.get_mut(iMbXy) = qp as i8;
+                let cqp = dq.grid.chroma_qp.get_mut(iMbXy);
+                cqp[0] = g_kuiChromaQpTable
+                    [WELS_CLIP3(qp + pps_sh_chroma_qp_offset[0], 0, 51) as usize]
+                    as i8;
+                cqp[1] = g_kuiChromaQpTable
+                    [WELS_CLIP3(qp + pps_sh_chroma_qp_offset[1], 0, 51) as usize]
+                    as i8;
+            }
+            return ERR_NONE;
         }
 
-        let pNzc = dq.grid.nzc.get_mut(iMbXy);
-        pNzc.fill(0);
+        let ret = BsGetSe(buf, pBs, &mut iCode);
+        if ret != 0 {
+            return ret;
+        }
+        let iQpDelta = iCode;
+        if iQpDelta > 25 || iQpDelta < -26 {
+            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
+        }
+        let new_qp = (dq.sLayerInfo.sSliceInLayer.iLastMbQp + iQpDelta + 52) % 52;
+        *dq.grid.luma_qp.get_mut(iMbXy) = new_qp as i8;
+        dq.sLayerInfo.sSliceInLayer.iLastMbQp = new_qp;
+        let cqp = dq.grid.chroma_qp.get_mut(iMbXy);
+        cqp[0] = g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[0], 0, 51) as usize]
+            as i8;
+        cqp[1] = g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[1], 0, 51) as usize]
+            as i8;
 
-        let mb_type = *pDec.pMbType.get(iMbXy);
-        if *dq.grid.cbp.get(iMbXy) == 0 && !IS_INTRA16x16(mb_type) && mb_type != MB_TYPE_INTRA_BL {
-            let pps_sh_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            *dq.grid.luma_qp.get_mut(iMbXy) = dq.sLayerInfo.sSliceInLayer.iLastMbQp as i8;
-            for i in 0..2 {
-                let idx = WELS_CLIP3(
-                    *dq.grid.luma_qp.get(iMbXy) as i32 + pps_sh_chroma_qp_offset[i],
-                    0,
-                    51,
-                );
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+        if !nzc_filled {
+            WelsFillCacheNonZeroCount(&sNeighAvail, &mut pNonZeroCount, Some(&*dq));
         }
 
-        if *dq.grid.cbp.get(iMbXy) != 0 || MB_TYPE_INTRA16x16 == *pDec.pMbType.get(iMbXy) {
-            let ret = BsGetSe(buf, pBs, &mut iCode);
-            if ret != 0 {
-                return ret;
-            }
-            let iQpDelta = iCode;
-            if iQpDelta > 25 || iQpDelta < -26 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_QP);
-            }
-            let new_qp = (dq.sLayerInfo.sSliceInLayer.iLastMbQp + iQpDelta + 52) % 52;
-            *dq.grid.luma_qp.get_mut(iMbXy) = new_qp as i8;
-            dq.sLayerInfo.sSliceInLayer.iLastMbQp = new_qp;
-            let pps_sh_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            for i in 0..2 {
-                let idx = WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[i], 0, 51);
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+        pBs.start_cavlc();
 
-            pBs.start_cavlc();
-
-            let ret = WelsDecodeMbCavlcResidual(
-                pCtx,
-                buf,
-                pBs,
-                dq,
-                &mut *pDec,
-                pVlcTable,
-                &mut pNonZeroCount,
-                iScanIdxStart,
-                iScanIdxEnd,
-                uiCbpL,
-                uiCbpC,
-            );
-            pBs.end_cavlc(buf);
-            if ret != ERR_NONE {
-                return ret;
-            }
+        let ret = WelsDecodeMbCavlcResidual(
+            pCtx,
+            buf,
+            pBs,
+            dq,
+            &mut *pDec,
+            pVlcTable,
+            &mut pNonZeroCount,
+            iScanIdxStart,
+            iScanIdxEnd,
+            uiCbpL,
+            uiCbpC,
+        );
+        pBs.end_cavlc(buf);
+        if ret != ERR_NONE {
+            return ret;
         }
 
         ERR_NONE
@@ -6269,7 +6368,8 @@ use crate::decoder::parse_mb_syn_cavlc::{
     CheckIntra16x16PredMode, CheckIntraChromaPredMode, CheckIntraNxNPredMode,
     GetNeighborAvailMbType, ParseInterBInfo, ParseInterInfo, PredIntra4x4Mode, SVlcTable,
     WelsFillCacheConstrain1IntraNxN, WelsFillCacheInter, WelsFillCacheInterCabac,
-    WelsFillCacheNonZeroCount, WelsFillDirectCacheCabac,
+    WelsFillCacheNonZeroCount, WelsFillDirectCacheCabac, parse_inter_b_16x16_cavlc,
+    parse_inter_p_16x16_cavlc,
 };
 
 #[cfg(test)]
