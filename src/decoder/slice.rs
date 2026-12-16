@@ -35,6 +35,8 @@
 //!
 //! ITU-T H.264 Section 7.3.3 and Annex G (SVC) Section G.7.3.3.4.
 
+use std::sync::Arc;
+
 use crate::decoder::decoder_context::SpsRef;
 
 /// H.264 slice coding types — `EWelsSliceType` in `codec/common/inc/wels_common_defs.h`.
@@ -70,10 +72,9 @@ pub struct SReorderingSyntax {
 
 /// Reference picture list reordering syntax — `SRefPicListReorderSyn`.
 /// ITU-T H.264 Section 7.3.3.1.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagRefPicListReorderSyntax {
-    pub sReorderingSyn: [[SReorderingSyntax; MAX_REF_PIC_COUNT + 1]; LIST_A],
+    pub sReorderingSyn: Option<Arc<[[SReorderingSyntax; MAX_REF_PIC_COUNT + 1]; LIST_A]>>,
     pub bRefPicListReorderingFlag: [bool; LIST_A],
 }
 
@@ -82,9 +83,25 @@ pub type SRefPicListReorderSyn = TagRefPicListReorderSyntax;
 impl Default for TagRefPicListReorderSyntax {
     fn default() -> Self {
         Self {
-            sReorderingSyn: [[SReorderingSyntax::default(); MAX_REF_PIC_COUNT + 1]; LIST_A],
+            sReorderingSyn: None,
             bRefPicListReorderingFlag: [false; LIST_A],
         }
+    }
+}
+
+impl TagRefPicListReorderSyntax {
+    #[inline]
+    pub fn entries(&self) -> Option<&[[SReorderingSyntax; MAX_REF_PIC_COUNT + 1]; LIST_A]> {
+        self.sReorderingSyn.as_deref()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn entries_mut(&mut self) -> &mut [[SReorderingSyntax; MAX_REF_PIC_COUNT + 1]; LIST_A] {
+        Arc::make_mut(
+            self.sReorderingSyn
+                .get_or_insert_with(|| Arc::new([[SReorderingSyntax::default(); MAX_REF_PIC_COUNT + 1]; LIST_A])),
+        )
     }
 }
 
@@ -152,10 +169,9 @@ pub struct SMmcoRef {
 
 /// Decoded reference picture marking syntax — `SRefPicMarking`.
 /// ITU-T H.264 Section 7.3.3.3.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagRefPicMarking {
-    pub sMmcoRef: [SMmcoRef; MAX_MMCO_COUNT],
+    pub sMmcoRef: Option<Arc<[SMmcoRef; MAX_MMCO_COUNT]>>,
     pub bNoOutputOfPriorPicsFlag: bool,
     pub bLongTermRefFlag: bool,
     pub bAdaptiveRefPicMarkingModeFlag: bool,
@@ -166,11 +182,27 @@ pub type SRefPicMarking = TagRefPicMarking;
 impl Default for TagRefPicMarking {
     fn default() -> Self {
         Self {
-            sMmcoRef: [SMmcoRef::default(); MAX_MMCO_COUNT],
+            sMmcoRef: None,
             bNoOutputOfPriorPicsFlag: false,
             bLongTermRefFlag: false,
             bAdaptiveRefPicMarkingModeFlag: false,
         }
+    }
+}
+
+impl TagRefPicMarking {
+    #[inline]
+    pub fn mmco(&self) -> Option<&[SMmcoRef; MAX_MMCO_COUNT]> {
+        self.sMmcoRef.as_deref()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn mmco_mut(&mut self) -> &mut [SMmcoRef; MAX_MMCO_COUNT] {
+        Arc::make_mut(
+            self.sMmcoRef
+                .get_or_insert_with(|| Arc::new([SMmcoRef::default(); MAX_MMCO_COUNT])),
+        )
     }
 }
 
@@ -186,10 +218,9 @@ pub struct SMmcoBase {
 
 /// Decoded reference base picture marking syntax — `SRefBasePicMarking`.
 /// ITU-T H.264 Annex G Section G.7.3.3.4.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagRefBasePicMarkingSyn {
-    pub mmco_base: [SMmcoBase; MAX_MMCO_COUNT],
+    pub mmco_base: Option<Arc<[SMmcoBase; MAX_MMCO_COUNT]>>,
     pub bAdaptiveRefBasePicMarkingModeFlag: bool,
 }
 
@@ -198,16 +229,26 @@ pub type SRefBasePicMarking = TagRefBasePicMarkingSyn;
 impl Default for TagRefBasePicMarkingSyn {
     fn default() -> Self {
         Self {
-            mmco_base: [SMmcoBase::default(); MAX_MMCO_COUNT],
+            mmco_base: None,
             bAdaptiveRefBasePicMarkingModeFlag: false,
         }
     }
 }
 
+impl TagRefBasePicMarkingSyn {
+    #[cold]
+    #[inline(never)]
+    pub fn mmco_base_mut(&mut self) -> &mut [SMmcoBase; MAX_MMCO_COUNT] {
+        Arc::make_mut(
+            self.mmco_base
+                .get_or_insert_with(|| Arc::new([SMmcoBase::default(); MAX_MMCO_COUNT])),
+        )
+    }
+}
+
 /// Header of slice syntax elements — `SSliceHeader`.
 /// ITU-T H.264 Section 7.3.3.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagSliceHeaders {
     // slice header syntax and generated
     pub iFirstMbInSlice: i32,
@@ -221,6 +262,7 @@ pub struct TagSliceHeaders {
     pub uiRefCount: [i32; LIST_A],
     pub iSliceQpDelta: i32,
     pub iSliceQp: i32,
+    #[allow(dead_code)]
     pub iSliceQsDelta: i32,
     pub uiDisableDeblockingFilterIdc: u32,
     pub iSliceAlphaC0Offset: i32,
@@ -237,7 +279,7 @@ pub struct TagSliceHeaders {
 
     // got from other layer for efficiency if possible
     pub pRefPicListReordering: SRefPicListReorderSyn,
-    pub sPredWeightTable: SPredWeightTabSyn,
+    pub sPredWeightTable: Option<Arc<SPredWeightTabSyn>>,
     pub iCabacInitIdc: i32,
     pub iMbWidth: i32,
     pub iMbHeight: i32,
@@ -248,8 +290,11 @@ pub struct TagSliceHeaders {
     pub bNumRefIdxActiveOverrideFlag: bool,
     pub bFieldPicFlag: bool,
     pub bBottomFiledFlag: bool,
+    #[allow(dead_code)]
     pub uiPadding1Byte: u8,
+    #[allow(dead_code)]
     pub bSpForSwitchFlag: bool,
+    #[allow(dead_code)]
     pub iPadding2Bytes: i16,
 }
 
@@ -280,7 +325,7 @@ impl Default for TagSliceHeaders {
             iPpsId: 0,
             bIdrFlag: false,
             pRefPicListReordering: SRefPicListReorderSyn::default(),
-            sPredWeightTable: SPredWeightTabSyn::default(),
+            sPredWeightTable: None,
             iCabacInitIdc: 0,
             iMbWidth: 0,
             iMbHeight: 0,
@@ -299,8 +344,7 @@ impl Default for TagSliceHeaders {
 
 /// Slice header in scalable extension syntax — `SSliceHeaderExt`.
 /// ITU-T H.264 Annex G Section G.7.3.3.4.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagSliceHeaderExt {
     pub sSliceHeader: SSliceHeader,
     /// The subset SPS id, resolved by `subset_sps_of`.
@@ -313,6 +357,7 @@ pub struct TagSliceHeaderExt {
     pub iScaledRefLayerPicWidthInSampleLuma: i32,
     pub iScaledRefLayerPicHeightInSampleLuma: i32,
 
+    #[allow(dead_code)]
     pub sRefBasePicMarking: SRefBasePicMarking,
     pub bBasePredWeightTableFlag: bool,
     pub bStoreRefBasePicFlag: bool,
@@ -368,8 +413,7 @@ impl Default for TagSliceHeaderExt {
 }
 
 /// Active slice context and state tracking — `SSlice`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct TagSlice {
     // slice_header
     pub sSliceHeaderExt: SSliceHeaderExt,
@@ -386,6 +430,7 @@ pub struct TagSlice {
 
     // from lower layer: slice header
     pub eSliceType: u8,
+    #[allow(dead_code)]
     pub uiPadding: [u8; 2],
     pub iLastDeltaQp: i32,
     pub iMvScale: [[i16; MAX_DPB_COUNT]; LIST_A],
@@ -443,5 +488,16 @@ mod tests {
         assert_eq!(s.iLastMbQp, 0);
         assert_eq!(s.iTotalMbInCurSlice, 0);
         assert_eq!(s.iMvScale[0][0], 0);
+    }
+
+    #[test]
+    fn test_slice_header_cold_tables_are_compact() {
+        assert!(size_of::<SSliceHeaderExt>() < 512);
+        let mut sh = SSliceHeader::default();
+        assert!(sh.sPredWeightTable.is_none());
+        assert!(sh.sRefMarking.mmco().is_none());
+        assert!(sh.pRefPicListReordering.entries().is_none());
+        sh.sRefMarking.mmco_mut()[0].uiMmcoType = MMCO_RESET;
+        assert_eq!(sh.sRefMarking.mmco().unwrap()[0].uiMmcoType, MMCO_RESET);
     }
 }

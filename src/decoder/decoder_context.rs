@@ -310,8 +310,7 @@ impl Default for SRefPic {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct SWelsLastDecPicInfo {
     pub sLastNalHdrExt: SNalUnitHeaderExt,
     pub sLastSliceHeader: SSliceHeader,

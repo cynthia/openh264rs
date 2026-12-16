@@ -813,14 +813,17 @@ pub fn MMCO(
         .or_else(|| active_sps(ps, pCtx.active_sps))
         .map_or(4, |sps| sps.uiLog2MaxFrameNum);
 
+    let Some(mmco) = marking.mmco() else {
+        return ERR_NONE;
+    };
     let mut i = 0usize;
-    while i < MAX_MMCO_COUNT && marking.sMmcoRef[i].uiMmcoType != MMCO_END {
-        let uiMmcoType = marking.sMmcoRef[i].uiMmcoType;
-        let iShortFrameNum = (pCtx.iFrameNum - marking.sMmcoRef[i].iDiffOfPicNum)
-            & ((1i32 << uiLog2MaxFrameNum) - 1);
-        let uiLongTermPicNum = marking.sMmcoRef[i].uiLongTermPicNum;
-        let iLongTermFrameIdx = marking.sMmcoRef[i].iLongTermFrameIdx;
-        let iMaxLongTermFrameIdx = marking.sMmcoRef[i].iMaxLongTermFrameIdx;
+    while i < MAX_MMCO_COUNT && mmco[i].uiMmcoType != MMCO_END {
+        let uiMmcoType = mmco[i].uiMmcoType;
+        let iShortFrameNum =
+            (pCtx.iFrameNum - mmco[i].iDiffOfPicNum) & ((1i32 << uiLog2MaxFrameNum) - 1);
+        let uiLongTermPicNum = mmco[i].uiLongTermPicNum;
+        let iLongTermFrameIdx = mmco[i].iLongTermFrameIdx;
+        let iMaxLongTermFrameIdx = mmco[i].iMaxLongTermFrameIdx;
 
         if uiMmcoType > MMCO_LONG {
             return ERR_INFO_INVALID_MMCO_OPCODE_BASE;
@@ -1010,6 +1013,7 @@ pub fn WelsFillFrameNumGaps(
                 .as_mut_slice()
                 .fill(crate::decoder::mv_pred::MB_TYPE_INTRA16x16);
             pGap.expand_as_reference();
+            pGap.mark_planes_initialized();
         }
         if AddShortTermToList(pCtx, false, Some(gap_slot)) != ERR_NONE {
             if let Some(pGap) = pool_pic_mut(&mut pCtx.pPicBuff, Some(gap_slot)) {
@@ -1307,7 +1311,9 @@ pub fn WelsReorderRefList(
             return ERR_INFO_REFERENCE_PIC_LOST;
         }
 
-        if reorder_syn.bRefPicListReorderingFlag[listIdx] {
+        if reorder_syn.bRefPicListReorderingFlag[listIdx]
+            && let Some(reord) = reorder_syn.entries()
+        {
             // ITU-T H.264 8.2.4.3.1 / 8.2.4.3.2: look up the target reference directly in
             // `pShortRefList` / `pLongRefList` rather than scanning `pRefList[0..iMaxRefIdx]`,
             // so a reference pushed past `MAX_REF_PIC_COUNT - 1` by earlier duplicate-entry
@@ -1316,17 +1322,15 @@ pub fn WelsReorderRefList(
             let long_count = pCtx.sRefPic.uiLongRefCount[LIST_0] as usize;
             while iReorderingIndex < MAX_REF_PIC_COUNT
                 && iReorderingIndex <= iMaxRefIdx
-                && reorder_syn.sReorderingSyn[listIdx][iReorderingIndex].uiReorderingOfPicNumsIdc
-                    != 3
+                && reord[listIdx][iReorderingIndex].uiReorderingOfPicNumsIdc != 3
             {
                 let uiReorderingOfPicNumsIdc =
-                    reorder_syn.sReorderingSyn[listIdx][iReorderingIndex].uiReorderingOfPicNumsIdc;
+                    reord[listIdx][iReorderingIndex].uiReorderingOfPicNumsIdc;
                 let mut target_slot: Option<PicId> = None;
 
                 if uiReorderingOfPicNumsIdc < 2 {
-                    let iAbsDiffPicNum = (reorder_syn.sReorderingSyn[listIdx][iReorderingIndex]
-                        .uiAbsDiffPicNumMinus1
-                        + 1) as i32;
+                    let iAbsDiffPicNum =
+                        (reord[listIdx][iReorderingIndex].uiAbsDiffPicNumMinus1 + 1) as i32;
                     if uiReorderingOfPicNumsIdc == 0 {
                         iPredFrameNum -= iAbsDiffPicNum;
                     } else {
@@ -1375,8 +1379,7 @@ pub fn WelsReorderRefList(
                         }
                     }
                 } else if uiReorderingOfPicNumsIdc == 2 {
-                    let target_long = reorder_syn.sReorderingSyn[listIdx][iReorderingIndex]
-                        .uiLongTermPicNum as i32;
+                    let target_long = reord[listIdx][iReorderingIndex].uiLongTermPicNum as i32;
                     for i in 0..long_count {
                         let slot = pCtx.sRefPic.pLongRefList[LIST_0][i];
                         let cur = long_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, i)
@@ -1501,12 +1504,12 @@ pub fn WelsReorderRefList2(
             return ERR_INFO_REFERENCE_PIC_LOST;
         }
 
-        if reorder_syn.bRefPicListReorderingFlag[listIdx] {
+        if reorder_syn.bRefPicListReorderingFlag[listIdx]
+            && let Some(reord) = reorder_syn.entries()
+        {
             let mut iPredFrameNum = iCurFrameNum;
             let mut i = 0usize;
-            while i < MAX_REF_PIC_COUNT
-                && reorder_syn.sReorderingSyn[listIdx][i].uiReorderingOfPicNumsIdc != 3
-            {
+            while i < MAX_REF_PIC_COUNT && reord[listIdx][i].uiReorderingOfPicNumsIdc != 3 {
                 // 8.2.4.3 runs the commands over a list num_ref_idx_lX_active entries long,
                 // so the bound is `iRefCount` rather than `iPicQueueNumber`
                 // (num_ref_frames + 2): duplicated references can push the list past the latter.
@@ -1514,12 +1517,10 @@ pub fn WelsReorderRefList2(
                     break;
                 }
 
-                let uiReorderingOfPicNumsIdc =
-                    reorder_syn.sReorderingSyn[listIdx][i].uiReorderingOfPicNumsIdc;
+                let uiReorderingOfPicNumsIdc = reord[listIdx][i].uiReorderingOfPicNumsIdc;
                 let mut target_slot: Option<PicId> = None;
                 if uiReorderingOfPicNumsIdc < 2 {
-                    let iAbsDiffPicNum =
-                        (reorder_syn.sReorderingSyn[listIdx][i].uiAbsDiffPicNumMinus1 + 1) as i32;
+                    let iAbsDiffPicNum = (reord[listIdx][i].uiAbsDiffPicNumMinus1 + 1) as i32;
                     if uiReorderingOfPicNumsIdc == 0 {
                         if iPredFrameNum - iAbsDiffPicNum < 0 {
                             iPredFrameNum -= iAbsDiffPicNum - iMaxPicNum;
@@ -1551,8 +1552,7 @@ pub fn WelsReorderRefList2(
                     // ITU-T H.264 8.2.4.3.2 / 8.2.4.3.1: match `iLongTermFrameIdx`
                     // (`LongTermPicNum` for frames) without mutating `iPredFrameNum`
                     // (`picNumLXPred`). Departs from upstream `manage_dec_ref.cpp:495-516`.
-                    let target_long =
-                        reorder_syn.sReorderingSyn[listIdx][i].uiLongTermPicNum as i32;
+                    let target_long = reord[listIdx][i].uiLongTermPicNum as i32;
                     for j in 0..iLongRefCount {
                         let cur = long_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, j);
                         if cur.is_some_and(|c| c.bIsLongRef && c.iLongTermFrameIdx == target_long) {
@@ -2127,11 +2127,12 @@ mod tests {
         // Remaining entry `s_lt0` compacts into index 2.
         let mut syn = SRefPicListReorderSyn::default();
         syn.bRefPicListReorderingFlag[LIST_0] = true;
-        syn.sReorderingSyn[LIST_0][0].uiReorderingOfPicNumsIdc = 2;
-        syn.sReorderingSyn[LIST_0][0].uiLongTermPicNum = 1;
-        syn.sReorderingSyn[LIST_0][1].uiReorderingOfPicNumsIdc = 0;
-        syn.sReorderingSyn[LIST_0][1].uiAbsDiffPicNumMinus1 = 0;
-        syn.sReorderingSyn[LIST_0][2].uiReorderingOfPicNumsIdc = 3;
+        let reord = syn.entries_mut();
+        reord[LIST_0][0].uiReorderingOfPicNumsIdc = 2;
+        reord[LIST_0][0].uiLongTermPicNum = 1;
+        reord[LIST_0][1].uiReorderingOfPicNumsIdc = 0;
+        reord[LIST_0][1].uiAbsDiffPicNumMinus1 = 0;
+        reord[LIST_0][2].uiReorderingOfPicNumsIdc = 3;
         dq.sRefPicListReordering = Some(syn);
 
         assert_eq!(WelsReorderRefList2(pCtx, Some(&mut *dq)), ERR_NONE);
@@ -2141,9 +2142,10 @@ mod tests {
         // Missing long-term reference reports `ERR_INFO_REFERENCE_PIC_LOST`.
         let mut bad_syn = SRefPicListReorderSyn::default();
         bad_syn.bRefPicListReorderingFlag[LIST_0] = true;
-        bad_syn.sReorderingSyn[LIST_0][0].uiReorderingOfPicNumsIdc = 2;
-        bad_syn.sReorderingSyn[LIST_0][0].uiLongTermPicNum = 5;
-        bad_syn.sReorderingSyn[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
+        let bad_reord = bad_syn.entries_mut();
+        bad_reord[LIST_0][0].uiReorderingOfPicNumsIdc = 2;
+        bad_reord[LIST_0][0].uiLongTermPicNum = 5;
+        bad_reord[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
         dq.sRefPicListReordering = Some(bad_syn);
         assert_eq!(
             WelsReorderRefList2(pCtx, Some(&mut *dq)),
@@ -2286,9 +2288,10 @@ mod tests {
         assert_eq!(WelsInitRefList(&mut ctx, Some(&mut *dq), 4), ERR_NONE);
         let mut syn = SRefPicListReorderSyn::default();
         syn.bRefPicListReorderingFlag[LIST_0] = true;
-        syn.sReorderingSyn[LIST_0][0].uiReorderingOfPicNumsIdc = 0;
-        syn.sReorderingSyn[LIST_0][0].uiAbsDiffPicNumMinus1 = 0; // diff = 1 -> frame_num 2
-        syn.sReorderingSyn[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
+        let reord = syn.entries_mut();
+        reord[LIST_0][0].uiReorderingOfPicNumsIdc = 0;
+        reord[LIST_0][0].uiAbsDiffPicNumMinus1 = 0; // diff = 1 -> frame_num 2
+        reord[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
         dq.sRefPicListReordering = Some(syn);
 
         assert_eq!(
@@ -2303,9 +2306,10 @@ mod tests {
         // Targeting an existing short-term frame (`frame_num = 1`, `3 - 2 = 1`) still succeeds.
         let mut ok_syn = SRefPicListReorderSyn::default();
         ok_syn.bRefPicListReorderingFlag[LIST_0] = true;
-        ok_syn.sReorderingSyn[LIST_0][0].uiReorderingOfPicNumsIdc = 0;
-        ok_syn.sReorderingSyn[LIST_0][0].uiAbsDiffPicNumMinus1 = 1; // diff = 2 -> frame_num 1
-        ok_syn.sReorderingSyn[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
+        let ok_reord = ok_syn.entries_mut();
+        ok_reord[LIST_0][0].uiReorderingOfPicNumsIdc = 0;
+        ok_reord[LIST_0][0].uiAbsDiffPicNumMinus1 = 1; // diff = 2 -> frame_num 1
+        ok_reord[LIST_0][1].uiReorderingOfPicNumsIdc = 3;
         dq.sRefPicListReordering = Some(ok_syn);
 
         assert_eq!(WelsReorderRefList(&mut ctx, Some(&mut *dq)), ERR_NONE);

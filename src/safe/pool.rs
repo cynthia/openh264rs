@@ -18,7 +18,7 @@
 //! Generic over `T`: the encoder needs the same shape for its own picture pool.
 //! `PicId` is an alias over [`Id`] (`pic_queue.rs`).
 
-use std::num::NonZeroU32;
+use std::num::NonZeroU8;
 
 // ---------------------------------------------------------------------------
 // Handles
@@ -44,7 +44,11 @@ use std::num::NonZeroU32;
 #[derive(Clone, Copy, Debug)]
 pub struct Id {
     /// `slot + 1`. Never read directly — [`Id::index`] subtracts the bias.
-    index: NonZeroU32,
+    ///
+    /// One byte (`1..=255`, supporting up to 255 slots; H.264 decoder DPB queues hold at
+    /// most `16 + 16 + 3 = 35` pictures and encoder pools at most `17`). Keeps
+    /// `Option<Id>` 1 byte in release builds, shrinking `SPicture::pRefPicture[2]` 4x.
+    index: NonZeroU8,
     #[cfg(debug_assertions)]
     generation: u32,
 }
@@ -88,6 +92,12 @@ impl<T> Pool<T> {
     /// Takes ownership of `slots`. The pool is sized once at initialisation and
     /// recycled thereafter; see [`grow`](Self::grow) for the one exception.
     pub fn new(slots: Vec<T>) -> Self {
+        assert!(
+            slots.len() <= u8::MAX as usize,
+            "pool size {} exceeds maximum {}",
+            slots.len(),
+            u8::MAX
+        );
         #[cfg(debug_assertions)]
         let generations = vec![0u32; slots.len()];
         Self {
@@ -128,7 +138,7 @@ impl<T> Pool<T> {
     #[inline]
     fn handle(&self, index: usize) -> Id {
         Id {
-            index: NonZeroU32::new(index as u32 + 1).expect("slot index + 1 is non-zero"),
+            index: NonZeroU8::new(index as u8 + 1).expect("slot index + 1 is non-zero"),
             #[cfg(debug_assertions)]
             generation: self.generations[index],
         }
@@ -231,6 +241,13 @@ impl<T> Pool<T> {
     /// now live, not at 0, so an index reused after a `reorder_and_shrink` cannot match
     /// a handle taken before it.
     pub fn grow(&mut self, extra: Vec<T>) {
+        assert!(
+            self.slots.len().saturating_add(extra.len()) <= u8::MAX as usize,
+            "grown pool size {} + {} exceeds maximum {}",
+            self.slots.len(),
+            extra.len(),
+            u8::MAX
+        );
         #[cfg(debug_assertions)]
         {
             // Past every generation now live: `grow` after `reorder_and_shrink` reuses
@@ -422,8 +439,18 @@ mod tests {
     fn an_optional_handle_costs_no_more_than_a_handle() {
         // `Id`'s field is `slot + 1`, so `None` is the zero and needs no discriminant.
         assert_eq!(size_of::<Option<Id>>(), size_of::<Id>());
-        // The bias is invisible from outside: slot 0 round-trips.
+        #[cfg(not(debug_assertions))]
+        assert_eq!(size_of::<Option<Id>>(), 1);
+        // The bias is invisible from outside: slot 0 round-trips, and slot 254 (max) works.
         assert_eq!(pool_of(1).id(0).index(), 0);
+        let p = pool_of(u8::MAX as usize);
+        assert_eq!(p.id(254).index(), 254);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn pool_rejects_more_than_255_slots() {
+        let _ = pool_of(256);
     }
 
     #[test]
@@ -488,7 +515,7 @@ mod tests {
         let (_slot, rest) = p.mut_and_rest(cur);
         for i in [0usize, 1, 3, 4] {
             let id = Id {
-                index: NonZeroU32::new(i as u32 + 1).unwrap(),
+                index: NonZeroU8::new(i as u8 + 1).unwrap(),
                 #[cfg(debug_assertions)]
                 generation: 0,
             };

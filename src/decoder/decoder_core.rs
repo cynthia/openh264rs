@@ -156,8 +156,7 @@ use crate::decoder::decoder_context::{
 };
 pub use crate::decoder::nalu::SAccessUnit;
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct SLayerInfo {
     pub sNalHeaderExt: SNalUnitHeaderExt,
     pub sSliceInLayer: SSlice,
@@ -721,7 +720,12 @@ fn DerivePictureOrderCountForNal(pCtx: &mut SWelsDecoderContext, nal_idx: Option
     let Some((sps_ref, sh, is_idr, nal_ref_idc)) = nal_idx
         .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
         .map(|nal| {
-            let sh = nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
+            let sh = nal
+                .sNalData
+                .sVclNal
+                .sSliceHeaderExt
+                .sSliceHeader
+                .clone();
             let is_idr = nal.sNalHeaderExt.bIdrFlag
                 || nal.sNalHeaderExt.sNalUnitHeader.eNalUnitType == NAL_UNIT_CODED_SLICE_IDR;
             let nal_ref_idc = nal.sNalHeaderExt.sNalUnitHeader.uiNalRefIdc;
@@ -730,11 +734,11 @@ fn DerivePictureOrderCountForNal(pCtx: &mut SWelsDecoderContext, nal_idx: Option
     else {
         return 0;
     };
-    let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, sps_ref).copied() else {
+    let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, sps_ref) else {
         return 0;
     };
     let (_, _, frame_poc) =
-        DerivePictureOrderCount(&sps, &sh, is_idr, nal_ref_idc, &mut pCtx.pLastDecPicInfo);
+        DerivePictureOrderCount(sps, &sh, is_idr, nal_ref_idc, &mut pCtx.pLastDecPicInfo);
     frame_poc
 }
 
@@ -818,7 +822,7 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
         }
 
         if pCtx.pPicBuff.is_none() {
-            let Some(pool) = CreatePicBuffLazy(
+            let Some(pool) = CreatePicBuffLazyZeroed(
                 crate::decoder::decoder_context::parse_only(&pCtx.pParam),
                 iPicBufSize,
                 iPicWidth,
@@ -953,7 +957,7 @@ use crate::decoder::nalu::{
 };
 use crate::decoder::parse_mb_syn_cavlc::InitVlcTable;
 use crate::decoder::pic_queue::{
-    CreatePicBuffLazy, DecreasePicBuff, IncreasePicBuff, IncreasePicBuffLazy,
+    CreatePicBuffLazyZeroed, DecreasePicBuff, IncreasePicBuff, IncreasePicBuffLazy,
 };
 #[cfg(test)]
 use crate::decoder::pic_queue::CreatePicBuff;
@@ -1405,7 +1409,7 @@ pub fn ParsePredWeightedTable(
                 ERR_INFO_INVALID_LUMA_LOG2_WEIGHT_DENOM,
             );
         }
-        pSh.sPredWeightTable.uiLumaLog2WeightDenom = uiCode;
+        let luma_denom = uiCode;
 
         // `Option`, not a defaulted scalar: the two arms below need "no SPS" and
         // "monochrome SPS" kept apart, and they treat them in opposite directions —
@@ -1413,6 +1417,12 @@ pub fn ParsePredWeightedTable(
         // because there is none. Collapsing them desynchronises the slice header.
         let uiChromaArrayType =
             sps_of(&pCtx.sSpsPpsCtx, pSh.sps_ref).map(|sps| sps.uiChromaArrayType);
+
+        let pwt = std::sync::Arc::make_mut(
+            pSh.sPredWeightTable
+                .get_or_insert_with(|| std::sync::Arc::new(SPredWeightTable::default())),
+        );
+        pwt.uiLumaLog2WeightDenom = luma_denom;
 
         if uiChromaArrayType.is_some_and(|t| t != 0) {
             if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
@@ -1424,13 +1434,10 @@ pub fn ParsePredWeightedTable(
                     ERR_INFO_INVALID_CHROMA_LOG2_WEIGHT_DENOM,
                 );
             }
-            pSh.sPredWeightTable.uiChromaLog2WeightDenom = uiCode;
+            pwt.uiChromaLog2WeightDenom = uiCode;
         }
 
-        if (pSh.sPredWeightTable.uiLumaLog2WeightDenom
-            | pSh.sPredWeightTable.uiChromaLog2WeightDenom)
-            > 7
-        {
+        if (pwt.uiLumaLog2WeightDenom | pwt.uiChromaLog2WeightDenom) > 7 {
             return ERR_NONE;
         }
 
@@ -1453,7 +1460,7 @@ pub fn ParsePredWeightedTable(
                             ERR_INFO_INVALID_LUMA_WEIGHT,
                         );
                     }
-                    pSh.sPredWeightTable.sPredList[iList].iLumaWeight[i] = iCode;
+                    pwt.sPredList[iList].iLumaWeight[i] = iCode;
 
                     if BsGetSe(buf, pBs, &mut iCode) != ERR_NONE {
                         return ERR_INFO_INVALID_ACCESS;
@@ -1464,11 +1471,10 @@ pub fn ParsePredWeightedTable(
                             ERR_INFO_INVALID_LUMA_OFFSET,
                         );
                     }
-                    pSh.sPredWeightTable.sPredList[iList].iLumaOffset[i] = iCode;
+                    pwt.sPredList[iList].iLumaOffset[i] = iCode;
                 } else {
-                    pSh.sPredWeightTable.sPredList[iList].iLumaWeight[i] =
-                        1 << pSh.sPredWeightTable.uiLumaLog2WeightDenom;
-                    pSh.sPredWeightTable.sPredList[iList].iLumaOffset[i] = 0;
+                    pwt.sPredList[iList].iLumaWeight[i] = 1 << pwt.uiLumaLog2WeightDenom;
+                    pwt.sPredList[iList].iLumaOffset[i] = 0;
                 }
 
                 if uiChromaArrayType == Some(0) {
@@ -1489,7 +1495,7 @@ pub fn ParsePredWeightedTable(
                                 ERR_INFO_INVALID_CHROMA_WEIGHT,
                             );
                         }
-                        pSh.sPredWeightTable.sPredList[iList].iChromaWeight[i][j] = iCode;
+                        pwt.sPredList[iList].iChromaWeight[i][j] = iCode;
 
                         if BsGetSe(buf, pBs, &mut iCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
@@ -1500,13 +1506,13 @@ pub fn ParsePredWeightedTable(
                                 ERR_INFO_INVALID_CHROMA_OFFSET,
                             );
                         }
-                        pSh.sPredWeightTable.sPredList[iList].iChromaOffset[i][j] = iCode;
+                        pwt.sPredList[iList].iChromaOffset[i][j] = iCode;
                     }
                 } else {
                     for j in 0..2 {
-                        pSh.sPredWeightTable.sPredList[iList].iChromaWeight[i][j] =
-                            1 << pSh.sPredWeightTable.uiChromaLog2WeightDenom;
-                        pSh.sPredWeightTable.sPredList[iList].iChromaOffset[i][j] = 0;
+                        pwt.sPredList[iList].iChromaWeight[i][j] =
+                            1 << pwt.uiChromaLog2WeightDenom;
+                        pwt.sPredList[iList].iChromaOffset[i][j] = 0;
                     }
                 }
             }
@@ -1616,6 +1622,7 @@ pub fn ParseRefPicListReordering(
             pRefPicListReordering.bRefPicListReorderingFlag[iList] = uiCode != 0;
 
             if pRefPicListReordering.bRefPicListReorderingFlag[iList] {
+                let reord = pRefPicListReordering.entries_mut();
                 let mut iIdx = 0;
                 loop {
                     if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
@@ -1628,8 +1635,7 @@ pub fn ParseRefPicListReordering(
                             ERR_INFO_INVALID_REF_REORDERING,
                         );
                     }
-                    pRefPicListReordering.sReorderingSyn[iList][iIdx].uiReorderingOfPicNumsIdc =
-                        kuiIdc as _;
+                    reord[iList][iIdx].uiReorderingOfPicNumsIdc = kuiIdc as _;
 
                     if kuiIdc == 3 {
                         break;
@@ -1650,8 +1656,7 @@ pub fn ParseRefPicListReordering(
                                 ERR_INFO_INVALID_REF_REORDERING,
                             );
                         }
-                        pRefPicListReordering.sReorderingSyn[iList][iIdx].uiAbsDiffPicNumMinus1 =
-                            uiCode;
+                        reord[iList][iIdx].uiAbsDiffPicNumMinus1 = uiCode;
                     } else if kuiIdc == 2 {
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
@@ -1662,8 +1667,7 @@ pub fn ParseRefPicListReordering(
                                 ERR_INFO_INVALID_REF_REORDERING,
                             );
                         }
-                        pRefPicListReordering.sReorderingSyn[iList][iIdx].uiLongTermPicNum =
-                            uiCode as u16;
+                        reord[iList][iIdx].uiLongTermPicNum = uiCode as u16;
                     }
                     iIdx += 1;
                 }
@@ -1713,6 +1717,7 @@ pub fn ParseDecRefPicMarking(
             }
             kpRefMarking.bAdaptiveRefPicMarkingModeFlag = uiCode != 0;
             if kpRefMarking.bAdaptiveRefPicMarkingModeFlag {
+                let mmco = kpRefMarking.mmco_mut();
                 let mut iIdx = 0;
                 let mut bAllowMmco5 = true;
                 let mut bMmco4Exist = false;
@@ -1724,7 +1729,7 @@ pub fn ParseDecRefPicMarking(
                         return ERR_INFO_INVALID_ACCESS;
                     }
                     let kuiMmco = uiCode;
-                    kpRefMarking.sMmcoRef[iIdx].uiMmcoType = kuiMmco;
+                    mmco[iIdx].uiMmcoType = kuiMmco;
                     if kuiMmco == MMCO_END {
                         break;
                     }
@@ -1733,16 +1738,15 @@ pub fn ParseDecRefPicMarking(
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iDiffOfPicNum = 1 + (uiCode as i32);
-                        kpRefMarking.sMmcoRef[iIdx].iShortFrameNum = (pSh.iFrameNum
-                            - kpRefMarking.sMmcoRef[iIdx].iDiffOfPicNum)
+                        mmco[iIdx].iDiffOfPicNum = 1 + (uiCode as i32);
+                        mmco[iIdx].iShortFrameNum = (pSh.iFrameNum - mmco[iIdx].iDiffOfPicNum)
                             & ((1 << uiLog2MaxFrameNum) - 1);
                     } else if kuiMmco == MMCO_LONG2UNUSED {
                         bAllowMmco5 = false;
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        kpRefMarking.sMmcoRef[iIdx].uiLongTermPicNum = uiCode;
+                        mmco[iIdx].uiLongTermPicNum = uiCode;
                     }
                     if kuiMmco == MMCO_SHORT2LONG || kuiMmco == MMCO_LONG {
                         if kuiMmco == MMCO_LONG {
@@ -1754,7 +1758,7 @@ pub fn ParseDecRefPicMarking(
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iLongTermFrameIdx = uiCode as i32;
+                        mmco[iIdx].iLongTermFrameIdx = uiCode as i32;
                     } else if kuiMmco == MMCO_SET_MAX_LONG {
                         if bMmco4Exist {
                             return -1;
@@ -1770,7 +1774,7 @@ pub fn ParseDecRefPicMarking(
                                 ERR_INFO_INVALID_REF_MARKING,
                             );
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iMaxLongTermFrameIdx = iMaxLongTermFrameIdx;
+                        mmco[iIdx].iMaxLongTermFrameIdx = iMaxLongTermFrameIdx;
                     } else if kuiMmco == MMCO_RESET {
                         if !bAllowMmco5 || bMmco5Exist {
                             return -1;
@@ -3352,7 +3356,12 @@ pub fn WelsDecodeAccessUnitEnd(pCtx: &mut SWelsDecoderContext) {
         if let Some(pCurNal) = pCurAu.node(endIdx) {
             let last = (
                 pCurNal.sNalHeaderExt,
-                pCurNal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader,
+                pCurNal
+                    .sNalData
+                    .sVclNal
+                    .sSliceHeaderExt
+                    .sSliceHeader
+                    .clone(),
             );
             {
                 let info = &mut pCtx.pLastDecPicInfo;
@@ -3809,6 +3818,60 @@ pub fn WelsDecodeBs(
     pCtx.iErrorCode
 }
 
+#[cold]
+#[inline(never)]
+fn materialize_unwritten_128(
+    pDec: &mut crate::decoder::picture::SPicture,
+    dq: Option<&DqLayerState>,
+    iTotalNumMbRec: i32,
+) {
+    if iTotalNumMbRec <= 0 {
+        pDec.fill_planes_128();
+    } else if let Some(dq) = dq {
+        pDec.fill_unwritten_128(
+            dq.grid.mb_correctly_decoded_flag.as_slice(),
+            dq.iMbWidth.max(0) as usize,
+            dq.iMbHeight.max(0) as usize,
+        );
+    } else {
+        pDec.fill_planes_128();
+    }
+}
+
+/// Marks `pRefPicture` dirty lists and materializes neutral gray (`128`) on a freshly
+/// zero-allocated destination if a malformed slice references `pDec` itself.
+#[inline(always)]
+fn prepare_pic_for_slice_recon(
+    pCtx: &mut SWelsDecoderContext,
+    dq: Option<&DqLayerState>,
+    eSliceType: crate::decoder::slice::EWelsSliceType,
+) {
+    let dec_id = pCtx.pDec;
+    let rec = pCtx.iTotalNumMbRec;
+    let needs_self_ref_check = if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, dec_id) {
+        if eSliceType != I_SLICE {
+            pDec.ref_pic_dirty[LIST_0] = true;
+            if eSliceType == B_SLICE {
+                pDec.ref_pic_dirty[LIST_1] = true;
+            }
+            pDec.planes_zero_init || pDec.borders_zero_init
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if needs_self_ref_check
+        && (LIST_0..LIST_A).any(|l| {
+            let cnt = (pCtx.sRefPic.uiRefCount[l] as usize).min(MAX_DPB_COUNT);
+            pCtx.sRefPic.pRefList[l][..cnt].contains(&dec_id)
+        })
+        && let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, dec_id)
+    {
+        materialize_unwritten_128(pDec, dq, rec);
+    }
+}
+
 /// Populates `pDqLayer.sLayerInfo` and slice metadata straight from `pNalUnit`, copying
 /// `sSliceHeaderExt` into `pDqLayer` once instead of through a temporary `SLayerInfo`.
 fn init_dq_layer_info_from_nal(
@@ -3832,7 +3895,7 @@ fn init_dq_layer_info_from_nal(
     pDqLayer.sLayerInfo.pps_id = pSh.pps_id;
     pDqLayer.sLayerInfo.subset_sps_id = pShExt.subset_sps_id;
     let slice = &mut pDqLayer.sLayerInfo.sSliceInLayer;
-    slice.sSliceHeaderExt = *pShExt;
+    slice.sSliceHeaderExt = pShExt.clone();
     slice.iLastMbQp = pSh.iSliceQp;
     slice.iMbSkipRun = 0;
     slice.iTotalMbInCurSlice = 0;
@@ -3848,8 +3911,8 @@ fn init_dq_layer_info_from_nal(
     pDqLayer.bUseWeightedBiPredIdc = false;
 
     if kuiQualityId == BASE_QUALITY_ID {
-        pDqLayer.sRefPicListReordering = Some(pSh.pRefPicListReordering);
-        pDqLayer.sRefPicMarking = Some(pSh.sRefMarking);
+        pDqLayer.sRefPicListReordering = Some(pSh.pRefPicListReordering.clone());
+        pDqLayer.sRefPicMarking = Some(pSh.sRefMarking.clone());
         if let Some((bWeightedPredFlag, uiWeightedBipredIdc)) =
             pps_of(&pCtx.sSpsPpsCtx, pSh.pps_id)
                 .map(|pps| (pps.bWeightedPredFlag, pps.uiWeightedBipredIdc))
@@ -3857,7 +3920,12 @@ fn init_dq_layer_info_from_nal(
             pDqLayer.bUseWeightPredictionFlag = bWeightedPredFlag;
             pDqLayer.bUseWeightedBiPredIdc = uiWeightedBipredIdc != 0;
             if bWeightedPredFlag || uiWeightedBipredIdc != 0 {
-                pDqLayer.sPredWeightTable = Some(pSh.sPredWeightTable);
+                pDqLayer.sPredWeightTable = Some(
+                    pSh.sPredWeightTable
+                        .as_deref()
+                        .copied()
+                        .unwrap_or_default(),
+                );
             }
         }
     }
@@ -4067,7 +4135,10 @@ pub fn DecodeCurrentAccessUnit(
                     // starts with "no reference" everywhere rather than with the
                     // previous tenant's handles.
                     for listIdx in LIST_0..LIST_A {
-                        pDec.pRefPicture[listIdx].as_mut_slice().fill([None; 4]);
+                        if pDec.ref_pic_dirty[listIdx] {
+                            pDec.pRefPicture[listIdx].as_mut_slice().fill([None; 4]);
+                            pDec.ref_pic_dirty[listIdx] = false;
+                        }
                     }
                     pDec.iMbEcedNum = 0;
                     pDec.iMbEcedPropNum = 0;
@@ -4280,6 +4351,9 @@ pub fn DecodeCurrentAccessUnit(
                         ComputeColocatedTemporalScaling(pCtx, dq_cur.as_deref_mut());
                     }
 
+                    if iThreadCount <= 1 && bReconstructSlice {
+                        prepare_pic_for_slice_recon(pCtx, dq_cur.as_deref(), sh_slice_type);
+                    }
                     if let Some((dec_ret, con_ret)) = if iThreadCount <= 1
                         && bReconstructSlice
                         && pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE
@@ -4298,8 +4372,12 @@ pub fn DecodeCurrentAccessUnit(
                         }
                         if con_ret != ERR_NONE {
                             HandleReferenceLostL0(pCtx);
+                            let rec = pCtx.iTotalNumMbRec;
                             if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
                                 pDec.bIsComplete = false;
+                                if pDec.planes_zero_init || pDec.borders_zero_init {
+                                    materialize_unwritten_128(pDec, dq_cur.as_deref(), rec);
+                                }
                             }
                             break 'au con_ret;
                         }
@@ -4315,6 +4393,13 @@ pub fn DecodeCurrentAccessUnit(
                             bAllRefComplete = false;
                             HandleReferenceLostL0(pCtx);
                             if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                                let rec = pCtx.iTotalNumMbRec;
+                                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
+                                    && rec > 0
+                                    && (pDec.planes_zero_init || pDec.borders_zero_init)
+                                {
+                                    materialize_unwritten_128(pDec, dq_cur.as_deref(), rec);
+                                }
                                 if pCtx.iTotalNumMbRec == 0 {
                                     pCtx.pDec = None;
                                 }
@@ -4325,8 +4410,12 @@ pub fn DecodeCurrentAccessUnit(
                         if iThreadCount <= 1 && bReconstructSlice {
                             iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut());
                             if iRet != ERR_NONE {
+                                let rec = pCtx.iTotalNumMbRec;
                                 if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
                                     pDec.bIsComplete = false;
+                                    if pDec.planes_zero_init || pDec.borders_zero_init {
+                                        materialize_unwritten_128(pDec, dq_cur.as_deref(), rec);
+                                    }
                                 }
                                 break 'au iRet;
                             }
@@ -4385,6 +4474,12 @@ pub fn DecodeCurrentAccessUnit(
                         if NeedErrorCon(pCtx, dq_cur.as_deref_mut())
                             && ec_active_idc(&pCtx.pParam) != ERROR_CON_DISABLE
                         {
+                            let rec = pCtx.iTotalNumMbRec;
+                            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
+                                && (pDec.planes_zero_init || pDec.borders_zero_init)
+                            {
+                                materialize_unwritten_128(pDec, dq_cur.as_deref(), rec);
+                            }
                             ImplementErrorCon(pCtx, dq_cur.as_deref_mut());
                             let sps_dims_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
                                 .map(|sps| (sps.iMbWidth, sps.iMbHeight, sps.iSpsId));
@@ -4405,6 +4500,21 @@ pub fn DecodeCurrentAccessUnit(
                     }
                 }
 
+                if !pCtx.pParam.bParseOnly {
+                    let rec = pCtx.iTotalNumMbRec;
+                    let mb_total = dq_cur
+                        .as_deref()
+                        .map_or(0, |dq| dq.iMbWidth.saturating_mul(dq.iMbHeight));
+                    if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
+                        && pDec.planes_zero_init
+                    {
+                        if mb_total > 0 && rec >= mb_total {
+                            pDec.planes_zero_init = false;
+                        } else {
+                            materialize_unwritten_128(pDec, dq_cur.as_deref(), rec);
+                        }
+                    }
+                }
                 iRet = DecodeFrameConstruction(pCtx, dq_cur.as_deref(), ppDst, pDstInfo);
                 if iRet != ERR_NONE {
                     break 'au iRet;

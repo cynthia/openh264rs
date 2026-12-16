@@ -223,6 +223,19 @@ pub struct SPicture {
     /// picture is marked as a reference, and read back by `MapColToList0` when a
     /// later B slice uses temporal direct mode.
     pub pRefPic: [[Option<PicId>; 17]; LIST_A],
+
+    /// `true` while newly zero-allocated active plane samples have not yet been fully
+    /// overwritten by decoded pixels or lazily materialized to neutral gray (`128`).
+    pub(crate) planes_zero_init: bool,
+
+    /// `true` while newly zero-allocated border padding has not yet been overwritten by
+    /// [`expand_as_reference`](Self::expand_as_reference) or lazy `128` fill.
+    pub(crate) borders_zero_init: bool,
+
+    /// Whether `pRefPicture[list]` may contain `Some(_)` handles from an earlier frame.
+    /// Starts `false` on fresh all-`None` allocations and lets `DecodeCurrentAccessUnit`
+    /// skip redundant full-picture `fill([None; 4])` clears.
+    pub(crate) ref_pic_dirty: [bool; LIST_A],
 }
 
 impl Default for SPicture {
@@ -270,6 +283,9 @@ impl Default for SPicture {
             pRefIndex: [MbArray::empty(), MbArray::empty()],
             pRefPicture: [MbArray::empty(), MbArray::empty()],
             pRefPic: [[None; 17]; LIST_A],
+            planes_zero_init: false,
+            borders_zero_init: false,
+            ref_pic_dirty: [false; LIST_A],
         }
     }
 }
@@ -347,6 +363,155 @@ impl SPicture {
     #[inline]
     pub(crate) fn set_pic_id(&mut self, id: PicId) {
         self.slot = Some(id);
+    }
+
+    /// Marks active planes and border padding as lazily OS-zeroed (needing `128` fill
+    /// only if read or finalized before being fully decoded and expanded).
+    #[inline]
+    pub(crate) fn mark_planes_zero_init(&mut self) {
+        self.planes_zero_init = true;
+        self.borders_zero_init = true;
+    }
+
+    /// Marks active planes and border padding as fully materialized (no lazy `128` fill needed).
+    #[inline]
+    pub(crate) fn mark_planes_initialized(&mut self) {
+        self.planes_zero_init = false;
+        self.borders_zero_init = false;
+    }
+
+    /// Cold fallback: fills all sample plane allocations with neutral gray (`128`),
+    /// matching `alloc_picture`'s eager initialization.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill_planes_128(&mut self) {
+        for i in 0..3 {
+            let plane = self.plane_mut(i);
+            if !plane.is_empty() {
+                plane.as_mut_slice().fill(128);
+            }
+        }
+        self.planes_zero_init = false;
+        self.borders_zero_init = false;
+    }
+
+    /// Cold fallback: fills only the padded border region (and any trailing alignment rows)
+    /// with neutral gray (`128`), preserving decoded active pixels.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill_borders_128(&mut self) {
+        if !self.borders_zero_init {
+            return;
+        }
+        let specs = [
+            (
+                0usize,
+                self.iWidthInPixel.max(0) as usize,
+                self.iHeightInPixel.max(0) as usize,
+                PADDING_LENGTH as usize,
+            ),
+            (
+                1,
+                (self.iWidthInPixel.max(0) >> 1) as usize,
+                (self.iHeightInPixel.max(0) >> 1) as usize,
+                (PADDING_LENGTH >> 1) as usize,
+            ),
+            (
+                2,
+                (self.iWidthInPixel.max(0) >> 1) as usize,
+                (self.iHeightInPixel.max(0) >> 1) as usize,
+                (PADDING_LENGTH >> 1) as usize,
+            ),
+        ];
+        for (i, w, h, pad) in specs {
+            let plane = self.plane_mut(i);
+            if plane.is_empty() {
+                continue;
+            }
+            let stride = plane.stride();
+            let lead = plane.lead();
+            let origin = plane.origin();
+            let buf = plane.as_mut_slice();
+            let top_end = lead.saturating_add(pad * stride).min(buf.len());
+            buf[..top_end].fill(128);
+            for r in 0..h {
+                let row_start = origin + r * stride;
+                if row_start < pad || row_start + w > buf.len() {
+                    break;
+                }
+                buf[row_start - pad..row_start].fill(128);
+                let right_end = (row_start - pad + stride).min(buf.len());
+                buf[row_start + w..right_end].fill(128);
+            }
+            let bot_start = lead
+                .saturating_add((pad + h).saturating_mul(stride))
+                .min(buf.len());
+            buf[bot_start..].fill(128);
+        }
+        self.borders_zero_init = false;
+    }
+
+    /// Cold fallback: for a fresh OS-zeroed picture that did not decode every macroblock
+    /// cleanly (or is referenced mid-frame), fills every undecoded macroblock and any
+    /// unexpanded border with neutral gray (`128`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill_unwritten_128(
+        &mut self,
+        decoded: &[bool],
+        mb_width: usize,
+        mb_height: usize,
+    ) {
+        if !self.planes_zero_init && !self.borders_zero_init {
+            return;
+        }
+        let mb_total = mb_width.saturating_mul(mb_height);
+        if decoded.is_empty() || mb_total == 0 {
+            self.fill_planes_128();
+            return;
+        }
+        if self.planes_zero_init {
+            for mb_y in 0..mb_height {
+                for mb_x in 0..mb_width {
+                    let xy = mb_y * mb_width + mb_x;
+                    if decoded.get(xy).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let y0 = mb_y * 16;
+                    let x0 = mb_x * 16;
+                    let py = self.plane_mut(0);
+                    if !py.is_empty() {
+                        let stride = py.stride();
+                        let origin = py.origin();
+                        let buf = py.as_mut_slice();
+                        for r in 0..16 {
+                            let s = origin + (y0 + r) * stride + x0;
+                            if s + 16 <= buf.len() {
+                                buf[s..s + 16].fill(128);
+                            }
+                        }
+                    }
+                    let cy0 = mb_y * 8;
+                    let cx0 = mb_x * 8;
+                    for ci in 1..=2 {
+                        let pc = self.plane_mut(ci);
+                        if !pc.is_empty() {
+                            let stride = pc.stride();
+                            let origin = pc.origin();
+                            let buf = pc.as_mut_slice();
+                            for r in 0..8 {
+                                let s = origin + (cy0 + r) * stride + cx0;
+                                if s + 8 <= buf.len() {
+                                    buf[s..s + 8].fill(128);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.planes_zero_init = false;
+        }
+        self.fill_borders_128();
     }
 }
 
@@ -440,6 +605,7 @@ impl SPicture {
                 pad,
             );
         }
+        self.borders_zero_init = false;
     }
 }
 

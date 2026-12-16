@@ -74,6 +74,7 @@ struct LazyPicSpec {
     parse_only: bool,
     width: i32,
     height: i32,
+    eager_fill_128: bool,
 }
 
 /// The decoder's recycled picture pool — C++ `SPicBuff` (`pic_queue.h:45-49`).
@@ -389,9 +390,13 @@ impl PicPool {
         for index in (cursor + 1..capacity).chain(0..wrap_end) {
             let id = self.id(index as usize);
             if self.slots.get(id).is_none() {
-                let Some(mut pic) =
-                    alloc_picture_colored(spec.parse_only, spec.width, spec.height, Some(index as usize))
-                else {
+                let Some(mut pic) = alloc_picture_colored(
+                    spec.parse_only,
+                    spec.width,
+                    spec.height,
+                    Some(index as usize),
+                    spec.eager_fill_128,
+                ) else {
                     self.cursor = (cursor + 1).min(capacity);
                     return None;
                 };
@@ -492,11 +497,21 @@ use crate::safe::pool::Id;
 ///
 /// `try_reserve_exact` reports an allocation failure, which every caller tests for,
 /// rather than aborting the process as `vec![fill; len]` would.
+const MAX_ZEROED_PLANE_BYTES: usize = 1usize << 30;
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn try_filled(len: usize, fill: u8) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).ok()?;
     buf.resize(len, fill);
     Some(buf)
+}
+
+fn try_zeroed(len: usize) -> Option<Vec<u8>> {
+    if len > MAX_ZEROED_PLANE_BYTES {
+        return None;
+    }
+    Some(vec![0u8; len])
 }
 
 /// Extra headroom per plane used to align logical `(0, 0)` to a distinct 64-byte
@@ -518,7 +533,16 @@ fn plane_color_lead(buf: &[u8], base_origin: usize, slot_idx: usize, plane_idx: 
 /// `None` on allocation failure.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn alloc_picture(bParseOnly: bool, kiPicWidth: i32, kiPicHeight: i32) -> Option<Box<SPicture>> {
-    alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, None)
+    alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, None, true)
+}
+
+#[cfg(test)]
+pub(crate) fn alloc_picture_zeroed(
+    bParseOnly: bool,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+) -> Option<Box<SPicture>> {
+    alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, None, false)
 }
 
 fn alloc_picture_colored(
@@ -526,7 +550,15 @@ fn alloc_picture_colored(
     kiPicWidth: i32,
     kiPicHeight: i32,
     color_slot: Option<usize>,
+    eager_fill_128: bool,
 ) -> Option<Box<SPicture>> {
+    if kiPicWidth < 0
+        || kiPicHeight < 0
+        || kiPicWidth > i32::MAX - 256
+        || kiPicHeight > i32::MAX - 256
+    {
+        return None;
+    }
     let iPicWidth = WELS_ALIGN(
         kiPicWidth + (PADDING_LENGTH << 1),
         PICTURE_RESOLUTION_ALIGNMENT,
@@ -538,8 +570,8 @@ fn alloc_picture_colored(
     let iPicChromaWidth = iPicWidth >> 1;
     let iPicChromaHeight = iPicHeight >> 1;
 
-    let iLumaSize = iPicWidth * iPicHeight;
-    let iChromaSize = iPicChromaWidth * iPicChromaHeight;
+    let iLumaSize = iPicWidth.checked_mul(iPicHeight).unwrap_or(-1);
+    let iChromaSize = iPicChromaWidth.checked_mul(iPicChromaHeight).unwrap_or(-1);
 
     let planes: [PaddedPlane; 3] = if bParseOnly {
         // A parse-only decode reconstructs nothing: strides from the geometry, no
@@ -552,6 +584,9 @@ fn alloc_picture_colored(
     } else {
         // One allocation per plane, each filled with 128. Nothing walks from one
         // plane into the next, so the planes need not be contiguous.
+        if iLumaSize < 0 || iChromaSize < 0 {
+            return None;
+        }
         let slack = if color_slot.is_some() {
             PLANE_COLOR_SLACK
         } else {
@@ -559,11 +594,15 @@ fn alloc_picture_colored(
         };
         let luma_len = (iLumaSize as usize).checked_add(slack)?;
         let chroma_len = (iChromaSize as usize).checked_add(slack)?;
-        let (Some(y), Some(u), Some(v)) = (
-            try_filled(luma_len, 128),
-            try_filled(chroma_len, 128),
-            try_filled(chroma_len, 128),
-        ) else {
+        let alloc = |n: usize| {
+            if eager_fill_128 {
+                try_filled(n, 128)
+            } else {
+                try_zeroed(n)
+            }
+        };
+        let (Some(y), Some(u), Some(v)) = (alloc(luma_len), alloc(chroma_len), alloc(chroma_len))
+        else {
             return None;
         };
         // Both base origins are `pad*stride + pad` — luma at pad 32, chroma at pad 16.
@@ -644,6 +683,9 @@ fn alloc_picture_colored(
     pic.iFrameNum = -1;
     pic.iRefCount = 0;
     pic.pSetUnRef = None;
+    if !bParseOnly && !eager_fill_128 {
+        pic.mark_planes_zero_init();
+    }
 
     Some(pic)
 }
@@ -673,11 +715,33 @@ fn valid_lazy_dims(kiPicWidth: i32, kiPicHeight: i32) -> bool {
 
 /// Allocates a [`PicPool`] with `kiSize` empty (`None`) slots that are materialized
 /// on demand in [`PicPool::prefetch_free`] via [`alloc_picture`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn CreatePicBuffLazy(
     bParseOnly: bool,
     kiSize: i32,
     kiPicWidth: i32,
     kiPicHeight: i32,
+) -> Option<Box<PicPool>> {
+    create_pic_buff_lazy_with_fill(bParseOnly, kiSize, kiPicWidth, kiPicHeight, true)
+}
+
+/// Like [`CreatePicBuffLazy`], but materializes slots with OS-zeroed (`calloc`) sample
+/// planes instead of an eager `128` fill (matching `expl1b`).
+pub(crate) fn CreatePicBuffLazyZeroed(
+    bParseOnly: bool,
+    kiSize: i32,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+) -> Option<Box<PicPool>> {
+    create_pic_buff_lazy_with_fill(bParseOnly, kiSize, kiPicWidth, kiPicHeight, false)
+}
+
+fn create_pic_buff_lazy_with_fill(
+    bParseOnly: bool,
+    kiSize: i32,
+    kiPicWidth: i32,
+    kiPicHeight: i32,
+    eager_fill_128: bool,
 ) -> Option<Box<PicPool>> {
     if !valid_lazy_dims(kiPicWidth, kiPicHeight) {
         return None;
@@ -695,6 +759,7 @@ pub(crate) fn CreatePicBuffLazy(
             parse_only: bParseOnly,
             width: kiPicWidth,
             height: kiPicHeight,
+            eager_fill_128,
         }),
     }))
 }
@@ -722,10 +787,12 @@ pub(crate) fn IncreasePicBuffLazy(
     }
     extra.resize_with(add, || None);
     pool.slots.grow(extra);
+    let eager_fill_128 = pool.lazy.map_or(true, |s| s.eager_fill_128);
     pool.lazy = Some(LazyPicSpec {
         parse_only: bParseOnly,
         width: kiPicWidth,
         height: kiPicHeight,
+        eager_fill_128,
     });
     ERR_NONE
 }
@@ -747,8 +814,13 @@ pub fn CreatePicBuff(
 
     {
         for slot_idx in 0..kiSize {
-            let pic =
-                alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, Some(slot_idx as usize))?;
+            let pic = alloc_picture_colored(
+                bParseOnly,
+                kiPicWidth,
+                kiPicHeight,
+                Some(slot_idx as usize),
+                false,
+            )?;
             slots.push(Some(pic));
         }
 
@@ -778,9 +850,13 @@ pub fn IncreasePicBuff(
 
     let mut extra: Vec<PicSlot> = Vec::new();
     for slot_idx in kiOldSize..kiNewSize {
-        let Some(pic) =
-            alloc_picture_colored(bParseOnly, kiPicWidth, kiPicHeight, Some(slot_idx as usize))
-        else {
+        let Some(pic) = alloc_picture_colored(
+            bParseOnly,
+            kiPicWidth,
+            kiPicHeight,
+            Some(slot_idx as usize),
+            false,
+        ) else {
             return ERR_INFO_OUT_OF_MEMORY;
         };
         extra.push(Some(pic));
@@ -1380,5 +1456,37 @@ mod tests {
 
         let pool = ctx.pPicBuff.take();
         DestroyPicBuff(&mut ctx, pool);
+    }
+
+    #[test]
+    fn alloc_picture_zeroed_lazy_fills_unwritten_mbs_and_borders() {
+        for slot in [None, Some(2)] {
+            let mut pic = alloc_picture_colored(false, 32, 16, slot, false).expect("zeroed pic");
+            assert!(pic.planes_zero_init);
+            assert!(pic.borders_zero_init);
+            assert_eq!(pic.ref_pic_dirty, [false, false]);
+            assert!(pic.plane(0).as_slice().iter().all(|&b| b == 0));
+
+            for r in 0..16 {
+                pic.plane_mut(0).row_mut(r as isize, 0, 16).fill(77);
+            }
+            for r in 0..8 {
+                pic.plane_mut(1).row_mut(r as isize, 0, 8).fill(55);
+                pic.plane_mut(2).row_mut(r as isize, 0, 8).fill(33);
+            }
+            pic.fill_unwritten_128(&[true, false], 2, 1);
+            assert!(!pic.planes_zero_init);
+            assert!(!pic.borders_zero_init);
+            assert_eq!(pic.plane(0).at(0, 0), 77);
+            assert_eq!(pic.plane(0).at(15, 15), 77);
+            assert_eq!(pic.plane(0).at(16, 0), 128);
+            assert_eq!(pic.plane(0).at(-32, -32), 128);
+            assert_eq!(pic.plane(1).at(0, 0), 55);
+            assert_eq!(pic.plane(1).at(8, 0), 128);
+            assert_eq!(pic.plane(2).at(0, 0), 33);
+            assert_eq!(pic.plane(2).at(8, 0), 128);
+            assert_eq!(pic.plane(1).at(-16, -16), 128);
+        }
+        assert!(alloc_picture_zeroed(false, i32::MAX, 16).is_none());
     }
 }

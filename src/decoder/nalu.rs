@@ -241,8 +241,7 @@ pub type SNalUnitHeaderExt = TagNalUnitHeaderExt;
 /// offset into the decoder's `sRawData` — the **RBSP**, which is what the
 /// slice reader wants. [`iNalPos`](Self::iNalPos) is the other one: the offset into
 /// `sSavedData` of this NAL's **EBSP**, which is what parse-only hands out.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SVclNal {
     pub sSliceHeaderExt: SSliceHeaderExt,
     pub sSliceBitsRead: BsReader,
@@ -257,8 +256,7 @@ pub struct SVclNal {
 /// Prefix NAL unit syntax elements (NAL type 14).
 ///
 /// Matches `TagPrefixNalUnit` / `SPrefixNalUnit` in `codec/decoder/core/inc/nal_prefix.h`.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TagPrefixNalUnit {
     pub sRefPicBaseMarking: SRefBasePicMarking,
     pub bStoreRefBasePicFlag: bool,
@@ -272,8 +270,7 @@ pub type SPrefixNalUnit = TagPrefixNalUnit;
 /// The payload inside [`SNalUnit`] — the C++'s
 /// `union { SVclNal sVclNal; SPrefixNalUnit sPrefixNal; }` as a struct. The NAL type in
 /// `sNalHeaderExt` is the discriminant.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SNalData {
     pub sVclNal: SVclNal,
     pub sPrefixNal: SPrefixNalUnit,
@@ -282,8 +279,7 @@ pub struct SNalData {
 /// In-memory representation of an individual NAL Unit.
 ///
 /// Matches `TagNalUnit` / `SNalUnit` in `codec/decoder/core/inc/nalu.h`.
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct TagNalUnit {
     pub sNalHeaderExt: SNalUnitHeaderExt,
     pub sNalData: SNalData,
@@ -1163,7 +1159,7 @@ pub fn ParseNalHeader(
                         .sPrefixNal
                         .bPrefixNalCorrectFlag
                     {
-                        let prefix = pCtx.sSpsPpsCtx.sPrefixNal;
+                        let prefix = pCtx.sSpsPpsCtx.sPrefixNal.clone();
                         if let Some(dst) =
                             cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(cur_idx))
                         {
@@ -1563,13 +1559,14 @@ pub fn ParseRefBasePicMarking(
     pRefBasePicMarking.bAdaptiveRefBasePicMarkingModeFlag = kbAdaptiveMarkingModeFlag;
 
     if kbAdaptiveMarkingModeFlag {
+        let mmco_base = pRefBasePicMarking.mmco_base_mut();
         let mut iIdx = 0;
         loop {
             if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE as u32 {
                 return ERR_INVALID_PARAMETERS;
             }
             let kuiMmco = uiCode;
-            pRefBasePicMarking.mmco_base[iIdx].uiMmcoType = kuiMmco;
+            mmco_base[iIdx].uiMmcoType = kuiMmco;
 
             if kuiMmco == MMCO_END {
                 break;
@@ -1578,13 +1575,13 @@ pub fn ParseRefBasePicMarking(
                 if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE as u32 {
                     return ERR_INVALID_PARAMETERS;
                 }
-                pRefBasePicMarking.mmco_base[iIdx].uiDiffOfPicNums = 1 + uiCode;
-                pRefBasePicMarking.mmco_base[iIdx].iShortFrameNum = 0;
+                mmco_base[iIdx].uiDiffOfPicNums = 1 + uiCode;
+                mmco_base[iIdx].iShortFrameNum = 0;
             } else if kuiMmco == MMCO_LONG2UNUSED {
                 if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE as u32 {
                     return ERR_INVALID_PARAMETERS;
                 }
-                pRefBasePicMarking.mmco_base[iIdx].uiLongTermPicNum = uiCode;
+                mmco_base[iIdx].uiLongTermPicNum = uiCode;
             }
             iIdx += 1;
             if iIdx >= MAX_MMCO_COUNT {
@@ -3177,7 +3174,7 @@ mod au_list_tests {
         cur_hdr.uiTemporalId = 1;
         assert!(CheckAccessUnitBoundaryExt(None, &hdr, &cur_hdr, &sh, &sh));
 
-        let mut cur_sh = sh;
+        let mut cur_sh = sh.clone();
         cur_sh.iFrameNum = 1;
         assert!(CheckAccessUnitBoundaryExt(None, &hdr, &hdr, &sh, &cur_sh));
     }
