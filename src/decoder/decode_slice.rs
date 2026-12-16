@@ -4678,6 +4678,77 @@ fn parse_chroma_ac_split_cold(
     ERR_NONE
 }
 
+/// Strip-hoisted CABAC slice metadata and cached chroma QP pair, avoiding per-MB
+/// `pps_of`, `active_sps`, `pRefs.resolve` (on P/B-skip), and `g_kuiChromaQpTable`
+/// lookups when `iQpDelta == 0`.
+#[derive(Clone, Copy)]
+struct CabacSliceMeta {
+    chroma_qp_off: [i32; 2],
+    scan_start: usize,
+    last_chroma_qp: [i8; 2],
+    transform8x8: bool,
+    is_mono: bool,
+    has_chroma: bool,
+    direct_8x8_inf: bool,
+    direct_spatial: bool,
+    p_skip_ref_lost: bool,
+    b_skip_ref_lost: bool,
+}
+
+impl CabacSliceMeta {
+    #[inline(always)]
+    fn calc_chroma_qp(luma_qp: i32, off: [i32; 2]) -> [i8; 2] {
+        [
+            g_kuiChromaQpTable[WELS_CLIP3(luma_qp + off[0], 0, 51) as usize] as i8,
+            g_kuiChromaQpTable[WELS_CLIP3(luma_qp + off[1], 0, 51) as usize] as i8,
+        ]
+    }
+
+    #[inline(never)]
+    fn new(pCtx: &SliceCtx<'_>, dq: &DqLayerState, pDec: &SPicture, pRefs: PicRefs<'_>) -> Self {
+        let sh_ext = &dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
+        let sh = &sh_ext.sSliceHeader;
+        let sh_pps = pCtx.pps_of(sh.pps_id);
+        let chroma_qp_off = sh_pps.map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
+        let transform8x8 = if dq.sLayerInfo.pps_id == sh.pps_id {
+            sh_pps.is_some_and(|p| p.bTransform8x8ModeFlag)
+        } else {
+            pCtx.pps_of(dq.sLayerInfo.pps_id)
+                .is_some_and(|p| p.bTransform8x8ModeFlag)
+        };
+        let active_sps = pCtx.active_sps();
+        let is_mono = active_sps.is_some_and(|sps| sps.uiChromaFormatIdc == 0);
+        let has_chroma = active_sps.is_some_and(|sps| sps.uiChromaFormatIdc != 0);
+        let direct_8x8_inf = active_sps.is_some_and(|sps| sps.bDirect8x8InferenceFlag);
+        let direct_spatial = sh.iDirectSpatialMvPredFlag != 0;
+        let last_chroma_qp =
+            Self::calc_chroma_qp(dq.sLayerInfo.sSliceInLayer.iLastMbQp, chroma_qp_off);
+        let is_pending = pCtx.iThreadCount > 1;
+        let complete0 = pRefs
+            .resolve(pCtx.ref_id(LIST_0, 0), Some(pDec))
+            .is_some_and(|p| p.bIsComplete || is_pending);
+        let complete1 = pRefs
+            .resolve(pCtx.ref_id(LIST_1, 0), Some(pDec))
+            .is_some_and(|p| p.bIsComplete || is_pending);
+        let p_skip_ref_lost = pCtx.bRPLRError || !complete0;
+        let b_skip_ref_lost = p_skip_ref_lost || !complete1;
+        Self {
+            chroma_qp_off,
+            scan_start: sh_ext.uiScanIdxStart as usize,
+            last_chroma_qp,
+            transform8x8,
+            is_mono,
+            has_chroma,
+            direct_8x8_inf,
+            direct_spatial,
+            p_skip_ref_lost,
+            b_skip_ref_lost,
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn WelsDecodeMbCabacResidualHelper(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
@@ -4685,24 +4756,11 @@ fn WelsDecodeMbCabacResidualHelper(
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     need_nzc_fill: bool,
-    iScanIdxStart: usize,
-    _iScanIdxEnd: usize,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
-        let sh_pps_id = dq
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .pps_id;
-        let sh_pps = pCtx.pps_of(sh_pps_id);
-        let pps_sh_chroma_qp_offset = sh_pps.map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-        let pps_layer_transform8x8 = if dq.sLayerInfo.pps_id == sh_pps_id {
-            sh_pps.is_some_and(|p| p.bTransform8x8ModeFlag)
-        } else {
-            pCtx.pps_of(dq.sLayerInfo.pps_id)
-                .is_some_and(|p| p.bTransform8x8ModeFlag)
-        };
+        let iScanIdxStart = meta.scan_start;
+        let pps_layer_transform8x8 = meta.transform8x8;
         let iMbXy = dq.iMbXyIndex as usize;
         let iMbXyIndex = dq.iMbXyIndex;
         let iMbWidth = dq.iMbWidth;
@@ -4724,10 +4782,9 @@ fn WelsDecodeMbCabacResidualHelper(
             }
         };
 
-        let active_sps = pCtx.active_sps();
-        let chroma_format_idc = active_sps.map_or(0, |sps| sps.uiChromaFormatIdc);
-        let is_mono = active_sps.is_some_and(|sps| sps.uiChromaFormatIdc == 0);
-        let direct_8x8_inf = active_sps.is_some_and(|sps| sps.bDirect8x8InferenceFlag);
+        let has_chroma = meta.has_chroma;
+        let is_mono = meta.is_mono;
+        let direct_8x8_inf = meta.direct_8x8_inf;
 
         let mut is_ts8x8 = false;
         let mut iQpDelta = 0i32;
@@ -4801,7 +4858,7 @@ fn WelsDecodeMbCabacResidualHelper(
             } else {
                 st.store(engine);
             }
-            uiCbpChroma = if chroma_format_idc != 0 {
+            uiCbpChroma = if has_chroma {
                 uiCbp >> 4
             } else {
                 0
@@ -4818,21 +4875,17 @@ fn WelsDecodeMbCabacResidualHelper(
             }
             let scaled_tcoeff_mb = dq.grid.scaled_tcoeff.get_mut(dq.tcoeff_index(iMbXy));
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
-            let new_qp = if iQpDelta == 0 {
-                last_qp
+            let (new_qp, chroma_qp_pair) = if iQpDelta == 0 {
+                (last_qp, meta.last_chroma_qp)
             } else {
                 let q = (last_qp + iQpDelta + 52) % 52;
                 dq.sLayerInfo.sSliceInLayer.iLastMbQp = q;
-                q
+                let cqp = CabacSliceMeta::calc_chroma_qp(q, meta.chroma_qp_off);
+                meta.last_chroma_qp = cqp;
+                (q, cqp)
             };
             let iLumaQp = dq.grid.luma_qp.get_mut(iMbXy);
             *iLumaQp = new_qp as i8;
-            let chroma_qp_pair = [
-                g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[0], 0, 51) as usize]
-                    as i8,
-                g_kuiChromaQpTable[WELS_CLIP3(new_qp + pps_sh_chroma_qp_offset[1], 0, 51) as usize]
-                    as i8,
-            ];
             *dq.grid.chroma_qp.get_mut(iMbXy) = chroma_qp_pair;
 
             if mb_type == MB_TYPE_INTRA16x16 {
@@ -5030,28 +5083,24 @@ fn WelsDecodeMbCabacResidualHelper(
             }
         } else {
             dq.grid.nzc.get_mut(iMbXy).fill(0);
-            let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
-            *dq.grid.luma_qp.get_mut(iMbXy) = last_qp as i8;
-            for i in 0..2 {
-                let idx = WELS_CLIP3(last_qp + pps_sh_chroma_qp_offset[i], 0, 51);
-                dq.grid.chroma_qp.get_mut(iMbXy)[i] = g_kuiChromaQpTable[idx as usize] as i8;
-            }
+            *dq.grid.luma_qp.get_mut(iMbXy) = dq.sLayerInfo.sSliceInLayer.iLastMbQp as i8;
+            *dq.grid.chroma_qp.get_mut(iMbXy) = meta.last_chroma_qp;
         }
 
         ERR_NONE
     }
 }
-pub fn WelsDecodeMbCabacISliceBaseMode0(
+#[inline(always)]
+fn WelsDecodeMbCabacISliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
     pNalCur: &mut SNalUnit,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
     _pRefs: PicRefs<'_>,
     uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
-        let iScanIdxStart = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxStart as usize;
-        let iScanIdxEnd = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxEnd as usize;
         let iMbXy = dq.iMbXyIndex as usize;
         let mut sNeighAvail = SWelsNeighAvail::default();
         let mut pNonZeroCount = [0u8; 48];
@@ -5068,7 +5117,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
 
         if uiMbType > 25 {
             return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
-        } else if pCtx.uiChromaFormatIdc() == 0
+        } else if !meta.has_chroma
             && ((uiMbType >= 5 && uiMbType <= 12) || (uiMbType >= 17 && uiMbType <= 24))
         {
             return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_TYPE);
@@ -5119,8 +5168,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
             &mut sNeighAvail,
             &mut pNonZeroCount,
             false,
-            iScanIdxStart,
-            iScanIdxEnd,
+            meta,
         );
         if ret != ERR_NONE {
             dq.grid.nzc.get_mut(iMbXy).fill(0);
@@ -5140,6 +5188,21 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
         ERR_NONE
     }
 }
+#[inline(never)]
+fn decode_cabac_i_mb(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
+) -> i32 {
+    WelsDecodeMbCabacISliceBaseMode0(pCtx, pNalCur, dq, pDec, pRefs, uiEosFlag, meta)
+}
+
+#[cold]
+#[inline(never)]
 pub fn WelsDecodeMbCabacISlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
@@ -5148,13 +5211,8 @@ pub fn WelsDecodeMbCabacISlice(
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
 ) -> i32 {
-    {
-        let ret = { WelsDecodeMbCabacISliceBaseMode0(pCtx, pNalCur, dq, pDec, pRefs, uiEosFlag) };
-        if ret != ERR_NONE {
-            return ret;
-        }
-        ERR_NONE
-    }
+    let mut meta = CabacSliceMeta::new(pCtx, dq, pDec, pRefs);
+    decode_cabac_i_mb(pCtx, dq, pDec, pRefs, pNalCur, uiEosFlag, &mut meta)
 }
 #[cold]
 #[inline(never)]
@@ -5256,7 +5314,9 @@ fn decode_cabac_p_inter_sub16(
     )
 }
 
-pub fn WelsDecodeMbCabacPSliceBaseMode0(
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn WelsDecodeMbCabacPSliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
     pNalCur: &mut SNalUnit,
     dq: &mut DqLayerState,
@@ -5264,10 +5324,9 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
     pRefs: PicRefs<'_>,
     pNeighAvail: &mut SWelsNeighAvail,
     uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
-        let iScanIdxStart = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxStart as usize;
-        let iScanIdxEnd = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxEnd as usize;
         let iMbXy = dq.iMbXyIndex as usize;
         let mut pNonZeroCount = [0u8; 48];
         let mut uiMbType = 0u32;
@@ -5325,8 +5384,7 @@ pub fn WelsDecodeMbCabacPSliceBaseMode0(
             pNeighAvail,
             &mut pNonZeroCount,
             need_nzc_fill,
-            iScanIdxStart,
-            iScanIdxEnd,
+            meta,
         );
         if ret != ERR_NONE {
             dq.grid.nzc.get_mut(iMbXy).fill(0);
@@ -5418,13 +5476,15 @@ fn fill_rest_neigh_avail(na: &mut SWelsNeighAvail, dq: &DqLayerState, pDec: &SPi
     }
 }
 
-pub fn WelsDecodeMbCabacPSlice(
+#[inline(never)]
+fn decode_cabac_p_mb(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
     pRefs: PicRefs<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
         let iMbXy = dq.iMbXyIndex as usize;
@@ -5461,34 +5521,14 @@ pub fn WelsDecodeMbCabacPSlice(
             let ref_slice = pDec.pRefIndex[LIST_0].get_mut(iMbXy);
             ref_slice.fill(0);
 
-            let bIsPending = pCtx.iThreadCount > 1;
-            // Resolve and take the flag in one expression.
-            let is_complete0 = pRefs
-                .resolve(pCtx.ref_id(LIST_0, 0), Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0;
+            *pCtx.bMbRefConcealed |= meta.p_skip_ref_lost;
 
             PredPSkipMvFromNeighbor(&mut *dq, &*pDec, &mut pMv);
             *pDec.pMv[LIST_0].get_mut(iMbXy) = [pMv; 16];
             *dq.grid.mvd[LIST_0].get_mut(iMbXy) = [[0, 0]; 16];
 
-            let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
-            *dq.grid.luma_qp.get_mut(iMbXy) = last_qp as i8;
-            let pps_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            *dq.grid.chroma_qp.get_mut(iMbXy) = [
-                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[0], 0, 51) as usize]
-                    as i8,
-                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[1], 0, 51) as usize]
-                    as i8,
-            ];
+            *dq.grid.luma_qp.get_mut(iMbXy) = dq.sLayerInfo.sSliceInLayer.iLastMbQp as i8;
+            *dq.grid.chroma_qp.get_mut(iMbXy) = meta.last_chroma_qp;
 
             dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
 
@@ -5508,8 +5548,23 @@ pub fn WelsDecodeMbCabacPSlice(
             pRefs,
             &mut sNeighAvail,
             uiEosFlag,
+            meta,
         )
     }
+}
+
+#[cold]
+#[inline(never)]
+pub fn WelsDecodeMbCabacPSlice(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    uiEosFlag: &mut u32,
+) -> i32 {
+    let mut meta = CabacSliceMeta::new(pCtx, dq, pDec, pRefs);
+    decode_cabac_p_mb(pCtx, dq, pDec, pRefs, pNalCur, uiEosFlag, &mut meta)
 }
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -5552,7 +5607,9 @@ fn decode_cabac_b_inter_sub16(
     )
 }
 
-pub fn WelsDecodeMbCabacBSliceBaseMode0(
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn WelsDecodeMbCabacBSliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
     pNalCur: &mut SNalUnit,
     dq: &mut DqLayerState,
@@ -5560,10 +5617,9 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
     pRefs: PicRefs<'_>,
     pNeighAvail: &mut SWelsNeighAvail,
     uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
-        let iScanIdxStart = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxStart as usize;
-        let iScanIdxEnd = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxEnd as usize;
         let iMbXy = dq.iMbXyIndex as usize;
         let mut pNonZeroCount = [0u8; 48];
         let mut uiMbType = 0u32;
@@ -5580,14 +5636,7 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             let mut pMvDirect = [[0i16; 2]; LIST_A];
             let mut iRef = [0i8; LIST_A];
             let mut subMbType: SubMbType = 0;
-            ret = if dq
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .iDirectSpatialMvPredFlag
-                != 0
-            {
+            ret = if meta.direct_spatial {
                 PredMvBDirectSpatial(
                     pCtx,
                     &mut *dq,
@@ -5659,8 +5708,7 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
             pNeighAvail,
             &mut pNonZeroCount,
             need_nzc_fill,
-            iScanIdxStart,
-            iScanIdxEnd,
+            meta,
         );
         if ret != ERR_NONE {
             dq.grid.nzc.get_mut(iMbXy).fill(0);
@@ -5680,13 +5728,15 @@ pub fn WelsDecodeMbCabacBSliceBaseMode0(
         ERR_NONE
     }
 }
-pub fn WelsDecodeMbCabacBSlice(
+#[inline(never)]
+fn decode_cabac_b_mb(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
     pRefs: PicRefs<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
+    meta: &mut CabacSliceMeta,
 ) -> i32 {
     {
         let iMbXy = dq.iMbXyIndex as usize;
@@ -5708,8 +5758,6 @@ pub fn WelsDecodeMbCabacBSlice(
         // would walk 16 rows per macroblock and write past the allocation.
         dq.grid.direct.get_mut(iMbXy).fill(0);
 
-        let bIsPending = pCtx.iThreadCount > 1;
-
         if uiCode != 0 {
             let mut pMv = [[0i16; 2]; 2];
             let mut ref_idx = [0i8; 2];
@@ -5721,27 +5769,13 @@ pub fn WelsDecodeMbCabacBSlice(
             pDec.pRefIndex[LIST_0].get_mut(iMbXy).fill(0);
             pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(0);
 
-            let is_complete0 = pRefs
-                .resolve(pCtx.ref_id(LIST_0, 0), Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            let is_complete1 = pRefs
-                .resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0 || !is_complete1;
-
-            if *pCtx.bMbRefConcealed {
+            let concealed = *pCtx.bMbRefConcealed || meta.b_skip_ref_lost;
+            *pCtx.bMbRefConcealed = concealed;
+            if concealed {
                 return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST);
             }
 
-            if dq
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .iDirectSpatialMvPredFlag
-                != 0
-            {
+            if meta.direct_spatial {
                 ret = PredMvBDirectSpatial(
                     pCtx,
                     &mut *dq,
@@ -5769,23 +5803,8 @@ pub fn WelsDecodeMbCabacBSlice(
                 }
             }
 
-            let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
-            *dq.grid.luma_qp.get_mut(iMbXy) = last_qp as i8;
-            let pps_chroma_qp_offset = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
-            *dq.grid.chroma_qp.get_mut(iMbXy) = [
-                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[0], 0, 51) as usize]
-                    as i8,
-                g_kuiChromaQpTable[WELS_CLIP3(last_qp + pps_chroma_qp_offset[1], 0, 51) as usize]
-                    as i8,
-            ];
+            *dq.grid.luma_qp.get_mut(iMbXy) = dq.sLayerInfo.sSliceInLayer.iLastMbQp as i8;
+            *dq.grid.chroma_qp.get_mut(iMbXy) = meta.last_chroma_qp;
 
             dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
 
@@ -5805,8 +5824,23 @@ pub fn WelsDecodeMbCabacBSlice(
             pRefs,
             &mut sNeighAvail,
             uiEosFlag,
+            meta,
         )
     }
+}
+
+#[cold]
+#[inline(never)]
+pub fn WelsDecodeMbCabacBSlice(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    uiEosFlag: &mut u32,
+) -> i32 {
+    let mut meta = CabacSliceMeta::new(pCtx, dq, pDec, pRefs);
+    decode_cabac_b_mb(pCtx, dq, pDec, pRefs, pNalCur, uiEosFlag, &mut meta)
 }
 
 // ============================================================================
@@ -6086,6 +6120,104 @@ fn finish_strip_recon_err(
     ERR_INFO_MB_RECON_FAIL
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_strip_loop<F>(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    span: StripSpan,
+    ui_eos_flag: &mut u32,
+    meta: &mut CabacSliceMeta,
+    mut dec_mb: F,
+) -> StripDecodeOut
+where
+    F: FnMut(
+        &mut SliceCtx<'_>,
+        &mut DqLayerState,
+        &mut SPicture,
+        PicRefs<'_>,
+        &mut SNalUnit,
+        &mut u32,
+        &mut CabacSliceMeta,
+    ) -> i32,
+{
+    dq.iMbY = span.y0;
+    let mut mb = span.start;
+    let mut x = span.x0;
+    let mut any_concealed = false;
+    let mut ret_out = ERR_NONE;
+    let mut done = false;
+    *pCtx.bMbRefConcealed = false;
+    while mb < span.end {
+        dq.iMbXyIndex = mb;
+        dq.iMbX = x;
+        *dq.grid.slice_idc.get_mut(mb as usize) = span.slice_idc;
+        let ret = dec_mb(pCtx, dq, pDec, pRefs, pNalCur, ui_eos_flag, meta);
+        let concealed = *pCtx.bMbRefConcealed;
+        if concealed || any_concealed {
+            *pCtx.bMbRefConcealed = false;
+            record_strip_concealed(
+                dq.grid.mb_ref_concealed_flag.as_mut_slice(),
+                span.start as usize,
+                mb as usize,
+                concealed,
+                &mut any_concealed,
+            );
+        }
+        if ret != ERR_NONE {
+            ret_out = ret;
+            done = true;
+            break;
+        }
+        mb += 1;
+        x += 1;
+        if *ui_eos_flag != 0 {
+            done = true;
+            break;
+        }
+    }
+    if !any_concealed {
+        let written_end = if ret_out != ERR_NONE { mb + 1 } else { mb };
+        dq.grid.mb_ref_concealed_flag.as_mut_slice()[span.start as usize..written_end as usize]
+            .fill(false);
+    }
+    dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice += mb - span.start;
+    StripDecodeOut {
+        end: mb,
+        ret: ret_out,
+        any_concealed,
+        done,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_strip_p1(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut SPicture,
+    pRefs: PicRefs<'_>,
+    pNalCur: &mut SNalUnit,
+    span: StripSpan,
+    ui_eos_flag: &mut u32,
+) -> StripDecodeOut {
+    let mut meta = CabacSliceMeta::new(pCtx, dq, pDec, pRefs);
+    match pCtx.eSliceType {
+        EWelsSliceType::P_SLICE => decode_cabac_strip_loop(
+            pCtx, dq, pDec, pRefs, pNalCur, span, ui_eos_flag, &mut meta, decode_cabac_p_mb,
+        ),
+        EWelsSliceType::B_SLICE => decode_cabac_strip_loop(
+            pCtx, dq, pDec, pRefs, pNalCur, span, ui_eos_flag, &mut meta, decode_cabac_b_mb,
+        ),
+        _ => decode_cabac_strip_loop(
+            pCtx, dq, pDec, pRefs, pNalCur, span, ui_eos_flag, &mut meta, decode_cabac_i_mb,
+        ),
+    }
+}
+
 #[inline(never)]
 fn decode_slice_strip_p1(
     pCtx: &mut SliceCtx<'_>,
@@ -6097,6 +6229,9 @@ fn decode_slice_strip_p1(
     span: StripSpan,
     ui_eos_flag: &mut u32,
 ) -> StripDecodeOut {
+    if pCtx.active_pps().is_some_and(|p| p.bEntropyCodingModeFlag) {
+        return decode_cabac_strip_p1(pCtx, dq, pDec, pRefs, pNalCur, span, ui_eos_flag);
+    }
     dq.iMbY = span.y0;
     let mut mb = span.start;
     let mut x = span.x0;
