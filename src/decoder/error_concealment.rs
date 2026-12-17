@@ -115,6 +115,7 @@ impl Default for SCopyFunc {
     }
 }
 
+#[allow(unused_imports)]
 pub use crate::common::copy_mb::{copy_8x8, copy_16x16};
 
 // ============================================================================
@@ -271,7 +272,44 @@ pub fn IsEcRefPicCompatible(
         && pSrcPic.linesize(2) >= pDstPic.linesize(2)
 }
 
+#[cold]
+#[inline(never)]
+fn ec_copy_rect(
+    src: &crate::safe::plane::PaddedPlane,
+    dst: &mut crate::safe::plane::PaddedPlane,
+    sx: isize,
+    sy: isize,
+    dx: isize,
+    dy: isize,
+    size: usize,
+) {
+    if src.is_empty() || dst.is_empty() {
+        return;
+    }
+    for r in 0..size as isize {
+        dst.row_mut(dy + r, dx, size)
+            .copy_from_slice(src.row(sy + r, sx, size));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ec_fill_mb_grey(dst: &mut SPicture, mb_x: usize, mb_y: usize) {
+    for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+        let p = dst.plane_mut(plane);
+        if p.is_empty() {
+            continue;
+        }
+        let (x, y) = ((mb_x as isize) * size, (mb_y as isize) * size);
+        for r in 0..size {
+            p.row_mut(y + r, x, size as usize).fill(128);
+        }
+    }
+}
+
 /// Performs full-frame error concealment by copying pixel planes from the previous reference picture.
+#[cold]
+#[inline(never)]
 pub extern "C" fn DoErrorConFrameCopy(
     pCtx: &mut SWelsDecoderContext,
     pCurDqLayer: Option<&mut DqLayerState>,
@@ -374,6 +412,8 @@ pub extern "C" fn DoErrorConFrameCopy(
 }
 
 /// Performs macroblock-level error concealment by copying collocated undamaged macroblocks.
+#[cold]
+#[inline(never)]
 pub extern "C" fn DoErrorConSliceCopy(
     pCtx: &mut SWelsDecoderContext,
     pCurDqLayer: Option<&mut DqLayerState>,
@@ -432,34 +472,14 @@ pub extern "C" fn DoErrorConSliceCopy(
             pDstPic.iMbEcedNum += 1;
             match pSrcPic {
                 Some(pSrcPic) if installed => {
-                    for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                        if pSrcPic.plane(plane).is_empty() || pDstPic.plane(plane).is_empty() {
-                            continue;
-                        }
-                        let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                        let src = pSrcPic.plane(plane).cursor(x, y);
-                        let mut dst = pDstPic.plane_mut(plane).cursor_mut(x, y);
-                        if plane == 0 {
-                            copy_16x16(&src, &mut dst);
-                        } else {
-                            copy_8x8(&src, &mut dst);
-                        }
+                    for (plane, size) in [(0usize, 16usize), (1, 8), (2, 8)] {
+                        let (x, y) = ((iMbX * size) as isize, (iMbY * size) as isize);
+                        ec_copy_rect(pSrcPic.plane(plane), pDstPic.plane_mut(plane), x, y, x, y, size);
                     }
                 }
                 // No source gray-fills; a source with no kernels installed writes
                 // nothing.
-                None => {
-                    for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                        let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                        let p = pDstPic.plane_mut(plane);
-                        if p.is_empty() {
-                            continue;
-                        }
-                        for r in 0..size {
-                            p.row_mut(y + r, x, size as usize).fill(128);
-                        }
-                    }
-                }
+                None => ec_fill_mb_grey(pDstPic, iMbX, iMbY),
                 Some(_) => {}
             }
         }
@@ -480,7 +500,8 @@ pub struct EcMvCtx {
 }
 
 /// Fallback motion compensation handler for macroblock reconstruction.
-#[inline]
+#[cold]
+#[inline(never)]
 fn BaseMC(
     bCopyInstalled: bool,
     src: &SPicture,
@@ -506,22 +527,15 @@ fn BaseMC(
     if src.plane(0).is_empty() || dst.plane(0).is_empty() {
         return;
     }
-    copy_16x16(
-        &src.plane(0).cursor(sx_l, sy_l),
-        &mut dst.plane_mut(0).cursor_mut(dx_l, dy_l),
-    );
+    ec_copy_rect(src.plane(0), dst.plane_mut(0), sx_l, sy_l, dx_l, dy_l, 16);
     for i in 1..3usize {
-        if src.plane(i).is_empty() || dst.plane(i).is_empty() {
-            continue;
-        }
-        copy_8x8(
-            &src.plane(i).cursor(sx_c, sy_c),
-            &mut dst.plane_mut(i).cursor_mut(dx_c, dy_c),
-        );
+        ec_copy_rect(src.plane(i), dst.plane_mut(i), sx_c, sy_c, dx_c, dy_c, 8);
     }
 }
 
 /// Applies motion-compensated error concealment for a single lost macroblock.
+#[cold]
+#[inline(never)]
 fn DoMbECMvCopy(
     ec: &EcMvCtx,
     pDec: &mut SPicture,
@@ -611,6 +625,8 @@ fn DoMbECMvCopy(
 }
 
 /// Gathers motion vector statistics from correctly decoded macroblocks in the current picture.
+#[cold]
+#[inline(never)]
 pub extern "C" fn GetAvilInfoFromCorrectMb(
     pCtx: &mut SWelsDecoderContext,
     pCurDqLayer: Option<&mut DqLayerState>,
@@ -787,6 +803,8 @@ pub extern "C" fn GetAvilInfoFromCorrectMb(
 }
 
 /// Driver for motion-compensated slice error concealment across all corrupted macroblocks.
+#[cold]
+#[inline(never)]
 pub fn DoErrorConSliceMVCopy(
     pCtx: &mut SWelsDecoderContext,
     pCurDqLayer: Option<&mut DqLayerState>,
@@ -854,24 +872,7 @@ pub fn DoErrorConSliceMVCopy(
                         iPicHeight,
                     ),
                     // Grey fill.
-                    None => {
-                        let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
-                        if !pDstPic.plane(0).is_empty() {
-                            let mut cur = pDstPic.plane_mut(0).cursor_mut(x, y);
-                            for dy in 0..16 {
-                                cur.row_mut(dy, 0, 16).fill(128);
-                            }
-                        }
-                        let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
-                        for i in 1..3usize {
-                            if !pDstPic.plane(i).is_empty() {
-                                let mut cur = pDstPic.plane_mut(i).cursor_mut(x, y);
-                                for dy in 0..8 {
-                                    cur.row_mut(dy, 0, 8).fill(128);
-                                }
-                            }
-                        }
-                    }
+                    None => ec_fill_mb_grey(pDstPic, iMbX, iMbY),
                 }
             }
         }
@@ -906,6 +907,8 @@ pub extern "C" fn MarkECFrameAsRef(
 }
 
 /// Top-level error concealment dispatcher.
+#[cold]
+#[inline(never)]
 pub extern "C" fn ImplementErrorCon(
     pCtx: &mut SWelsDecoderContext,
     mut pCurDqLayer: Option<&mut DqLayerState>,

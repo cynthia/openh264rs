@@ -90,6 +90,16 @@ fn neg_num(x: i32) -> i32 {
     1i32.wrapping_add(!x)
 }
 
+#[cold]
+#[inline(never)]
+fn read_cavlc_tail_be(buf: &[u8], pos: usize) -> u32 {
+    let b0 = buf.get(pos).copied().unwrap_or(0);
+    let b1 = buf.get(pos.saturating_add(1)).copied().unwrap_or(0);
+    let b2 = buf.get(pos.saturating_add(2)).copied().unwrap_or(0);
+    let b3 = buf.get(pos.saturating_add(3)).copied().unwrap_or(0);
+    u32::from_be_bytes([b0, b1, b2, b3])
+}
+
 /// Number of zero bits before the `rbsp_stop_one_bit` in `byte`; an all-zero byte
 /// returns `0` rather than an error.
 ///
@@ -222,37 +232,94 @@ impl BsCursor {
         self.cur_bits = self.cur_bits.wrapping_shl(n as u32);
         self.left_bits += n;
         if self.left_bits > 0 {
-            let word = if self.pos + 2 <= self.len {
-                let &[b0, b1] = buf
-                    .get(self.pos..self.pos + 2)
-                    .ok_or(ErrInfo::READ_OVERFLOW)?
-                    .first_chunk::<2>()
-                    .unwrap();
-                u16::from_be_bytes([b0, b1]) as u32
-            } else {
-                // The refill may sit one byte past the logical end, no further.
-                if self.pos > self.len + 1 {
-                    return Err(ErrInfo::READ_OVERFLOW);
-                }
-                let mut w = 0u32;
-                if self.pos < self.len {
-                    let b0 = *buf.get(self.pos).ok_or(ErrInfo::READ_OVERFLOW)? as u32;
-                    w = b0 << 8;
-                }
-                if self.pos + 1 < self.len {
-                    let b1 = *buf.get(self.pos + 1).ok_or(ErrInfo::READ_OVERFLOW)? as u32;
-                    w |= b1;
-                }
-                w
-            };
+            return self.refill_16(buf);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn refill_16(&mut self, buf: &[u8]) -> Result<(), ErrInfo> {
+        let pos = self.pos;
+        let limit = self.len.min(buf.len());
+        if let Some(&chunk) = buf.get(pos..limit).and_then(|s| s.first_chunk::<2>()) {
+            let word = u16::from_be_bytes(chunk) as u32;
             let shift = self.left_bits as u32;
             if shift < 32 {
                 self.cur_bits |= word.wrapping_shl(shift);
             }
             self.left_bits -= 16;
-            self.pos += 2;
+            self.pos = pos + 2;
+            Ok(())
+        } else {
+            self.refill_16_tail(buf)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_16_tail(&mut self, buf: &[u8]) -> Result<(), ErrInfo> {
+        let pos = self.pos;
+        let len = self.len;
+        // The refill may sit one byte past the logical end, no further.
+        if pos > len.saturating_add(1) {
+            return Err(ErrInfo::READ_OVERFLOW);
+        }
+        let mut word = 0u32;
+        if pos < len {
+            let b0 = *buf.get(pos).ok_or(ErrInfo::READ_OVERFLOW)? as u32;
+            word = b0 << 8;
+            if pos + 1 < len {
+                let b1 = *buf.get(pos + 1).ok_or(ErrInfo::READ_OVERFLOW)? as u32;
+                word |= b1;
+            }
+        }
+        let shift = self.left_bits as u32;
+        if shift < 32 {
+            self.cur_bits |= word.wrapping_shl(shift);
+        }
+        self.left_bits -= 16;
+        self.pos = pos + 2;
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_16_tail_ret(&mut self, buf: &[u8], val: u32) -> Result<u32, ErrInfo> {
+        self.refill_16_tail(buf)?;
+        Ok(val)
+    }
+
+    #[inline(always)]
+    fn finish_consume_u32(
+        &mut self,
+        buf: &[u8],
+        next_cur: u32,
+        next_left: i32,
+        val: u32,
+    ) -> Result<u32, ErrInfo> {
+        if next_left <= 0 {
+            self.cur_bits = next_cur;
+            self.left_bits = next_left;
+            return Ok(val);
+        }
+        let pos = self.pos;
+        let limit = self.len.min(buf.len());
+        if let Some(&chunk) = buf.get(pos..limit).and_then(|s| s.first_chunk::<2>()) {
+            let word = u16::from_be_bytes(chunk) as u32;
+            let shift = next_left as u32;
+            self.cur_bits = if shift < 32 {
+                next_cur | word.wrapping_shl(shift)
+            } else {
+                next_cur
+            };
+            self.left_bits = next_left - 16;
+            self.pos = pos + 2;
+            Ok(val)
+        } else {
+            self.cur_bits = next_cur;
+            self.left_bits = next_left;
+            self.refill_16_tail_ret(buf, val)
+        }
     }
 
     /// Reads `n` bits (1..=32), MSB first.
@@ -288,19 +355,30 @@ impl BsCursor {
     ///
     /// Mirrors `BsGetUe`, including its split refill for
     /// prefixes longer than 16 bits and its wrapping reconstruction of the value.
-    #[inline]
+    #[inline(never)]
     pub fn get_ue(&mut self, buf: &[u8]) -> Result<u32, ErrInfo> {
         // `get_se`, `get_te0` and `get_one_bit` reach the accumulator only through this
         // and `get_bits`, so these two guards cover the whole read family.
         self.debug_assert_out_of_cavlc("get_ue");
-        let mut lz = leading_zero_bits(self.cur_bits);
-        if (0..=7).contains(&lz) {
+        let cur = self.cur_bits;
+        if cur >= (1u32 << 24) {
+            let lz = cur.leading_zeros() as i32;
             let total_bits = 2 * lz + 1;
-            let val = (self.cur_bits >> (32 - total_bits)) - 1;
-            self.dump_bits(buf, total_bits)?;
-            return Ok(val);
+            let val = (cur >> (32 - total_bits)) - 1;
+            return self.finish_consume_u32(
+                buf,
+                cur.wrapping_shl(total_bits as u32),
+                self.left_bits + total_bits,
+                val,
+            );
         }
+        self.get_ue_slow(buf)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn get_ue_slow(&mut self, buf: &[u8]) -> Result<u32, ErrInfo> {
+        let mut lz = leading_zero_bits(self.cur_bits);
         let mut value: u32 = 0;
         if lz == -1 {
             if self.left_bits > -16 {
@@ -455,19 +533,29 @@ impl BsCursor {
     #[inline]
     pub fn end_cavlc(&mut self, buf: &[u8]) {
         let idx = self.cavlc_bit_pos;
-        self.pos = (idx >> 3).max(0) as usize;
-        let cache = if let Some(&chunk) = buf.get(self.pos..).and_then(|s| s.first_chunk::<4>()) {
-            u32::from_be_bytes(chunk)
+        let pos = (idx >> 3).max(0) as usize;
+        if let Some(&chunk) = buf.get(pos..).and_then(|s| s.first_chunk::<4>()) {
+            let cache = u32::from_be_bytes(chunk);
+            let shift = (idx & 0x07) as u32;
+            self.cur_bits = cache << shift;
+            self.pos = pos + 4;
+            self.left_bits = -16 + shift as i32;
+            #[cfg(debug_assertions)]
+            {
+                self.in_cavlc = false;
+            }
         } else {
-            let b0 = buf.get(self.pos).copied().unwrap_or(0);
-            let b1 = buf.get(self.pos + 1).copied().unwrap_or(0);
-            let b2 = buf.get(self.pos + 2).copied().unwrap_or(0);
-            let b3 = buf.get(self.pos + 3).copied().unwrap_or(0);
-            u32::from_be_bytes([b0, b1, b2, b3])
-        };
-        self.cur_bits = cache << ((idx & 0x07) as u32);
-        self.pos += 4;
-        self.left_bits = -16 + ((idx & 0x07) as i32);
+            self.end_cavlc_tail(buf, pos, (idx & 0x07) as u32);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_cavlc_tail(&mut self, buf: &[u8], pos: usize, shift: u32) {
+        let cache = read_cavlc_tail_be(buf, pos);
+        self.cur_bits = cache << shift;
+        self.pos = pos + 4;
+        self.left_bits = -16 + shift as i32;
         #[cfg(debug_assertions)]
         {
             self.in_cavlc = false;
@@ -1671,5 +1759,144 @@ mod tests {
         let mut buf = [0u8; 8];
         let mut lbs = LocalBsWriter::new();
         lbs.write(&mut buf, 0, 0);
+    }
+
+    fn make_cursor(pos: usize, cur_bits: u32, left_bits: i32, len: usize) -> BsCursor {
+        BsCursor {
+            pos,
+            cur_bits,
+            left_bits,
+            len,
+            bits: (len * 8) as i32,
+            cavlc_bit_pos: 0,
+            #[cfg(debug_assertions)]
+            in_cavlc: false,
+        }
+    }
+
+    #[test]
+    fn exp21d_refill_tail_get_ue_and_end_cavlc_boundaries() {
+        // refill_16_tail boundaries via get_ue (refill_16_tail_ret) and get_bits (refill_16).
+        let buf4 = [0x11, 0x22, 0x33, 0x44];
+        for (pos, expected_word) in [(3usize, 0x4400u32), (4, 0), (5, 0)] {
+            let mut c = make_cursor(pos, 0x8000_0000, 0, 4);
+            assert_eq!(c.get_ue(&buf4), Ok(0));
+            assert_eq!(c.cur_bits(), expected_word << 1);
+            assert_eq!(c.left_bits(), -15);
+            assert_eq!(c.pos(), pos + 2);
+
+            let mut c2 = make_cursor(pos, 0x8000_0000, 0, 4);
+            assert_eq!(c2.get_bits(&buf4, 1), Ok(1));
+            assert_eq!(c2, c);
+        }
+
+        // pos == len + 2 and pos == usize::MAX overflow, preserving shifted cur_bits/left_bits.
+        for pos in [6usize, usize::MAX] {
+            let mut c = make_cursor(pos, 0xA000_0000, 0, 4);
+            assert_eq!(c.get_ue(&buf4), Err(ErrInfo::READ_OVERFLOW));
+            assert_eq!(c.cur_bits(), 0x4000_0000);
+            assert_eq!(c.left_bits(), 1);
+            assert_eq!(c.pos(), pos);
+        }
+
+        // buf.len() < len with pos + 2 <= len falls through to refill_16_tail and overflows.
+        let mut short_buf = make_cursor(3, 0x8000_0000, 0, 6);
+        assert_eq!(short_buf.get_ue(&buf4), Err(ErrInfo::READ_OVERFLOW));
+        assert_eq!(short_buf.pos(), 3);
+        assert_eq!(short_buf.left_bits(), 1);
+
+        // pos == 0 with limit 0 and 1 (regression guard against saturating_sub underflow).
+        let mut c0 = make_cursor(0, 0x8000_0000, 0, 0);
+        assert_eq!(c0.get_ue(&[]), Ok(0));
+        assert_eq!((c0.cur_bits(), c0.left_bits(), c0.pos()), (0, -15, 2));
+
+        let mut c1 = make_cursor(0, 0x8000_0000, 0, 1);
+        assert_eq!(c1.get_ue(&[0xAA]), Ok(0));
+        assert_eq!(
+            (c1.cur_bits(), c1.left_bits(), c1.pos()),
+            (0xAA00 << 1, -15, 2)
+        );
+
+        // shift >= 32 in finish_consume_u32 skips OR-ing the refilled word.
+        let buf8 = [0xFF; 8];
+        let mut c_hi_shift = make_cursor(0, 0x1800_0000, 25, 8);
+        assert_eq!(c_hi_shift.get_ue(&buf8), Ok(11));
+        assert_eq!(
+            (
+                c_hi_shift.cur_bits(),
+                c_hi_shift.left_bits(),
+                c_hi_shift.pos()
+            ),
+            (0, 16, 2)
+        );
+
+        // get_ue fast-path lz == 0..=7, slow-path lz == 8..=15, lz == 17, and cur == 0.
+        let mut w = BsWriter::new();
+        let mut enc = [0u8; 64];
+        let vals = [
+            0u32, 1, 2, 3, 7, 15, 63, 127, 254, 255, 256, 510, 65534, 65535, 131072,
+        ];
+        for &v in &vals {
+            w.write_ue(&mut enc, v);
+        }
+        w.flush(&mut enc);
+        let mut c = BsCursor::init(&enc, (enc.len() * 8) as i32).unwrap();
+        for &v in &vals {
+            assert_eq!(c.get_ue(&enc), Ok(v), "ue({v})");
+        }
+
+        // cur_bits == 0 with left_bits == -16 fails immediately; with left_bits > -16 refills.
+        let mut zeros_then_one = [0u8; 20];
+        zeros_then_one[5] = 0x80;
+        let mut cz_fail = make_cursor(4, 0, -16, 16);
+        assert_eq!(
+            cz_fail.get_ue(&zeros_then_one),
+            Err(ErrInfo::READ_LEADING_ZERO)
+        );
+        assert_eq!(cz_fail.pos(), 4);
+
+        let mut cz_ok = make_cursor(4, 0, 0, 16);
+        assert_eq!(cz_ok.get_ue(&zeros_then_one), Ok((1u32 << 24) - 1));
+        assert_eq!((cz_ok.pos(), cz_ok.left_bits()), (12, -15));
+
+        let mut cz_ovf = make_cursor(18, 0, 0, 16);
+        assert_eq!(
+            cz_ovf.get_ue(&zeros_then_one),
+            Err(ErrInfo::READ_LEADING_ZERO)
+        );
+        assert_eq!((cz_ovf.pos(), cz_ovf.left_bits()), (18, 0));
+
+        // get_se round-trip across fast and slow Exp-Golomb boundaries.
+        let mut ws = BsWriter::new();
+        let mut enc_s = [0u8; 64];
+        let svals = [0i32, 1, -1, 2, -2, 127, -127, 128, -128, 32767, -32768];
+        for &v in &svals {
+            ws.write_se(&mut enc_s, v);
+        }
+        ws.flush(&mut enc_s);
+        let mut cs = BsCursor::init(&enc_s, (enc_s.len() * 8) as i32).unwrap();
+        for &v in &svals {
+            assert_eq!(cs.get_se(&enc_s), Ok(v), "se({v})");
+        }
+
+        // end_cavlc across full 4-byte fast path, 0..=3 trailing bytes, past-end, and negative idx.
+        let tail_buf = [0x12u8, 0x34, 0x56, 0x78, 0x9A];
+        for idx in [-5isize, 3, 11, 19, 27, 35, 43, 51] {
+            let mut ce = make_cursor(0, 0, 0, tail_buf.len());
+            ce.start_cavlc();
+            ce.cavlc_bit_pos = idx;
+            ce.end_cavlc(&tail_buf);
+            let pos = (idx >> 3).max(0) as usize;
+            let shift = (idx & 7) as u32;
+            let expected = u32::from_be_bytes([
+                tail_buf.get(pos).copied().unwrap_or(0),
+                tail_buf.get(pos + 1).copied().unwrap_or(0),
+                tail_buf.get(pos + 2).copied().unwrap_or(0),
+                tail_buf.get(pos + 3).copied().unwrap_or(0),
+            ]) << shift;
+            assert_eq!(ce.cur_bits(), expected, "idx={idx}");
+            assert_eq!(ce.pos(), pos + 4, "idx={idx}");
+            assert_eq!(ce.left_bits(), -16 + shift as i32, "idx={idx}");
+        }
     }
 }

@@ -3595,6 +3595,48 @@ impl ZzDq8x8 {
 
 static ZZ_DQ_8X8: ZzDq8x8 = ZzDq8x8::build();
 
+const _: () = {
+    let mut i = 0;
+    while i < g_kuiVlcTrailingOneTotalCoeffTable.len() {
+        let [t1, tc] = g_kuiVlcTrailingOneTotalCoeffTable[i];
+        assert!(t1 <= 3);
+        assert!(tc <= 16);
+        assert!(t1 <= tc);
+        i += 1;
+    }
+    let mut r = 0;
+    while r < 4 {
+        let mut c = 0;
+        while c < 256 {
+            let e = FLAT_VLC.coeff_token[r][c];
+            let bits = e & 0x0f;
+            let t1 = (e >> 4) & 0x0f;
+            let tc = e >> 8;
+            if bits != 0 {
+                assert!(bits <= 8);
+                assert!(t1 <= 3);
+                assert!(tc <= 16);
+                assert!(t1 <= tc);
+            } else {
+                assert!(e == 0);
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    // 8-bit primary + <= 8-bit sub-table => every `coeff_token` is <= 16 bits.
+    let mut t = 0;
+    while t < kpVlcTableMoreBitsCountList.len() {
+        let mut c = 0;
+        while c < kpVlcTableMoreBitsCountList[t].len() {
+            let more = kpVlcTableMoreBitsCountList[t][c] as usize;
+            assert!(more <= 8);
+            c += 1;
+        }
+        t += 1;
+    }
+};
+
 /// Maps neighbor nonzero counts (`0..=16`, or negative when unavailable) directly to the
 /// 4-row `FLAT_VLC.coeff_token` table index (`0..=3`), branchlessly.
 #[inline(always)]
@@ -3789,21 +3831,51 @@ macro_rules! cavlc_read_ct {
     }};
 }
 
+macro_rules! cavlc_read_ct_packed {
+    ($br:ident, $cache:ident, $remain:ident, $rest:ident, $vlc:expr, $na:expr, $nb:expr) => {{
+        let nc_idx = nc_idx_from_neighbors($na, $nb);
+        cavlc_ensure32!($br, $cache, $remain, $rest);
+        let val = ($cache >> 56) as usize;
+        let e = FLAT_VLC.coeff_token[nc_idx][val];
+        let bits = (e & 0x0f) as u32;
+        if bits != 0 {
+            $cache = $cache.wrapping_shl(bits);
+            $remain -= bits as i32;
+            (e >> 4) as usize
+        } else {
+            $br.cache = $cache;
+            $br.remain = $remain;
+            let packed = cavlc_read_ct_sub_cold($br, $vlc, nc_idx, val);
+            $cache = $br.cache;
+            $remain = $br.remain;
+            (((packed >> 8) as usize).min(16) << 4) | ((packed & 3) as usize)
+        }
+    }};
+}
+
 #[cold]
 #[inline(never)]
 fn cavlc_decode_level_escape_cold(
     br: &mut CavlcBitReader<'_>,
-    lz: u32,
     suffix_len: u32,
     max_level_prefix: i32,
 ) -> Option<i32> {
+    let mut cache = br.cache;
+    let mut remain = br.remain;
+    let mut rest = br.rest;
+    // Callers only ensure 16–20 bits on the fast path; refill to >= 32 before
+    // counting leading zeros so prefixes up to `MAX_LEVEL_PREFIX_HIGH` (19) are exact.
+    cavlc_ensure32!(br, cache, remain, rest);
+    let lz = cache.leading_zeros();
     let prefix = lz as i32;
     if prefix > max_level_prefix {
+        br.cache = cache;
+        br.remain = remain;
+        br.rest = rest;
         return None;
     }
-    let mut cache = br.cache.wrapping_shl(lz + 1);
-    let mut remain = br.remain - (lz + 1) as i32;
-    let mut rest = br.rest;
+    cache = cache.wrapping_shl(lz + 1);
+    remain -= (lz + 1) as i32;
     let suffix_bits = if prefix == 14 && suffix_len == 0 {
         4u32
     } else if prefix >= 15 {
@@ -3842,15 +3914,50 @@ macro_rules! cavlc_decode_levels_reg {
         $remain -= $t1 as i32;
 
         if $t1 < $tc {
-            let mut suffix_len: u32 = if $tc > 10 && $t1 < 3 { 1 } else { 0 };
-            let mut first_inc: i32 = if $t1 < 3 { 2 } else { 0 };
-            for i in $t1..$tc {
-                cavlc_ensure32!($br, $cache, $remain, $rest);
+            // Peel the first non-trailing-one level (`i == t1`) so the loop below
+            // always runs with `suffix_len` in `1..=6` and `first_inc == 0`.
+            let s0: u32 = if $tc > 10 && $t1 < 3 { 1 } else { 0 };
+            let first_inc: i32 = if $t1 < 3 { 2 } else { 0 };
+            // `lz0 < 14` and `s0 <= 1` consume at most 15 bits (16 ensures exact
+            // `lz0 < 14` classification).
+            cavlc_ensure_n!($br, $cache, $remain, $rest, 16);
+            let lz0 = $cache.leading_zeros();
+            // For `sl1 = 1`, `lc0 >= 6` iff: `lz0 >= 2` when `s0 == 1` (`first_inc == 2`),
+            // `lz0 >= 4` when `s0 == 0 && t1 < 3`, and `lz0 >= 6` when `s0 == 0 && t1 == 3`.
+            // Escapes (`lz0 >= 14`) always satisfy `lc0 >= 14 >= 6`.
+            let thresh0: u32 = if s0 != 0 { 2 } else if $t1 < 3 { 4 } else { 6 };
+            let mut suffix_len: u32 = 1 + (lz0 >= thresh0) as u32;
+            let mut lc0 = if lz0 < 14 {
+                let total = lz0 + 1 + s0;
+                let top = ($cache >> (64 - total)) as i32;
+                $cache = $cache.wrapping_shl(total);
+                $remain -= total as i32;
+                ((lz0 as i32) - 1).wrapping_shl(s0) + top
+            } else {
+                $br.cache = $cache;
+                $br.remain = $remain;
+                $br.rest = $rest;
+                match cavlc_decode_level_escape_cold($br, s0, $max_lp) {
+                    Some(v) => {
+                        $cache = $br.cache;
+                        $remain = $br.remain;
+                        $rest = $br.rest;
+                        v
+                    }
+                    None => break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_LEVEL),
+                }
+            };
+            lc0 += first_inc;
+            let sign0 = -(lc0 & 1);
+            $levels[$t1] = ((((lc0 + 2) >> 1) ^ sign0) - sign0) as _;
+
+            for i in ($t1 + 1)..$tc {
+                // `lz < 14` and `suffix_len <= 6` consume at most 20 bits.
+                cavlc_ensure_n!($br, $cache, $remain, $rest, 20);
                 let lz = $cache.leading_zeros();
-                let mut lc = if lz < 14 {
+                let lc = if lz < 14 {
                     // Since bit `63 - lz` is 1 and higher bits are 0, shifting right by
-                    // `64 - (lz + 1 + suffix_len)` yields `(1 << suffix_len) + suffix`
-                    // for every `suffix_len` in `0..=6` (including 0) with a single shift.
+                    // `64 - (lz + 1 + suffix_len)` yields `(1 << suffix_len) + suffix`.
                     let total = lz + 1 + suffix_len;
                     let top = ($cache >> (64 - total)) as i32;
                     $cache = $cache.wrapping_shl(total);
@@ -3860,7 +3967,7 @@ macro_rules! cavlc_decode_levels_reg {
                     $br.cache = $cache;
                     $br.remain = $remain;
                     $br.rest = $rest;
-                    match cavlc_decode_level_escape_cold($br, lz, suffix_len, $max_lp) {
+                    match cavlc_decode_level_escape_cold($br, suffix_len, $max_lp) {
                         Some(v) => {
                             $cache = $br.cache;
                             $remain = $br.remain;
@@ -3870,16 +3977,12 @@ macro_rules! cavlc_decode_levels_reg {
                         None => break $lbl GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_LEVEL),
                     }
                 };
-                lc += first_inc;
-                first_inc = 0;
+                // With `suffix_len >= 1` and `first_inc == 0`, `lc = (lz << s) + suffix`
+                // (`0 <= suffix < 1 << s`), so `|lev| > 3 << (s - 1)` iff `lc >= 3 << s`
+                // iff `lz >= 3` (also true for every escape `lz >= 14`).
+                suffix_len = (suffix_len + (lz >= 3) as u32).min(6);
                 let sign = -(lc & 1);
-                let lev = (((lc + 2) >> 1) ^ sign) - sign;
-                $levels[i] = lev as _;
-
-                // `|lev| = (lc + 2) >> 1 > 3 << (sl1 - 1)` iff `lc >= 3 << sl1` for all
-                // valid non-negative `lc` (`<= 127_952` at `MAX_LEVEL_PREFIX_HIGH`).
-                let sl1 = suffix_len.max(1);
-                suffix_len = sl1 + ((lc as u32) >= (3u32 << sl1) && sl1 < 6) as u32;
+                $levels[i] = ((((lc + 2) >> 1) ^ sign) - sign) as _;
             }
         }
     }};
@@ -3926,16 +4029,17 @@ fn cavlc_run_before_escape_cold(br: &mut CavlcBitReader<'_>, zeros_left: usize) 
 
 macro_rules! cavlc_scatter_down_reg {
     ($br:ident, $cache:ident, $remain:ident, $rest:ident, $levels:ident, $tc:expr, $zeros_left:expr, $pos_off:expr, $lbl:lifetime, $emit:expr) => {{
+        let tc: usize = $tc;
+        let last = tc - 1;
         let mut zeros_left: usize = $zeros_left;
-        let mut pos = $pos_off + $tc - 1 + zeros_left;
+        let mut pos = $pos_off + last + zeros_left;
         let mut emit = $emit;
-        for i in 0..($tc - 1) {
-            emit(pos, $levels[i]);
+        let mut i = 0usize;
+        while i < last && zeros_left != 0 {
+            emit(pos, $levels[i & 15]);
             // Caller ensured enough buffered bits for all non-escape `run_before` codes
             // (<= 24 bits for luma, <= 2 for chroma DC) when decoding `total_zeros`, and
             // `cavlc_run_before_escape_cold` refills to >= 32 bits before consuming <= 9.
-            // Row 0 of `FLAT_VLC.run_before` is all zeros (`bits = 0, run = 0`), so
-            // `zeros_left == 0` stays branchless without consuming bits.
             let e = FLAT_VLC.run_before[zeros_left & 15][($cache >> 61) as usize];
             $cache = $cache.wrapping_shl((e >> 4) as u32);
             $remain -= (e >> 4) as i32;
@@ -3958,8 +4062,13 @@ macro_rules! cavlc_scatter_down_reg {
             }
             zeros_left -= run;
             pos -= run + 1;
+            i += 1;
         }
-        emit(pos, $levels[$tc - 1]);
+        while i < tc {
+            emit(pos, $levels[i & 15]);
+            pos = pos.wrapping_sub(1);
+            i += 1;
+        }
     }};
 }
 
@@ -4029,7 +4138,7 @@ pub(crate) fn decode_cavlc_4x4_quad_default_body(
     let ret = 'quad: {
         for q in 0..4usize {
             let nzc_idx = nzc_base + ((q & 1) | ((q & 2) << 2));
-            let (t1, tc) = cavlc_read_ct!(
+            let tc_t1 = cavlc_read_ct_packed!(
                 br,
                 cache,
                 remain,
@@ -4038,10 +4147,10 @@ pub(crate) fn decode_cavlc_4x4_quad_default_body(
                 nzc[nzc_idx - 1] as i8,
                 nzc[nzc_idx - 8] as i8
             );
+            let tc = tc_t1 >> 4;
             nzc[nzc_idx] = tc as u8;
-            if tc != 0 {
-                let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
-                if tc == 1 && t1 == 1 {
+            if tc_t1 != 0 {
+                if tc_t1 == 0x11 {
                     // `coeff_token` consumed <= 16 bits after `ensure32`, so `remain >= 16 >= 1 + 9`.
                     let neg = (cache as i64) < 0;
                     cache = cache.wrapping_shl(1);
@@ -4059,14 +4168,10 @@ pub(crate) fn decode_cavlc_4x4_quad_default_body(
                     }
                     let p = zz_dq[(zz_off + tz) & 15];
                     let dq = (p >> 16) as i16;
-                    blk[(p & 15) as usize] = if neg { dq.wrapping_neg() } else { dq };
+                    blk64[(q << 4) | (p & 15) as usize] = if neg { dq.wrapping_neg() } else { dq };
                 } else {
-                    if t1 > 3 || tc > 16 {
-                        break 'quad GENERATE_ERROR_NO(
-                            ERR_LEVEL_MB_DATA,
-                            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-                        );
-                    }
+                    let t1 = tc_t1 & 3;
+                    let tc = tc.min(16);
                     cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, (meta >> 24) as i32, 'quad);
                     let zeros_left = if tc < max_num {
                         cavlc_read_tz_luma!(br, cache, remain, rest, tc)
@@ -4076,6 +4181,7 @@ pub(crate) fn decode_cavlc_4x4_quad_default_body(
                     if zeros_left + tc > max_num {
                         break 'quad GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_CAVLC_INVALID_ZERO_LEFT);
                     }
+                    let blk: &mut [i16; 16] = (&mut blk64[(q << 4)..((q + 1) << 4)]).try_into().unwrap();
                     cavlc_scatter_down_reg!(br, cache, remain, rest, levels, tc, zeros_left, zz_off, 'quad, |pos: usize, lev: i16| {
                         let p = zz_dq[pos & 15];
                         blk[(p & 15) as usize] = lev.wrapping_mul((p >> 16) as i16);
@@ -4208,7 +4314,7 @@ pub(crate) fn decode_cavlc_8x8_quad_default_body(
     let ret = 'quad: {
         for idx4x4 in 0..4usize {
             let nzc_idx = nzc_base + ((idx4x4 & 1) | ((idx4x4 & 2) << 2));
-            let (t1, tc) = cavlc_read_ct!(
+            let tc_t1 = cavlc_read_ct_packed!(
                 br,
                 cache,
                 remain,
@@ -4217,10 +4323,11 @@ pub(crate) fn decode_cavlc_8x8_quad_default_body(
                 nzc[nzc_idx - 1] as i8,
                 nzc[nzc_idx - 8] as i8
             );
+            let tc = tc_t1 >> 4;
             nzc[nzc_idx] = tc as u8;
-            if tc != 0 {
+            if tc_t1 != 0 {
                 let sub_zz_dq = &zz_dq[idx4x4];
-                if tc == 1 && t1 == 1 {
+                if tc_t1 == 0x11 {
                     let neg = (cache as i64) < 0;
                     cache = cache.wrapping_shl(1);
                     remain -= 1;
@@ -4245,12 +4352,8 @@ pub(crate) fn decode_cavlc_8x8_quad_default_body(
                         ((signed_d + (1i32 << (5 - qp_div6))) >> (6 - qp_div6)) as i16
                     };
                 } else {
-                    if t1 > 3 || tc > 16 {
-                        break 'quad GENERATE_ERROR_NO(
-                            ERR_LEVEL_MB_DATA,
-                            ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES,
-                        );
-                    }
+                    let t1 = tc_t1 & 3;
+                    let tc = tc.min(16);
                     cavlc_decode_levels_reg!(br, cache, remain, rest, levels, tc, t1, (meta >> 24) as i32, 'quad);
                     let zeros_left = if tc < max_num {
                         cavlc_read_tz_luma!(br, cache, remain, rest, tc)
@@ -5945,5 +6048,127 @@ mod tests {
             decode_cavlc_4x4_quad_default(&mut brq_e, &vlc, &mut [0u8; 48], &ZZ_DQ_4X4.0[0], &mut [0i16; 64], meta),
             GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE)
         );
+    }
+
+    #[test]
+    fn test_cavlc_levels_peeled_and_packed_ct_parity() {
+        // 1. Exhaustive parity of peeled `thresh0` and loop `lz >= 3` suffix-length updates
+        //    against the H.264 9.2.2 rule `|lev| > 3 << (sl - 1)` (after `sl = sl.max(1)`).
+        for t1 in 0..=3usize {
+            for tc in (t1 + 1)..=16usize {
+                let s0: u32 = if tc > 10 && t1 < 3 { 1 } else { 0 };
+                let first_inc: i32 = if t1 < 3 { 2 } else { 0 };
+                let thresh0: u32 = if s0 != 0 { 2 } else if t1 < 3 { 4 } else { 6 };
+                for lz0 in 0..=19u32 {
+                    let suf_bits = if lz0 < 14 {
+                        s0
+                    } else if lz0 == 14 && s0 == 0 {
+                        4
+                    } else if lz0 >= 15 {
+                        lz0 - 3
+                    } else {
+                        s0
+                    };
+                    let max_suf = (1u32 << suf_bits) - 1;
+                    for suf in [0, 1.min(max_suf), max_suf] {
+                        let mut lc = if lz0 < 14 {
+                            ((lz0 as i32) << s0) + suf as i32
+                        } else {
+                            let mut v = ((lz0.min(15) as i32) << s0) + suf as i32;
+                            if lz0 >= 15 && s0 == 0 {
+                                v += 15;
+                            }
+                            if lz0 >= 16 {
+                                v += (1 << (lz0 - 3)) - 4096;
+                            }
+                            v
+                        };
+                        lc += first_inc;
+                        let abs_lev = (lc + 2) >> 1;
+                        let expected = 1 + (abs_lev > 3) as u32;
+                        let got = 1 + (lz0 >= thresh0) as u32;
+                        assert_eq!(got, expected, "t1={t1} tc={tc} lz0={lz0} suf={suf}");
+                    }
+                }
+            }
+        }
+        for s in 1..=6u32 {
+            for lz in 0..=19u32 {
+                let suf_bits = if lz < 14 { s } else if lz == 14 { s } else { lz - 3 };
+                let max_suf = (1u32 << suf_bits) - 1;
+                for suf in [0, max_suf] {
+                    let lc = if lz < 14 {
+                        ((lz as i32) << s) + suf as i32
+                    } else {
+                        let mut v = ((lz.min(15) as i32) << s) + suf as i32;
+                        if lz >= 16 {
+                            v += (1 << (lz - 3)) - 4096;
+                        }
+                        v
+                    };
+                    let abs_lev = (lc + 2) >> 1;
+                    let expected = if abs_lev > (3 << (s - 1)) && s < 6 { s + 1 } else { s };
+                    let got = (s + (lz >= 3) as u32).min(6);
+                    assert_eq!(got, expected, "s={s} lz={lz} suf={suf}");
+                }
+            }
+        }
+
+        // 2. `cavlc_decode_levels` parity across `remain = 16` (no-refill `lz0 = 13`,
+        //    escape-refill `lz0 = 16`, and `lz1 = 16` after `lz0 = 13`) plus cap rejection.
+        let mut pe = BitPacker::new();
+        pe.push_prefix_and_suffix(13, 0, 0); // 14 bits -> s becomes 2
+        pe.push_prefix_and_suffix(14, 0b11, 2); // 17 bits -> escape at remain = 20..31, s becomes 3
+        pe.push_prefix_and_suffix(16, 0x0155, 13); // 30 bits -> high-profile escape
+        pe.push_prefix_and_suffix(0, 0b0101, 4); // 5 bits -> s = 4
+        let raw = &pe.bytes;
+        let mut ref_br = CavlcBitReader::new(raw, 0, (raw.len() as isize) * 8 - 1);
+        let mut ref_levels = [0i32; 16];
+        assert!(cavlc_decode_levels(&mut ref_br, &mut ref_levels, 4, 0, MAX_LEVEL_PREFIX_HIGH));
+        assert_eq!(ref_br.bit_pos(), pe.bit_pos as isize);
+        for split_bytes in 2..=4usize {
+            let mut cache = 0u64;
+            for b in 0..split_bytes {
+                cache |= (raw[b] as u64) << (56 - b * 8);
+            }
+            let mut br = CavlcBitReader {
+                cache,
+                remain: (split_bytes * 8) as i32,
+                rest: &raw[split_bytes..],
+                buf_len: raw.len(),
+                limit_bit: (raw.len() as isize) * 8 - 1,
+                safe_rem_len: 1,
+            };
+            let mut levels = [0i32; 16];
+            assert!(cavlc_decode_levels(&mut br, &mut levels, 4, 0, MAX_LEVEL_PREFIX_HIGH));
+            assert_eq!(br.bit_pos(), pe.bit_pos as isize, "split={split_bytes}");
+            assert_eq!(&levels[..4], &ref_levels[..4], "split={split_bytes}");
+        }
+
+        // First-level escape (`lz0 = 16`) split right at `remain = 16` + cap rejection (`bit_pos` preserved).
+        let mut p16 = BitPacker::new();
+        p16.push_prefix_and_suffix(16, 0x00ab, 13);
+        let r16 = &p16.bytes;
+        let mut br_ok = CavlcBitReader {
+            cache: (u16::from_be_bytes([r16[0], r16[1]]) as u64) << 48,
+            remain: 16,
+            rest: &r16[2..],
+            buf_len: r16.len(),
+            limit_bit: (r16.len() as isize) * 8 - 1,
+            safe_rem_len: 1,
+        };
+        let mut levels = [0i32; 16];
+        assert!(cavlc_decode_levels(&mut br_ok, &mut levels, 1, 0, MAX_LEVEL_PREFIX_HIGH));
+        assert_eq!(br_ok.bit_pos(), p16.bit_pos as isize);
+        let mut br_rej = CavlcBitReader {
+            cache: (u16::from_be_bytes([r16[0], r16[1]]) as u64) << 48,
+            remain: 16,
+            rest: &r16[2..],
+            buf_len: r16.len(),
+            limit_bit: (r16.len() as isize) * 8 - 1,
+            safe_rem_len: 1,
+        };
+        assert!(!cavlc_decode_levels(&mut br_rej, &mut levels, 1, 0, MAX_LEVEL_PREFIX));
+        assert_eq!(br_rej.bit_pos(), 0);
     }
 }

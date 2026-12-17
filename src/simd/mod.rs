@@ -744,6 +744,45 @@ pub(crate) mod bmi2_dispatch {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+simd_entry! {
+    /// Scans `bitstream[i + 2..]` for an Annex B `0x00 0x00 0x01` (or `0x00 0x00 0x00 0x01`)
+    /// start code using 32-byte AVX2 `0x01` matching, delegating the trailing `< 32` bytes to
+    /// `crate::find_start_code_swar`. Returns `Some((start, payload_start))`.
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn find_start_code_avx2(
+        bitstream: &[u8],
+        i: usize,
+        _token: tokens::Avx2Token,
+    ) -> Option<(usize, usize)> {
+        use core::arch::x86_64::{
+            _mm256_cmpeq_epi8, _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setr_epi64x,
+        };
+        let p0 = i.checked_add(2)?;
+        let tail = bitstream.get(p0..)?;
+        let (chunks, rem) = tail.as_chunks::<32>();
+        let v1 = _mm256_set1_epi8(1);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let (lanes, _) = chunk.as_chunks::<8>();
+            let v = _mm256_setr_epi64x(
+                i64::from_le_bytes(lanes[0]),
+                i64::from_le_bytes(lanes[1]),
+                i64::from_le_bytes(lanes[2]),
+                i64::from_le_bytes(lanes[3]),
+            );
+            let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v1)) as u32;
+            while mask != 0 {
+                let hit = p0 + (idx << 5) + mask.trailing_zeros() as usize;
+                if let Some(found) = crate::match_start_code_at(bitstream, i, hit) {
+                    return Some(found);
+                }
+                mask &= mask - 1;
+            }
+        }
+        crate::find_start_code_swar(bitstream, i, bitstream.len() - rem.len())
+    }
+}
+
 /// Stateless two-cursor AVX2 SAD kernel that can be reified into a higher-ranked
 /// `fn(&PlaneCursor<'_>, &PlaneCursor<'_>) -> i32` pointer once an
 /// [`Avx2Token`](tokens::Avx2Token) has been witnessed at table-init time.

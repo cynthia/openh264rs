@@ -211,153 +211,79 @@ pub fn PredPSkipMvFromNeighbor(
     pDec: &SPicture,
     iMvp: &mut [i16; 2],
 ) {
-    let bTopAvail: bool;
-    let bLeftTopAvail: bool;
-    let bRightTopAvail: bool;
-    let bLeftAvail: bool;
-
-    let iCurXy = pCurDqLayer.iMbXyIndex;
     let iCurX = pCurDqLayer.iMbX;
     let iCurY = pCurDqLayer.iMbY;
-    let iCurSliceIdc = *pCurDqLayer.grid.slice_idc.get(iCurXy as usize);
-
-    let mut iLeftXy = 0;
-    let mut iTopXy = 0;
-    let mut iLeftTopXy = 0;
-    let mut iRightTopXy = 0;
-
-    if iCurX != 0 {
-        iLeftXy = iCurXy - 1;
-        let iLeftSliceIdc = *pCurDqLayer.grid.slice_idc.get(iLeftXy as usize);
-        bLeftAvail = iLeftSliceIdc == iCurSliceIdc;
-    } else {
-        bLeftAvail = false;
+    if iCurX <= 0 || iCurY <= 0 {
+        *iMvp = [0, 0];
+        return;
     }
 
-    if iCurY != 0 {
-        iTopXy = iCurXy - pCurDqLayer.iMbWidth;
-        let iTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iTopXy as usize);
-        bTopAvail = iTopSliceIdc == iCurSliceIdc;
-        if iCurX != 0 {
-            iLeftTopXy = iTopXy - 1;
-            let iLeftTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iLeftTopXy as usize);
-            bLeftTopAvail = iLeftTopSliceIdc == iCurSliceIdc;
-        } else {
-            bLeftTopAvail = false;
-        }
-        if iCurX != (pCurDqLayer.iMbWidth - 1) {
-            iRightTopXy = iTopXy + 1;
-            let iRightTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iRightTopXy as usize);
-            bRightTopAvail = iRightTopSliceIdc == iCurSliceIdc;
-        } else {
-            bRightTopAvail = false;
-        }
-    } else {
-        bTopAvail = false;
-        bLeftTopAvail = false;
-        bRightTopAvail = false;
-    }
-
-    let pMbType = &pDec.pMbType;
-    let iLeftType = if iCurX != 0 && bLeftAvail {
-        *pMbType.get(iLeftXy as usize)
-    } else {
-        0
-    };
-    let iTopType = if iCurY != 0 && bTopAvail {
-        *pMbType.get(iTopXy as usize)
-    } else {
-        0
-    };
-    let iLeftTopType = if iCurX != 0 && iCurY != 0 && bLeftTopAvail {
-        *pMbType.get(iLeftTopXy as usize)
-    } else {
-        0
-    };
-    let iRightTopType = if iCurX != (pCurDqLayer.iMbWidth - 1) && iCurY != 0 && bRightTopAvail {
-        *pMbType.get(iRightTopXy as usize)
-    } else {
-        0
-    };
-
-    let iMvA: [i16; 2];
-    let iMvB: [i16; 2];
-    let mut iMvC: [i16; 2];
-    let iMvD: [i16; 2];
-    let iLeftRef: i8;
-    let iTopRef: i8;
-    let iRightTopRef: i8;
-    let iLeftTopRef: i8;
+    let iCurXy = pCurDqLayer.iMbXyIndex as usize;
+    let iMbWidth = pCurDqLayer.iMbWidth;
+    let slice_idc = pCurDqLayer.grid.slice_idc.as_slice();
+    let iCurSliceIdc = slice_idc[iCurXy];
 
     // left
-    if bLeftAvail && IS_INTER(iLeftType) {
-        iMvA = pDec.pMv[0].get(iLeftXy as usize)[3];
-        iLeftRef = pDec.pRefIndex[0].get(iLeftXy as usize)[3];
-    } else {
-        iMvA = [0, 0];
-        iLeftRef = if !bLeftAvail {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
+    let iLeftXy = iCurXy - 1;
+    if slice_idc[iLeftXy] != iCurSliceIdc {
+        *iMvp = [0, 0];
+        return;
     }
-    if iLeftRef == REF_NOT_AVAIL || (iLeftRef == 0 && (iMvA[0] == 0 && iMvA[1] == 0)) {
+    let mb_types = pDec.pMbType.as_slice();
+    let refs = pDec.pRefIndex[0].as_slice();
+    let mvs = pDec.pMv[0].as_slice();
+    let (iLeftRef, iMvA) = if IS_INTER(mb_types[iLeftXy]) {
+        (refs[iLeftXy][3], mvs[iLeftXy][3])
+    } else {
+        (REF_NOT_IN_LIST, [0, 0])
+    };
+    if iLeftRef == REF_NOT_AVAIL || (iLeftRef == 0 && iMvA == [0, 0]) {
         *iMvp = [0, 0];
         return;
     }
 
     // top
-    if bTopAvail && IS_INTER(iTopType) {
-        iMvB = pDec.pMv[0].get(iTopXy as usize)[12];
-        iTopRef = pDec.pRefIndex[0].get(iTopXy as usize)[12];
-    } else {
-        iMvB = [0, 0];
-        iTopRef = if !bTopAvail {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
+    let iTopXy = iCurXy - iMbWidth as usize;
+    if slice_idc[iTopXy] != iCurSliceIdc {
+        *iMvp = [0, 0];
+        return;
     }
-    if iTopRef == REF_NOT_AVAIL || (iTopRef == 0 && (iMvB[0] == 0 && iMvB[1] == 0)) {
+    let (iTopRef, iMvB) = if IS_INTER(mb_types[iTopXy]) {
+        (refs[iTopXy][12], mvs[iTopXy][12])
+    } else {
+        (REF_NOT_IN_LIST, [0, 0])
+    };
+    if iTopRef == REF_NOT_AVAIL || (iTopRef == 0 && iMvB == [0, 0]) {
         *iMvp = [0, 0];
         return;
     }
 
-    // right_top
-    if bRightTopAvail && IS_INTER(iRightTopType) {
-        iMvC = pDec.pMv[0].get(iRightTopXy as usize)[12];
-        iRightTopRef = pDec.pRefIndex[0].get(iRightTopXy as usize)[12];
-    } else {
-        iMvC = [0, 0];
-        iRightTopRef = if !bRightTopAvail {
-            REF_NOT_AVAIL
+    // right_top, falling back lazily to left_top only when unavailable.
+    let (mut iDiagonalRef, mut iMvC) = if iCurX != iMbWidth - 1 {
+        let iRightTopXy = iTopXy + 1;
+        if slice_idc[iRightTopXy] == iCurSliceIdc {
+            if IS_INTER(mb_types[iRightTopXy]) {
+                (refs[iRightTopXy][12], mvs[iRightTopXy][12])
+            } else {
+                (REF_NOT_IN_LIST, [0, 0])
+            }
         } else {
-            REF_NOT_IN_LIST
-        };
-    }
-
-    // left_top
-    if bLeftTopAvail && IS_INTER(iLeftTopType) {
-        iMvD = pDec.pMv[0].get(iLeftTopXy as usize)[15];
-        iLeftTopRef = pDec.pRefIndex[0].get(iLeftTopXy as usize)[15];
+            (REF_NOT_AVAIL, [0, 0])
+        }
     } else {
-        iMvD = [0, 0];
-        iLeftTopRef = if !bLeftTopAvail {
-            REF_NOT_AVAIL
-        } else {
-            REF_NOT_IN_LIST
-        };
-    }
-
-    let mut iDiagonalRef = iRightTopRef;
+        (REF_NOT_AVAIL, [0, 0])
+    };
     if iDiagonalRef == REF_NOT_AVAIL {
-        iDiagonalRef = iLeftTopRef;
-        iMvC = iMvD;
-    }
-
-    if iTopRef == REF_NOT_AVAIL && iDiagonalRef == REF_NOT_AVAIL && iLeftRef >= REF_NOT_IN_LIST {
-        *iMvp = iMvA;
-        return;
+        let iLeftTopXy = iTopXy - 1;
+        if slice_idc[iLeftTopXy] == iCurSliceIdc {
+            if IS_INTER(mb_types[iLeftTopXy]) {
+                iDiagonalRef = refs[iLeftTopXy][15];
+                iMvC = mvs[iLeftTopXy][15];
+            } else {
+                iDiagonalRef = REF_NOT_IN_LIST;
+                iMvC = [0, 0];
+            }
+        }
     }
 
     let iMatchRef = (0 == iLeftRef) as i32 + (0 == iTopRef) as i32 + (0 == iDiagonalRef) as i32;

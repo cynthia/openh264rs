@@ -76,7 +76,7 @@ pub use crate::decoder::slice::SSliceHeader;
 
 pub use crate::decoder::decoder_context::SWelsDecoderContext;
 use crate::decoder::decoder_context::{
-    cur_au, dec_pic, long_ref_pic, pic_pool_mut, pool_pic, pool_pic_mut, prev_dpb_id, ref_pic,
+    cur_au, dec_pic, long_ref_pic, pic_pool_mut, pool_pic, pool_pic_mut, prev_dpb_id,
     short_ref_pic,
 };
 pub use crate::decoder::pic_queue::PicId;
@@ -1095,6 +1095,46 @@ pub fn WelsInitRefList(
     ERR_NONE
 }
 
+#[inline(never)]
+fn sort_ref_poc(list: &mut [(Option<PicId>, i32)], desc: bool) {
+    for i in 0..list.len() {
+        for j in (i + 1)..list.len() {
+            let swap = if desc {
+                list[j].1 > list[i].1
+            } else {
+                list[j].1 < list[i].1
+            };
+            if swap {
+                list.swap(i, j);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn fill_b_ref_list(
+    dst: &mut [Option<PicId>; MAX_DPB_COUNT],
+    first: &[(Option<PicId>, i32)],
+    second: &[(Option<PicId>, i32)],
+    long: &[Option<PicId>],
+) -> u8 {
+    dst.fill(None);
+    let mut n = 0usize;
+    for &(id, _) in first {
+        dst[n] = id;
+        n += 1;
+    }
+    for &(id, _) in second {
+        dst[n] = id;
+        n += 1;
+    }
+    for &id in long {
+        dst[n] = id;
+        n += 1;
+    }
+    n as u8
+}
+
 /// Populates dual reference picture lists (`pRefList[0]` and `pRefList[1]`) for B-slices.
 ///
 /// Matches `int32_t WelsInitBSliceRefList (PWelsDecoderContext pCtx, int32_t iPoc)` in `manage_dec_ref.cpp`.
@@ -1125,126 +1165,53 @@ pub fn WelsInitBSliceRefList(
         .is_some_and(|sps| sps.uiPocType == 0);
     WrapShortRefPicNum(pCtx, pCurDqLayer);
 
-    for i in 0..MAX_DPB_COUNT {
-        pCtx.sRefPic.pRefList[LIST_0][i] = None;
-        pCtx.sRefPic.pRefList[LIST_1][i] = None;
-    }
-
     let mut iLSCurrPocCount = 0usize;
     let mut iLTCurrPocCount = 0usize;
-    let mut pLSCurrPocList0: [Option<PicId>; MAX_DPB_COUNT] = [None; MAX_DPB_COUNT];
-    let mut pLTCurrPocList0: [Option<PicId>; MAX_DPB_COUNT] = [None; MAX_DPB_COUNT];
+    let mut ls: [(Option<PicId>, i32); MAX_DPB_COUNT] = [(None, 0); MAX_DPB_COUNT];
+    let mut lt: [(Option<PicId>, i32); MAX_DPB_COUNT] = [(None, 0); MAX_DPB_COUNT];
 
     let short_count = pCtx.sRefPic.uiShortRefCount[LIST_0] as usize;
     for i in 0..short_count {
-        let poc = short_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, i)
+        if let Some(poc) = short_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, i)
             .filter(|p| !(exclude_non_existing && p.bIsNonExisting))
-            .map(|p| p.iFramePoc);
-        if matches!(poc, Some(poc) if poc < iPoc) {
-            pLSCurrPocList0[iLSCurrPocCount] = pCtx.sRefPic.pShortRefList[LIST_0][i];
+            .map(|p| p.iFramePoc)
+            && poc < iPoc
+        {
+            ls[iLSCurrPocCount] = (pCtx.sRefPic.pShortRefList[LIST_0][i], poc);
             iLSCurrPocCount += 1;
         }
     }
     for i in (0..short_count).rev() {
-        let poc = short_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, i)
+        if let Some(poc) = short_ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, i)
             .filter(|p| !(exclude_non_existing && p.bIsNonExisting))
-            .map(|p| p.iFramePoc);
-        if matches!(poc, Some(poc) if poc > iPoc) {
-            pLTCurrPocList0[iLTCurrPocCount] = pCtx.sRefPic.pShortRefList[LIST_0][i];
+            .map(|p| p.iFramePoc)
+            && poc > iPoc
+        {
+            lt[iLTCurrPocCount] = (pCtx.sRefPic.pShortRefList[LIST_0][i], poc);
             iLTCurrPocCount += 1;
         }
     }
+
+    sort_ref_poc(&mut ls[..iLSCurrPocCount], true);
+    sort_ref_poc(&mut lt[..iLTCurrPocCount], false);
 
     // ITU-T H.264 8.2.4.2.3 / 8.2.4.1: long-term reference frames follow short-term
     // references in ascending `LongTermPicNum` (`LongTermFrameIdx`) order, which
     // `AddLongTermToList` already maintains. Do not sort `pLongRefList` by POC as
     // upstream does (`manage_dec_ref.cpp:303-311`).
     let long_count = pCtx.sRefPic.uiLongRefCount[LIST_0] as usize;
-
-    let iCurrPocCount = iLSCurrPocCount + iLTCurrPocCount;
-    let mut iCount = 0usize;
-
-    // LIST_0 assembly
-    for i in 0..iLSCurrPocCount {
-        pCtx.sRefPic.pRefList[LIST_0][iCount] = pLSCurrPocList0[i];
-        iCount += 1;
-    }
-    if iLSCurrPocCount > 1 {
-        for i in 0..iLSCurrPocCount {
-            for j in (i + 1)..iLSCurrPocCount {
-                let poc_j = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, j).map(|p| p.iFramePoc);
-                let poc_i = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, i).map(|p| p.iFramePoc);
-                if matches!((poc_j, poc_i), (Some(pj), Some(pi)) if pj > pi) {
-                    pCtx.sRefPic.pRefList[LIST_0].swap(i, j);
-                }
-            }
-        }
-    }
-    for i in 0..iLTCurrPocCount {
-        pCtx.sRefPic.pRefList[LIST_0][iCount] = pLTCurrPocList0[i];
-        iCount += 1;
-    }
-    if iLTCurrPocCount > 1 {
-        for i in iLSCurrPocCount..iCurrPocCount {
-            for j in (i + 1)..iCurrPocCount {
-                let poc_j = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, j).map(|p| p.iFramePoc);
-                let poc_i = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, i).map(|p| p.iFramePoc);
-                if matches!((poc_j, poc_i), (Some(pj), Some(pi)) if pj < pi) {
-                    pCtx.sRefPic.pRefList[LIST_0].swap(i, j);
-                }
-            }
-        }
-    }
-    for i in 0..long_count {
-        pCtx.sRefPic.pRefList[LIST_0][iCount] = pCtx.sRefPic.pLongRefList[LIST_0][i];
-        iCount += 1;
-    }
-    pCtx.sRefPic.uiRefCount[LIST_0] = iCount as u8;
-
-    // LIST_1 assembly
-    iCount = 0;
-    for i in 0..iLTCurrPocCount {
-        pCtx.sRefPic.pRefList[LIST_1][iCount] = pLTCurrPocList0[i];
-        iCount += 1;
-    }
-    if iLTCurrPocCount > 1 {
-        for i in 0..iLTCurrPocCount {
-            for j in (i + 1)..iLTCurrPocCount {
-                let poc_j = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, j).map(|p| p.iFramePoc);
-                let poc_i = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, i).map(|p| p.iFramePoc);
-                if matches!((poc_j, poc_i), (Some(pj), Some(pi)) if pj < pi) {
-                    pCtx.sRefPic.pRefList[LIST_1].swap(i, j);
-                }
-            }
-        }
-    }
-    for i in 0..iLSCurrPocCount {
-        pCtx.sRefPic.pRefList[LIST_1][iCount] = pLSCurrPocList0[i];
-        iCount += 1;
-    }
-    if iLSCurrPocCount > 1 {
-        for i in iLTCurrPocCount..iCurrPocCount {
-            for j in (i + 1)..iCurrPocCount {
-                let poc_j = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, j).map(|p| p.iFramePoc);
-                let poc_i = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, i).map(|p| p.iFramePoc);
-                if matches!((poc_j, poc_i), (Some(pj), Some(pi)) if pj > pi) {
-                    pCtx.sRefPic.pRefList[LIST_1].swap(i, j);
-                }
-            }
-        }
-    }
-    for i in 0..long_count {
-        pCtx.sRefPic.pRefList[LIST_1][iCount] = pCtx.sRefPic.pLongRefList[LIST_0][i];
-        iCount += 1;
-    }
-    pCtx.sRefPic.uiRefCount[LIST_1] = iCount as u8;
+    let (ls_s, lt_s) = (&ls[..iLSCurrPocCount], &lt[..iLTCurrPocCount]);
+    let sref = &mut pCtx.sRefPic;
+    let long_s = &sref.pLongRefList[LIST_0][..long_count];
+    sref.uiRefCount[LIST_0] = fill_b_ref_list(&mut sref.pRefList[LIST_0], ls_s, lt_s, long_s);
+    let count1 = fill_b_ref_list(&mut sref.pRefList[LIST_1], lt_s, ls_s, long_s);
+    sref.uiRefCount[LIST_1] = count1;
 
     // H.264 8.2.4.2.3 step 3: when RefPicList1 has more than one entry and is identical to
     // RefPicList0, switch RefPicList1[0] and RefPicList1[1].
-    if iCount > 1
-        && pCtx.sRefPic.pRefList[LIST_1][..iCount] == pCtx.sRefPic.pRefList[LIST_0][..iCount]
-    {
-        pCtx.sRefPic.pRefList[LIST_1].swap(0, 1);
+    let iCount = count1 as usize;
+    if iCount > 1 && sref.pRefList[LIST_1][..iCount] == sref.pRefList[LIST_0][..iCount] {
+        sref.pRefList[LIST_1].swap(0, 1);
     }
 
     ERR_NONE

@@ -221,6 +221,7 @@ pub fn idct_res_add_pred8x8_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
 /// this quadrant's top-left 4x4 block: the four sub-blocks sit at `nzc[0]`, `nzc[1]`,
 /// `nzc[4]` and `nzc[5]`. A block also needs the transform when only its DC
 /// coefficient is non-zero (the I16x16 luma DC case).
+#[inline]
 pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
     kernels::dct::idct_four_res_add_pred(pred, rs, nzc)
 }
