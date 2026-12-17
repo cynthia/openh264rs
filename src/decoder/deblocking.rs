@@ -257,8 +257,60 @@ fn luma_pack_to_chroma(lp: u64) -> u64 {
     u64::from_ne_bytes(b)
 }
 
+const fn build_packed_qp_eq(chroma: bool) -> [u64; 52 + 24] {
+    let mut tbl = [0u64; 52 + 24];
+    let mut i = 0;
+    while i < tbl.len() {
+        let a = g_kuiAlphaTable[i];
+        let b = g_kiBetaTable[i];
+        if a != 0 && b > 0 {
+            let t = g_kiTc0Table[i];
+            tbl[i] = if chroma {
+                u64::from_ne_bytes([
+                    0,
+                    (t[1] + 1) as u8,
+                    (t[2] + 1) as u8,
+                    (t[3] + 1) as u8,
+                    a - 1,
+                    (b - 1) as u8,
+                    0,
+                    0,
+                ])
+            } else {
+                u64::from_ne_bytes([
+                    t[0] as u8,
+                    t[1] as u8,
+                    t[2] as u8,
+                    t[3] as u8,
+                    a - 1,
+                    (b - 1) as u8,
+                    0,
+                    0,
+                ])
+            };
+        }
+        i += 1;
+    }
+    tbl
+}
+
+const _: () = {
+    assert!(g_kuiAlphaTable.len() == 52 + 24);
+    assert!(g_kiBetaTable.len() == 52 + 24);
+    assert!(g_kiTc0Table.len() == 52 + 24);
+};
+
+static PACKED_QP_EQ: [u64; 52 + 24] = build_packed_qp_eq(false);
+static PACKED_QP_CHROMA_EQ: [u64; 52 + 24] = build_packed_qp_eq(true);
+
 #[inline(always)]
-fn pack_qp_luma(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+fn qp_eq_idx(qp: i32, off: i32) -> usize {
+    qp.saturating_add(off).saturating_add(12).clamp(0, (PACKED_QP_EQ.len() - 1) as i32) as usize
+}
+
+#[cold]
+#[inline(never)]
+fn pack_qp_luma_diff(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
     let idx_a = qp + alpha_off;
     let a = alpha_table(idx_a);
     let b = beta_table(qp + beta_off);
@@ -276,6 +328,30 @@ fn pack_qp_luma(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
         0,
         0,
     ])
+}
+
+#[cold]
+#[inline(never)]
+fn pack_qp_chroma_diff(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    luma_pack_to_chroma(pack_qp_luma_diff(qp, alpha_off, beta_off))
+}
+
+#[inline(always)]
+fn pack_qp_luma(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    if alpha_off == beta_off {
+        PACKED_QP_EQ[qp_eq_idx(qp, alpha_off)]
+    } else {
+        pack_qp_luma_diff(qp, alpha_off, beta_off)
+    }
+}
+
+#[inline(always)]
+fn pack_qp_chroma(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
+    if alpha_off == beta_off {
+        PACKED_QP_CHROMA_EQ[qp_eq_idx(qp, alpha_off)]
+    } else {
+        pack_qp_chroma_diff(qp, alpha_off, beta_off)
+    }
 }
 
 #[cfg(test)]
@@ -352,13 +428,13 @@ fn nz_bytes_to_01(w: u32) -> u32 {
 }
 
 #[inline(always)]
-fn marginal_nzc_w<const EDGE: usize>(
+fn marginal_nzc_raw<const EDGE: usize>(
     nzc_curr: &[i8; 24],
     nzc_neigh: &[i8; 24],
     is_8x8_curr: bool,
     is_8x8_neigh: bool,
 ) -> u32 {
-    let raw = if !is_8x8_curr && !is_8x8_neigh && EDGE == 1 {
+    if !is_8x8_curr && !is_8x8_neigh && EDGE == 1 {
         let c = u32::from_ne_bytes([
             nzc_curr[0] as u8,
             nzc_curr[1] as u8,
@@ -375,8 +451,55 @@ fn marginal_nzc_w<const EDGE: usize>(
     } else {
         let (a, b, d, e) = marginal_nzc::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh);
         pack_bs4(a, b, d, e)
+    }
+}
+
+#[inline(always)]
+fn marginal_nzc_w<const EDGE: usize>(
+    nzc_curr: &[i8; 24],
+    nzc_neigh: &[i8; 24],
+    is_8x8_curr: bool,
+    is_8x8_neigh: bool,
+) -> u32 {
+    nz_bytes_to_01(marginal_nzc_raw::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh))
+}
+
+#[inline(always)]
+fn marginal_mv_idx<const EDGE: usize>(
+    is_8x8_curr: bool,
+    is_8x8_neigh: bool,
+) -> ((usize, usize, usize, usize), (usize, usize, usize, usize)) {
+    let c = if is_8x8_curr {
+        (
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][0][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+            MARGINAL_B8_IDX[EDGE][1][0],
+        )
+    } else {
+        (
+            MARGINAL_B_IDX[EDGE][0],
+            MARGINAL_B_IDX[EDGE][1],
+            MARGINAL_B_IDX[EDGE][2],
+            MARGINAL_B_IDX[EDGE][3],
+        )
     };
-    nz_bytes_to_01(raw)
+    let n = if is_8x8_neigh {
+        (
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][0][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+            MARGINAL_BN8_IDX[EDGE][1][0],
+        )
+    } else {
+        (
+            MARGINAL_BN_IDX[EDGE][0],
+            MARGINAL_BN_IDX[EDGE][1],
+            MARGINAL_BN_IDX[EDGE][2],
+            MARGINAL_BN_IDX[EDGE][3],
+        )
+    };
+    (c, n)
 }
 
 #[inline(always)]
@@ -460,36 +583,7 @@ fn bs_marginal_p_inner<const EDGE: usize>(
     }
 
     let (mv_neigh, mv_curr) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
-    let (c0, c1, c2, c3) = if is_8x8_curr {
-        (
-            MARGINAL_B8_IDX[EDGE][0][0],
-            MARGINAL_B8_IDX[EDGE][0][0],
-            MARGINAL_B8_IDX[EDGE][1][0],
-            MARGINAL_B8_IDX[EDGE][1][0],
-        )
-    } else {
-        (
-            MARGINAL_B_IDX[EDGE][0],
-            MARGINAL_B_IDX[EDGE][1],
-            MARGINAL_B_IDX[EDGE][2],
-            MARGINAL_B_IDX[EDGE][3],
-        )
-    };
-    let (n0, n1, n2, n3) = if is_8x8_neigh {
-        (
-            MARGINAL_BN8_IDX[EDGE][0][0],
-            MARGINAL_BN8_IDX[EDGE][0][0],
-            MARGINAL_BN8_IDX[EDGE][1][0],
-            MARGINAL_BN8_IDX[EDGE][1][0],
-        )
-    } else {
-        (
-            MARGINAL_BN_IDX[EDGE][0],
-            MARGINAL_BN_IDX[EDGE][1],
-            MARGINAL_BN_IDX[EDGE][2],
-            MARGINAL_BN_IDX[EDGE][3],
-        )
-    };
+    let ((c0, c1, c2, c3), (n0, n1, n2, n3)) = marginal_mv_idx::<EDGE>(is_8x8_curr, is_8x8_neigh);
     let (b0, b1) = if same0 {
         (
             if nz0 != 0 { 2 } else { mv_diff_ge4(mv_curr[c0 & 15], mv_neigh[n0 & 15]) as u8 },
@@ -543,32 +637,15 @@ fn bs_marginal_b_inner<const EDGE: usize>(
     let (&is_8x8_neigh, &is_8x8_curr) =
         slice_pair_lt(pCurDqLayer.grid.transform_size8x8_flag.as_slice(), iNeighMb, iMbXy);
 
-    let (nz0, nz1, nz2, nz3) = if (flags & MARG_BOTH_ZERO) != 0 {
-        (0, 0, 0, 0)
+    let nz_w = if (flags & MARG_BOTH_ZERO) != 0 {
+        0
     } else {
         let (nzc_neigh, nzc_curr) = slice_pair_lt(pCurDqLayer.grid.nzc.as_slice(), iNeighMb, iMbXy);
-        let tup = if !is_8x8_curr && !is_8x8_neigh && EDGE == 1 {
-            let c = u32::from_ne_bytes([
-                nzc_curr[0] as u8,
-                nzc_curr[1] as u8,
-                nzc_curr[2] as u8,
-                nzc_curr[3] as u8,
-            ]);
-            let n = u32::from_ne_bytes([
-                nzc_neigh[12] as u8,
-                nzc_neigh[13] as u8,
-                nzc_neigh[14] as u8,
-                nzc_neigh[15] as u8,
-            ]);
-            let [a, b, d, e] = (c | n).to_ne_bytes();
-            (a, b, d, e)
-        } else {
-            marginal_nzc::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh)
-        };
-        if tup.0 != 0 && tup.1 != 0 && tup.2 != 0 && tup.3 != 0 {
+        let w = marginal_nzc_w::<EDGE>(nzc_curr, nzc_neigh, is_8x8_curr, is_8x8_neigh);
+        if w == 0x0101_0101 {
             return 0x0202_0202;
         }
-        tup
+        w
     };
 
     let (rq0_arr, rp0_arr) = slice_pair_lt(pDec.pRefPicture[LIST_0].as_slice(), iNeighMb, iMbXy);
@@ -576,29 +653,23 @@ fn bs_marginal_b_inner<const EDGE: usize>(
 
     if uniform_both {
         let mode = b_ref_mode(rp0_arr[0], rq0_arr[0], rp1_arr[0], rq1_arr[0]);
-        let v = if mode == 0 {
-            1u8
-        } else {
+        let diff = mode == 0 || {
             let (mv0_n, mv0_c) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
             let (mv1_n, mv1_c) = slice_pair_lt(pDec.pMv[LIST_1].as_slice(), iNeighMb, iMbXy);
-            b_mv_bs_mode(mode, mv0_c[0], mv0_n[0], mv1_c[0], mv1_n[0])
+            b_mv_bs_mode(mode, mv0_c[0], mv0_n[0], mv1_c[0], mv1_n[0]) != 0
         };
-        return pack_bs4(
-            if nz0 != 0 { 2 } else { v },
-            if nz1 != 0 { 2 } else { v },
-            if nz2 != 0 { 2 } else { v },
-            if nz3 != 0 { 2 } else { v },
-        );
+        return if diff { nz_w + 0x0101_0101 } else { nz_w << 1 };
     }
 
-    let m0 = if nz0 != 0 && nz1 != 0 {
+    let [nz0, nz1, nz2, nz3] = nz_w.to_ne_bytes();
+    let m0 = if (nz0 & nz1) != 0 {
         0u8
     } else {
         let br = MARGINAL_B_REF8[EDGE][0];
         let bnr = MARGINAL_BN_REF8[EDGE][0];
         b_ref_mode(rp0_arr[br], rq0_arr[bnr], rp1_arr[br], rq1_arr[bnr])
     };
-    let m1 = if nz2 != 0 && nz3 != 0 {
+    let m1 = if (nz2 & nz3) != 0 {
         0u8
     } else {
         let br = MARGINAL_B_REF8[EDGE][1];
@@ -606,46 +677,12 @@ fn bs_marginal_b_inner<const EDGE: usize>(
         b_ref_mode(rp0_arr[br], rq0_arr[bnr], rp1_arr[br], rq1_arr[bnr])
     };
     if (m0 | m1) == 0 {
-        return pack_bs4(
-            if nz0 != 0 { 2 } else { 1 },
-            if nz1 != 0 { 2 } else { 1 },
-            if nz2 != 0 { 2 } else { 1 },
-            if nz3 != 0 { 2 } else { 1 },
-        );
+        return nz_w + 0x0101_0101;
     }
 
     let (mv0_n, mv0_c) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
     let (mv1_n, mv1_c) = slice_pair_lt(pDec.pMv[LIST_1].as_slice(), iNeighMb, iMbXy);
-    let (c0, c1, c2, c3) = if is_8x8_curr {
-        (
-            MARGINAL_B8_IDX[EDGE][0][0],
-            MARGINAL_B8_IDX[EDGE][0][0],
-            MARGINAL_B8_IDX[EDGE][1][0],
-            MARGINAL_B8_IDX[EDGE][1][0],
-        )
-    } else {
-        (
-            MARGINAL_B_IDX[EDGE][0],
-            MARGINAL_B_IDX[EDGE][1],
-            MARGINAL_B_IDX[EDGE][2],
-            MARGINAL_B_IDX[EDGE][3],
-        )
-    };
-    let (n0, n1, n2, n3) = if is_8x8_neigh {
-        (
-            MARGINAL_BN8_IDX[EDGE][0][0],
-            MARGINAL_BN8_IDX[EDGE][0][0],
-            MARGINAL_BN8_IDX[EDGE][1][0],
-            MARGINAL_BN8_IDX[EDGE][1][0],
-        )
-    } else {
-        (
-            MARGINAL_BN_IDX[EDGE][0],
-            MARGINAL_BN_IDX[EDGE][1],
-            MARGINAL_BN_IDX[EDGE][2],
-            MARGINAL_BN_IDX[EDGE][3],
-        )
-    };
+    let ((c0, c1, c2, c3), (n0, n1, n2, n3)) = marginal_mv_idx::<EDGE>(is_8x8_curr, is_8x8_neigh);
     let (b0, b1) = if m0 != 0 {
         (
             if nz0 != 0 {
@@ -660,7 +697,7 @@ fn bs_marginal_b_inner<const EDGE: usize>(
             },
         )
     } else {
-        (if nz0 != 0 { 2 } else { 1 }, if nz1 != 0 { 2 } else { 1 })
+        (nz0 + 1, nz1 + 1)
     };
     let (b2, b3) = if m1 != 0 {
         (
@@ -676,9 +713,29 @@ fn bs_marginal_b_inner<const EDGE: usize>(
             },
         )
     } else {
-        (if nz2 != 0 { 2 } else { 1 }, if nz3 != 0 { 2 } else { 1 })
+        (nz2 + 1, nz3 + 1)
     };
     pack_bs4(b0, b1, b2, b3)
+}
+
+/// Uniform P-slice marginal boundary strength when at least one side has non-zero luma CBP
+/// and both MBs live in a same-slice decoded row whose luma `nzc[..16]` is already normalized
+/// to `0/1` (`bits`: `0` = `is_8x8_curr`, `1` = `is_8x8_neigh`, `2` = `ref0_curr != ref0_neigh`).
+#[inline(never)]
+fn bs_uniform_nz_p_ool<const EDGE: usize>(
+    nzc_curr: &[i8; 24],
+    nzc_neigh: &[i8; 24],
+    bits: u8,
+    mv_curr: [i16; MV_A],
+    mv_neigh: [i16; MV_A],
+) -> u32 {
+    let nz_w = marginal_nzc_raw::<EDGE>(nzc_curr, nzc_neigh, (bits & 1) != 0, (bits & 2) != 0);
+    debug_assert_eq!(nz_w & !0x0101_0101, 0);
+    if nz_w == 0x0101_0101 {
+        return 0x0202_0202;
+    }
+    let diff = (bits & 4) != 0 || mv_diff_ge4(mv_curr, mv_neigh);
+    if diff { nz_w + 0x0101_0101 } else { nz_w << 1 }
 }
 
 const BS_FLAG_8X8: u8 = 1 << 0;
@@ -686,6 +743,38 @@ const BS_FLAG_RECORDED: u8 = 1 << 1;
 const BS_FLAG_16X8: u8 = 1 << 2;
 const BS_FLAG_8X16: u8 = 1 << 3;
 const BS_FLAG_LUMA_ZERO: u8 = 1 << 4;
+
+#[inline(always)]
+fn bs_inside_16x16_4x4_full_u32(n: &[i8; 24], bs_v0: u32, bs_h0: u32, bs: &mut [u32; 8]) -> u32 {
+    let r0 = u32::from_ne_bytes([n[0] as u8, n[1] as u8, n[2] as u8, n[3] as u8]);
+    let r1 = u32::from_ne_bytes([n[4] as u8, n[5] as u8, n[6] as u8, n[7] as u8]);
+    let r2 = u32::from_ne_bytes([n[8] as u8, n[9] as u8, n[10] as u8, n[11] as u8]);
+    let r3 = u32::from_ne_bytes([n[12] as u8, n[13] as u8, n[14] as u8, n[15] as u8]);
+    if (r0 | r1 | r2 | r3) == 0 {
+        if (bs_v0 | bs_h0) != 0 {
+            *bs = [bs_v0, 0, 0, 0, bs_h0, 0, 0, 0];
+        }
+        return 0;
+    }
+    let h1 = ((r0 | r1) & 0x7F7F_7F7F) << 1;
+    let h2 = ((r1 | r2) & 0x7F7F_7F7F) << 1;
+    let h3 = ((r2 | r3) & 0x7F7F_7F7F) << 1;
+    let c0 = pack_bs4(n[0] as u8, n[4] as u8, n[8] as u8, n[12] as u8);
+    let c1 = pack_bs4(n[1] as u8, n[5] as u8, n[9] as u8, n[13] as u8);
+    let c2 = pack_bs4(n[2] as u8, n[6] as u8, n[10] as u8, n[14] as u8);
+    let c3 = pack_bs4(n[3] as u8, n[7] as u8, n[11] as u8, n[15] as u8);
+    *bs = [
+        bs_v0,
+        ((c0 | c1) & 0x7F7F_7F7F) << 1,
+        ((c1 | c2) & 0x7F7F_7F7F) << 1,
+        ((c2 | c3) & 0x7F7F_7F7F) << 1,
+        bs_h0,
+        h1,
+        h2,
+        h3,
+    ];
+    h1 | h3
+}
 
 #[inline(always)]
 fn bs_inside_16x16_u32(n: &[i8; 24], is_8x8: bool, bs: &mut [u32; 8]) -> u32 {
@@ -707,27 +796,7 @@ fn bs_inside_16x16_u32(n: &[i8; 24], is_8x8: bool, bs: &mut [u32; 8]) -> u32 {
         bs[6] = h2;
         v2 | h2
     } else {
-        let r0 = u32::from_ne_bytes([n[0] as u8, n[1] as u8, n[2] as u8, n[3] as u8]);
-        let r1 = u32::from_ne_bytes([n[4] as u8, n[5] as u8, n[6] as u8, n[7] as u8]);
-        let r2 = u32::from_ne_bytes([n[8] as u8, n[9] as u8, n[10] as u8, n[11] as u8]);
-        let r3 = u32::from_ne_bytes([n[12] as u8, n[13] as u8, n[14] as u8, n[15] as u8]);
-        if (r0 | r1 | r2 | r3) == 0 {
-            return 0;
-        }
-        let h1 = ((r0 | r1) & 0x7F7F_7F7F) << 1;
-        let h2 = ((r1 | r2) & 0x7F7F_7F7F) << 1;
-        let h3 = ((r2 | r3) & 0x7F7F_7F7F) << 1;
-        let c0 = pack_bs4(n[0] as u8, n[4] as u8, n[8] as u8, n[12] as u8);
-        let c1 = pack_bs4(n[1] as u8, n[5] as u8, n[9] as u8, n[13] as u8);
-        let c2 = pack_bs4(n[2] as u8, n[6] as u8, n[10] as u8, n[14] as u8);
-        let c3 = pack_bs4(n[3] as u8, n[7] as u8, n[11] as u8, n[15] as u8);
-        bs[1] = ((c0 | c1) & 0x7F7F_7F7F) << 1;
-        bs[2] = ((c1 | c2) & 0x7F7F_7F7F) << 1;
-        bs[3] = ((c2 | c3) & 0x7F7F_7F7F) << 1;
-        bs[5] = h1;
-        bs[6] = h2;
-        bs[7] = h3;
-        h1 | h3
+        bs_inside_16x16_4x4_full_u32(n, bs[0], bs[4], bs)
     }
 }
 
@@ -1173,16 +1242,6 @@ fn resolve_ref_one(ref_list: &[Option<PicId>; MAX_DPB_COUNT], idx: i8) -> Option
 }
 
 #[inline(never)]
-fn pack_qp_luma_ool(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
-    pack_qp_luma(qp, alpha_off, beta_off)
-}
-
-#[inline(never)]
-fn pack_qp_chroma_ool(qp: i32, alpha_off: i32, beta_off: i32) -> u64 {
-    luma_pack_to_chroma(pack_qp_luma(qp, alpha_off, beta_off))
-}
-
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn deblocking_inter_chunk_u32(
     pCurDqLayer: &DqLayerState,
@@ -1253,7 +1312,7 @@ fn deblocking_inter_chunk_u32(
                 cur_cp = if cq0 == iCurLumaQp {
                     luma_pack_to_chroma(cur_lp)
                 } else {
-                    pack_qp_chroma_ool(cq0, alpha_off, beta_off)
+                    pack_qp_chroma(cq0, alpha_off, beta_off)
                 };
             }
         }
@@ -1276,7 +1335,7 @@ fn deblocking_inter_chunk_u32(
                 let lp = if left_luma_qp == iCurLumaQp {
                     cur_lp
                 } else {
-                    pack_qp_luma_ool(left_luma_qp, alpha_off, beta_off)
+                    pack_qp_luma(left_luma_qp, alpha_off, beta_off)
                 };
                 if lp != 0 {
                     deblock_luma_lt4_v_bs_packed(&mut curY, lp, bs_v0);
@@ -1285,7 +1344,7 @@ fn deblocking_inter_chunk_u32(
                     let cp = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
                         cur_cp
                     } else {
-                        pack_qp_chroma_ool(cqp[0] as i32, alpha_off, beta_off)
+                        pack_qp_chroma(cqp[0] as i32, alpha_off, beta_off)
                     };
                     if cp != 0 {
                         deblock_chroma_lt4_v_bs_packed(&mut curCb, &mut curCr, cp, bs_v0);
@@ -1336,7 +1395,7 @@ fn deblocking_inter_chunk_u32(
                 let cp = if same_cur_cqp && cqp[0] == pCurChromaQp[0] {
                     cur_cp
                 } else {
-                    pack_qp_chroma_ool(cqp[0] as i32, alpha_off, beta_off)
+                    pack_qp_chroma(cqp[0] as i32, alpha_off, beta_off)
                 };
                 if cp != 0 {
                     deblock_chroma_lt4_h_bs_packed(&mut curCb, &mut curCr, cp, bs_h0);
@@ -1396,7 +1455,7 @@ fn deblocking_inter_chunk_u32(
                 let lp = if top_luma_qp == iCurLumaQp {
                     cur_lp
                 } else {
-                    pack_qp_luma_ool(top_luma_qp, alpha_off, beta_off)
+                    pack_qp_luma(top_luma_qp, alpha_off, beta_off)
                 };
                 if lp != 0 {
                     deblock_luma_lt4_h_bs_packed(&mut curY, lp, bs_h0);
@@ -1778,9 +1837,11 @@ fn deblock_inter_row_filter0<const IS_B: bool>(
     rx0: i32,
     fy: i32,
 ) {
+    let uniform_mask: u32 = if IS_B { MB_TYPE_16x16 } else { MB_TYPE_16x16 | MB_TYPE_SKIP };
     debug_assert!(fy > 0);
     pCurDqLayer.iMbY = fy;
     let mb_w = pCurDqLayer.iMbWidth as usize;
+    assert!(mb_w > 0 && row_start >= 0 && (row_start as usize) >= mb_w && row_start <= row_end);
     let (mut prev_type, mut prev_luma_zero) = if rx0 > 0 {
         let p = (row_start - 1) as usize;
         (
@@ -1796,62 +1857,65 @@ fn deblock_inter_row_filter0<const IS_B: bool>(
     let mut mb = row_start;
     let mut fx = rx0;
     while mb < row_end {
-        let run_end = (mb + CHUNK as i32).min(row_end);
-        let end_u = run_end as usize;
+        let mb_u = mb as usize;
+        let len = ((row_end - mb) as usize).min(CHUNK);
+        let end_u = mb_u + len;
+        let top_u = mb_u - mb_w;
         let mut cnt = 0usize;
-        let mut cur_mb = mb;
-        let mut cur_fx = fx;
+        let mut done = 0usize;
         let mut hit_intra = false;
         let mut intra_type = 0u32;
         let mut intra_luma_zero = false;
         {
-            let mb_types = &pDec.pMbType.as_slice()[..end_u];
-            let cbps = &pCurDqLayer.grid.cbp.as_slice()[..end_u];
-            let t8x8 = &pCurDqLayer.grid.transform_size8x8_flag.as_slice()[..end_u];
-            let nzcs = &pCurDqLayer.grid.nzc.as_slice()[..end_u];
-            let ref0 = &pDec.pRefPicture[LIST_0].as_slice()[..end_u];
-            let mv0 = &pDec.pMv[LIST_0].as_slice()[..end_u];
-            let ref1 = if IS_B { &pDec.pRefPicture[LIST_1].as_slice()[..end_u] } else { &[] };
-            let mv1 = if IS_B { &pDec.pMv[LIST_1].as_slice()[..end_u] } else { &[] };
+            let mb_types = &pDec.pMbType.as_slice()[top_u..end_u];
+            let cbps = &pCurDqLayer.grid.cbp.as_slice()[top_u..end_u];
+            let t8x8 = &pCurDqLayer.grid.transform_size8x8_flag.as_slice()[top_u..end_u];
+            let nzcs = &pCurDqLayer.grid.nzc.as_slice()[top_u..end_u];
+            let ref0 = &pDec.pRefPicture[LIST_0].as_slice()[top_u..end_u];
+            let mv0 = &pDec.pMv[LIST_0].as_slice()[top_u..end_u];
+            let ref1 = if IS_B { &pDec.pRefPicture[LIST_1].as_slice()[top_u..end_u] } else { &[] };
+            let mv1 = if IS_B { &pDec.pMv[LIST_1].as_slice()[top_u..end_u] } else { &[] };
 
-            while cur_mb < run_end {
-                let mb_xy = cur_mb as usize;
-                let cur_type = mb_types[mb_xy];
-                let cur_luma_zero = (cbps[mb_xy] & 0x0f) == 0;
+            for i in 0..len {
+                let cur = mb_w + i;
+                let cur_type = mb_types[cur];
+                let cur_luma_zero = (cbps[cur] & 0x0f) == 0;
                 if is_exact_intra_type(cur_type) {
                     hit_intra = true;
                     intra_type = cur_type;
                     intra_luma_zero = cur_luma_zero;
                     break;
                 }
+                let mb_xy = mb_u + i;
                 let cur_16x16 = IS_INTER_16x16(cur_type);
-                let uniform_curr = if IS_B {
-                    cur_16x16
-                } else {
-                    cur_16x16 || IS_SKIP(cur_type)
-                };
+                let uniform_curr = (cur_type & uniform_mask) != 0;
 
-                let bs_v0 = if cur_fx > 0 {
-                    let nb = mb_xy - 1;
+                let bs_v0 = if fx > 0 || i > 0 {
                     if IS_INTRA(prev_type) {
                         0x0404_0404u32
                     } else {
-                        let uniform_nb = if IS_B {
-                            IS_INTER_16x16(prev_type)
-                        } else {
-                            IS_INTER_16x16(prev_type) || IS_SKIP(prev_type)
-                        };
-                        let ub = uniform_curr && uniform_nb;
+                        let left = (mb_w - 1) + i;
+                        let ub = uniform_curr && (prev_type & uniform_mask) != 0;
                         let both_zero = cur_luma_zero && prev_luma_zero;
                         if ub && both_zero {
-                            bs_uniform_zero_nzc::<IS_B>(ref0, ref1, mv0, mv1, nb, mb_xy)
-                        } else {
+                            bs_uniform_zero_nzc::<IS_B>(ref0, ref1, mv0, mv1, left, cur)
+                        } else if IS_B {
                             let mflags = (ub as u8) | ((both_zero as u8) << 1);
-                            if IS_B {
-                                bs_marginal_b_inner::<0>(pCurDqLayer, pDec, nb, mb_xy, mflags)
-                            } else {
-                                bs_marginal_p_inner::<0>(pCurDqLayer, pDec, nb, mb_xy, mflags)
-                            }
+                            bs_marginal_b_inner::<0>(pCurDqLayer, pDec, mb_xy - 1, mb_xy, mflags)
+                        } else if ub {
+                            let bits = (t8x8[cur] as u8)
+                                | ((t8x8[left] as u8) << 1)
+                                | (((ref0[cur][0] != ref0[left][0]) as u8) << 2);
+                            bs_uniform_nz_p_ool::<0>(
+                                &nzcs[cur],
+                                &nzcs[left],
+                                bits,
+                                mv0[cur][0],
+                                mv0[left][0],
+                            )
+                        } else {
+                            let mflags = (both_zero as u8) << 1;
+                            bs_marginal_p_inner::<0>(pCurDqLayer, pDec, mb_xy - 1, mb_xy, mflags)
                         }
                     }
                 } else {
@@ -1859,69 +1923,79 @@ fn deblock_inter_row_filter0<const IS_B: bool>(
                 };
 
                 let bs_h0 = {
-                    let nb = mb_xy - mb_w;
-                    let top_type = mb_types[nb];
+                    let top_type = mb_types[i];
                     if IS_INTRA(top_type) {
                         0x0404_0404u32
                     } else {
-                        let uniform_nb = if IS_B {
-                            IS_INTER_16x16(top_type)
-                        } else {
-                            IS_INTER_16x16(top_type) || IS_SKIP(top_type)
-                        };
-                        let ub = uniform_curr && uniform_nb;
-                        let both_zero = cur_luma_zero && (cbps[nb] & 0x0f) == 0;
+                        let ub = uniform_curr && (top_type & uniform_mask) != 0;
+                        let both_zero = cur_luma_zero && (cbps[i] & 0x0f) == 0;
                         if ub && both_zero {
-                            bs_uniform_zero_nzc::<IS_B>(ref0, ref1, mv0, mv1, nb, mb_xy)
-                        } else {
+                            bs_uniform_zero_nzc::<IS_B>(ref0, ref1, mv0, mv1, i, cur)
+                        } else if IS_B {
                             let mflags = (ub as u8) | ((both_zero as u8) << 1);
+                            bs_marginal_b_inner::<1>(pCurDqLayer, pDec, top_u + i, mb_xy, mflags)
+                        } else if ub {
+                            let bits = (t8x8[cur] as u8)
+                                | ((t8x8[i] as u8) << 1)
+                                | (((ref0[cur][0] != ref0[i][0]) as u8) << 2);
+                            bs_uniform_nz_p_ool::<1>(
+                                &nzcs[cur],
+                                &nzcs[i],
+                                bits,
+                                mv0[cur][0],
+                                mv0[i][0],
+                            )
+                        } else {
+                            let mflags = (both_zero as u8) << 1;
+                            bs_marginal_p_inner::<1>(pCurDqLayer, pDec, top_u + i, mb_xy, mflags)
+                        }
+                    }
+                };
+
+                if (uniform_curr && cur_luma_zero) || (!IS_B && IS_SKIP(cur_type)) {
+                    if (bs_v0 | bs_h0) != 0 {
+                        debug_assert!(cnt < CHUNK);
+                        let idx = cnt.min(CHUNK - 1);
+                        active_bs[idx] = [bs_v0, 0, 0, 0, bs_h0, 0, 0, 0];
+                        active_off[idx] = i as u8;
+                        cnt = idx + 1;
+                    }
+                } else {
+                    debug_assert!(cnt < CHUNK);
+                    let idx = cnt.min(CHUNK - 1);
+                    let slot = &mut active_bs[idx];
+                    let is_8x8 = t8x8[cur];
+                    let nzc = &nzcs[cur];
+                    let inner_or = if cur_16x16 && !is_8x8 {
+                        bs_inside_16x16_4x4_full_u32(nzc, bs_v0, bs_h0, slot)
+                    } else {
+                        *slot = [bs_v0, 0, 0, 0, bs_h0, 0, 0, 0];
+                        if cur_16x16 {
+                            bs_inside_16x16_u32(nzc, true, slot)
+                        } else {
+                            // `deblock_inter_row_filter0` only runs when `!has_skipped_nzc` on decoded
+                            // rows, where `16x8`/`8x16` halves hold uniform refs and MVs (both lists)
+                            // and `nonzero_count` has normalized every coded inter MB's `nzc` to 0/1.
+                            let flags = (is_8x8 as u8)
+                                | BS_FLAG_RECORDED
+                                | ((((cur_type & MB_TYPE_16x8) != 0) as u8) << 2)
+                                | ((((cur_type & MB_TYPE_8x16) != 0) as u8) << 3)
+                                | ((cur_luma_zero as u8) << 4);
                             if IS_B {
-                                bs_marginal_b_inner::<1>(pCurDqLayer, pDec, nb, mb_xy, mflags)
+                                bs_inside_normal_b_u32(pFilter, pDec, nzc, mb_xy, flags, slot)
                             } else {
-                                bs_marginal_p_inner::<1>(pCurDqLayer, pDec, nb, mb_xy, mflags)
+                                bs_inside_normal_p_u32(pFilter, pDec, nzc, mb_xy, flags, slot)
                             }
                         }
+                    };
+                    if (bs_v0 | bs_h0 | inner_or) != 0 {
+                        active_off[idx] = i as u8;
+                        cnt = idx + 1;
                     }
-                };
-
-                let (Some(slot), Some(off_slot)) =
-                    (active_bs.get_mut(cnt), active_off.get_mut(cnt))
-                else {
-                    break;
-                };
-                *slot = [bs_v0, 0, 0, 0, bs_h0, 0, 0, 0];
-                let inner_or = if (uniform_curr && cur_luma_zero) || (!IS_B && IS_SKIP(cur_type)) {
-                    0
-                } else {
-                    let is_8x8 = t8x8[mb_xy];
-                    let nzc = &nzcs[mb_xy];
-                    if cur_16x16 {
-                        bs_inside_16x16_u32(nzc, is_8x8, slot)
-                    } else {
-                        // `deblock_inter_row_filter0` only runs when `!has_skipped_nzc` on decoded
-                        // rows, where `16x8`/`8x16` halves hold uniform refs and MVs (both lists)
-                        // and `nonzero_count` has normalized every coded inter MB's `nzc` to 0/1.
-                        let flags = (is_8x8 as u8)
-                            | BS_FLAG_RECORDED
-                            | ((((cur_type & MB_TYPE_16x8) != 0) as u8) << 2)
-                            | ((((cur_type & MB_TYPE_8x16) != 0) as u8) << 3)
-                            | ((cur_luma_zero as u8) << 4);
-                        if IS_B {
-                            bs_inside_normal_b_u32(pFilter, pDec, nzc, mb_xy, flags, slot)
-                        } else {
-                            bs_inside_normal_p_u32(pFilter, pDec, nzc, mb_xy, flags, slot)
-                        }
-                    }
-                };
-
-                if (bs_v0 | bs_h0 | inner_or) != 0 {
-                    *off_slot = (cur_mb - mb) as u8;
-                    cnt += 1;
                 }
                 prev_type = cur_type;
                 prev_luma_zero = cur_luma_zero;
-                cur_mb += 1;
-                cur_fx += 1;
+                done = i + 1;
             }
         }
         if cnt > 0 {
@@ -1931,10 +2005,12 @@ fn deblock_inter_row_filter0<const IS_B: bool>(
                 pFilter,
                 &active_bs[..cnt],
                 &active_off[..cnt],
-                mb as usize,
+                mb_u,
                 fx,
             );
         }
+        let mut cur_mb = mb + done as i32;
+        let mut cur_fx = fx + done as i32;
         if hit_intra {
             deblock_intra_mb_in_inter(pCurDqLayer, pDec, pFilter, cur_mb, cur_fx);
             prev_type = intra_type;
@@ -2559,15 +2635,16 @@ mod tests {
     fn pack_qp_luma_and_chroma_match_tables() {
         assert_eq!(luma_pack_to_chroma(0), 0);
         for qp in -20..=70 {
-            for alpha_off in (-12..=12).step_by(2) {
-                for beta_off in (-12..=12).step_by(2) {
+            for alpha_off in -12..=12 {
+                for beta_off in -12..=12 {
                     let idx_a = qp + alpha_off;
                     let a = alpha_table(idx_a);
                     let b = beta_table(qp + beta_off);
                     let lp = pack_qp_luma(qp, alpha_off, beta_off);
-                    assert_eq!(lp, pack_qp_luma_ool(qp, alpha_off, beta_off));
+                    assert_eq!(lp, pack_qp_luma_diff(qp, alpha_off, beta_off));
                     let cp = luma_pack_to_chroma(lp);
-                    assert_eq!(cp, pack_qp_chroma_ool(qp, alpha_off, beta_off));
+                    assert_eq!(cp, pack_qp_chroma(qp, alpha_off, beta_off));
+                    assert_eq!(cp, pack_qp_chroma_diff(qp, alpha_off, beta_off));
                     if a == 0 || b <= 0 {
                         assert_eq!(lp, 0);
                         assert_eq!(cp, 0);
@@ -2594,5 +2671,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_exp25_uniform_nz_p_and_marginal_b_swar_parity() {
+        use crate::safe::plane::PaddedPlane;
+        let (ra, rb) = two_refs();
+        let dims = MbDims::new(2, 2);
+        let mut dq = Box::new(DqLayerState::for_grid(dims));
+        dq.iMbWidth = 2;
+        let make_pic = || {
+            let y = PaddedPlane::new(32, 32, 16, 64);
+            let u = PaddedPlane::new(16, 16, 8, 32);
+            let v = PaddedPlane::new(16, 16, 8, 32);
+            SPicture::with_planes([y, u, v], dims)
+        };
+        let mut pic = make_pic();
+
+        // Exhaustively verify bs_uniform_nz_p_ool against bs_marginal_p_inner across edges,
+        // transform_size8x8_flag, ref equality, normalized 0/1 nzc patterns, and MV boundary 3/4.
+        let mv_cases = [[0i16, 0], [3, -3], [4, 0], [0, -4], [-3, 4], [10, -10]];
+        let nzc_masks = [0u16, 0x0001, 0x000f, 0x1111, 0x8888, 0xf000, 0x0033, 0xcccc, 0x0f0f, 0xffff, 0x5a3c];
+        for &m_cur in &nzc_masks {
+            for &m_nb in &nzc_masks {
+                let mut nc = [0i8; 24];
+                let mut nn = [0i8; 24];
+                for k in 0..16 {
+                    nc[k] = ((m_cur >> k) & 1) as i8;
+                    nn[k] = ((m_nb >> k) & 1) as i8;
+                }
+                dq.grid.nzc.as_mut_slice()[1] = nn;
+                dq.grid.nzc.as_mut_slice()[2] = nn;
+                dq.grid.nzc.as_mut_slice()[3] = nc;
+                for t_cur in [false, true] {
+                    for t_nb in [false, true] {
+                        dq.grid.transform_size8x8_flag.as_mut_slice()[1] = t_nb;
+                        dq.grid.transform_size8x8_flag.as_mut_slice()[2] = t_nb;
+                        dq.grid.transform_size8x8_flag.as_mut_slice()[3] = t_cur;
+                        for (rc, rn) in [(ra, ra), (ra, rb), (None, None), (ra, None)] {
+                            pic.pRefPicture[LIST_0].get_mut(1).fill(rn);
+                            pic.pRefPicture[LIST_0].get_mut(2).fill(rn);
+                            pic.pRefPicture[LIST_0].get_mut(3).fill(rc);
+                            let ref_diff = rc != rn;
+                            let bits = (t_cur as u8) | ((t_nb as u8) << 1) | ((ref_diff as u8) << 2);
+                            for &mv_c in &mv_cases {
+                                for &mv_n in &[[0i16, 0], [0, 3]] {
+                                    pic.pMv[LIST_0].get_mut(1)[0] = mv_n;
+                                    pic.pMv[LIST_0].get_mut(2)[0] = mv_n;
+                                    pic.pMv[LIST_0].get_mut(3)[0] = mv_c;
+                                    assert_eq!(
+                                        bs_uniform_nz_p_ool::<0>(&nc, &nn, bits, mv_c, mv_n),
+                                        bs_marginal_p_inner::<0>(&dq, &pic, 2, 3, MARG_UNIFORM),
+                                    );
+                                    assert_eq!(
+                                        bs_uniform_nz_p_ool::<1>(&nc, &nn, bits, mv_c, mv_n),
+                                        bs_marginal_p_inner::<1>(&dq, &pic, 1, 3, MARG_UNIFORM),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify bs_marginal_b_inner SWAR nz_w path against direct scalar lane formula,
+        // including unnormalized nzc > 1, all 4 b_ref_mode values, and uniform vs non-uniform.
+        let ref_quads = [
+            (ra, ra, rb, rb),
+            (ra, rb, rb, ra),
+            (ra, ra, ra, ra),
+            (ra, rb, None, ra),
+        ];
+        for &(rp0, rq0, rp1, rq1) in &ref_quads {
+            pic.pRefPicture[LIST_0].get_mut(2).fill(rq0);
+            pic.pRefPicture[LIST_0].get_mut(3).fill(rp0);
+            pic.pRefPicture[LIST_1].get_mut(2).fill(rq1);
+            pic.pRefPicture[LIST_1].get_mut(3).fill(rp1);
+            pic.pMv[LIST_0].get_mut(2).fill([0, 0]);
+            pic.pMv[LIST_0].get_mut(3).fill([2, -3]);
+            pic.pMv[LIST_1].get_mut(2).fill([0, 0]);
+            pic.pMv[LIST_1].get_mut(3).fill([5, 0]);
+            for mask in 0u8..16 {
+                let mut nc = [0i8; 24];
+                for lane in 0..4 {
+                    if (mask >> lane) & 1 != 0 {
+                        nc[lane * 4] = if lane == 2 { 16 } else { 1 };
+                    }
+                }
+                dq.grid.nzc.as_mut_slice()[2] = [0; 24];
+                dq.grid.nzc.as_mut_slice()[3] = nc;
+                dq.grid.transform_size8x8_flag.as_mut_slice().fill(false);
+                let mode = b_ref_mode(rp0, rq0, rp1, rq1);
+                let v = if mode == 0 {
+                    1
+                } else {
+                    b_mv_bs_mode(mode, [2, -3], [0, 0], [5, 0], [0, 0])
+                };
+                let expected = pack_bs4(
+                    if mask & 1 != 0 { 2 } else { v },
+                    if mask & 2 != 0 { 2 } else { v },
+                    if mask & 4 != 0 { 2 } else { v },
+                    if mask & 8 != 0 { 2 } else { v },
+                );
+                assert_eq!(bs_marginal_b_inner::<0>(&dq, &pic, 2, 3, MARG_UNIFORM), expected);
+                assert_eq!(bs_marginal_b_inner::<0>(&dq, &pic, 2, 3, 0), expected);
+            }
+        }
+
+        // Verify bs_inside_16x16_4x4_full_u32 leaves uninitialized slot untouched when all-zero,
+        // and matches full 8-word output otherwise.
+        let sentinel = [0xDEAD_BEEFu32; 8];
+        let mut slot = sentinel;
+        assert_eq!(bs_inside_16x16_4x4_full_u32(&[0; 24], 0, 0, &mut slot), 0);
+        assert_eq!(slot, sentinel);
+        assert_eq!(bs_inside_16x16_4x4_full_u32(&[0; 24], 0x0100_0201, 0, &mut slot), 0);
+        assert_eq!(slot, [0x0100_0201, 0, 0, 0, 0, 0, 0, 0]);
+        let mut n = [0i8; 24];
+        n[5] = 1;
+        n[14] = 1;
+        slot = sentinel;
+        let or = bs_inside_16x16_4x4_full_u32(&n, 0x0404_0404, 0x0101_0000, &mut slot);
+        let mut ref_slot = [0x0404_0404, 0, 0, 0, 0x0101_0000, 0, 0, 0];
+        let ref_or = bs_inside_16x16_u32(&n, false, &mut ref_slot);
+        assert_eq!(slot, ref_slot);
+        assert_eq!(or, ref_or);
     }
 }
