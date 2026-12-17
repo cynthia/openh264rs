@@ -217,3 +217,47 @@ pub fn bs_calc(
 ) {
     crate::encoder::deblocking::bs_calc_scalar(cur_nzc, cur_mv, left, top, inside, bs)
 }
+
+#[inline(always)]
+pub(crate) fn bs_inside_p_4x4(
+    nzc: &[i8; 24],
+    mv: &[[i16; 2]; 16],
+    ref_diff_mask: u8,
+    bs: &mut [u32; 8],
+) -> u32 {
+    crate::decoder::deblocking::bs_inside_p_4x4_scalar(nzc, mv, ref_diff_mask, bs)
+}
+
+#[inline(always)]
+pub(crate) fn bs_inside_b_4x4(
+    nzc: &[i8; 24],
+    mv0: &[[i16; 2]; 16],
+    mv1: &[[i16; 2]; 16],
+    modes_q: [u8; 4],
+    modes_e: [u8; 4],
+    bs: &mut [u32; 8],
+) -> u32 {
+    crate::decoder::deblocking::bs_inside_b_4x4_scalar(nzc, mv0, mv1, modes_q, modes_e, bs)
+}
+
+#[inline(always)]
+pub(crate) fn bs_mv4_diff_p(a: [[i16; 2]; 4], b: [[i16; 2]; 4]) -> u32 {
+    crate::decoder::deblocking::bs_mv4_diff_p_scalar(a, b)
+}
+
+#[inline(always)]
+pub(crate) fn bs_mv4_diff_b(
+    m_lo: u8,
+    m_hi: u8,
+    a0: [[i16; 2]; 4],
+    b0: [[i16; 2]; 4],
+    a1: [[i16; 2]; 4],
+    b1: [[i16; 2]; 4],
+) -> u32 {
+    crate::decoder::deblocking::bs_mv4_diff_b_scalar(m_lo, m_hi, a0, b0, a1, b1)
+}
+
+#[inline(always)]
+pub(crate) fn bs_inside_nzc_4x4(nzc: &[i8; 24], bs_v0: u32, bs_h0: u32, bs: &mut [u32; 8]) -> u32 {
+    crate::decoder::deblocking::bs_inside_nzc_4x4_scalar(nzc, bs_v0, bs_h0, bs)
+}

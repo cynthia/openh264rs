@@ -1957,6 +1957,7 @@ simd_entry! {
     }
 }
 
+
 /// The boundary strengths of one macroblock.
 ///
 /// Accelerated implementation using SSE2/SSSE3 intrinsics; see
@@ -1971,6 +1972,386 @@ pub fn bs_calc(
     bs: &mut [[[u8; 4]; 4]; 2],
 ) {
     bs_calc_ssse3(cur_nzc, cur_mv, left, top, inside, bs, ssse3_token());
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn ld_mv4_pair(mv: &[[i16; 2]; 4]) -> __m128i {
+    let p = |m: [i16; 2]| {
+        let lo = m[0].to_ne_bytes();
+        let hi = m[1].to_ne_bytes();
+        i32::from_ne_bytes([lo[0], lo[1], hi[0], hi[1]])
+    };
+    let v0 = _mm_cvtsi32_si128(p(mv[0]));
+    let v1 = _mm_cvtsi32_si128(p(mv[1]));
+    let v2 = _mm_cvtsi32_si128(p(mv[2]));
+    let v3 = _mm_cvtsi32_si128(p(mv[3]));
+    _mm_unpacklo_epi64(_mm_unpacklo_epi32(v0, v1), _mm_unpacklo_epi32(v2, v3))
+}
+
+/// 32-bit lane mask: `0xFFFF_FFFF` iff both `|dx| <= 3 && |dy| <= 3`, `0` otherwise.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn mv_eq4(a: __m128i, b: __m128i) -> __m128i {
+    _mm_cmpeq_epi32(mv_ge4(a, b), _mm_setzero_si128())
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn mv_eq4_b(a0: __m128i, b0: __m128i, a1: __m128i, b1: __m128i) -> __m128i {
+    _mm_and_si128(mv_eq4(a0, b0), mv_eq4(a1, b1))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn transpose_nzc_4x4_sse2(rows: __m128i) -> __m128i {
+    let t0 = _mm_unpacklo_epi8(rows, _mm_srli_si128::<8>(rows));
+    _mm_unpacklo_epi8(t0, _mm_srli_si128::<8>(t0))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn pack_eq4_to_diff01(e0: __m128i, e1: __m128i, e2: __m128i, e3: __m128i) -> __m128i {
+    let same = _mm_packs_epi16(_mm_packs_epi32(e0, e1), _mm_packs_epi32(e2, e3));
+    _mm_andnot_si128(same, _mm_set1_epi8(1))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn pack_eq1_to_diff01_u32(eq: __m128i) -> u32 {
+    let p16 = _mm_packs_epi32(eq, eq);
+    let p8 = _mm_packs_epi16(p16, p16);
+    (!(_mm_cvtsi128_si32(p8) as u32)) & 0x0101_0101
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn mv_eq4_b_crossed(
+    m_lo: u8,
+    m_hi: u8,
+    a0: __m128i,
+    b0: __m128i,
+    a1: __m128i,
+    b1: __m128i,
+) -> __m128i {
+    let same_s = mv_eq4_b(a0, b0, a1, b1);
+    let same_x = mv_eq4_b(a0, b1, a1, b0);
+    let ls = -((m_lo & 1) as i32);
+    let hs = -((m_hi & 1) as i32);
+    let lx = -(((m_lo >> 1) & 1) as i32);
+    let hx = -(((m_hi >> 1) & 1) as i32);
+    _mm_or_si128(
+        _mm_and_si128(same_s, _mm_setr_epi32(ls, ls, hs, hs)),
+        _mm_and_si128(same_x, _mm_setr_epi32(lx, lx, hx, hx)),
+    )
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn ld_mv_rows_and_cols(mv: &[[i16; 2]; 16]) -> ([__m128i; 4], [__m128i; 4]) {
+    let flat = mv.as_flattened();
+    let r0 = ld8_i16(&flat[0..8]);
+    let r1 = ld8_i16(&flat[8..16]);
+    let r2 = ld8_i16(&flat[16..24]);
+    let r3 = ld8_i16(&flat[24..32]);
+    let t0 = _mm_unpacklo_epi32(r0, r1);
+    let t1 = _mm_unpackhi_epi32(r0, r1);
+    let t2 = _mm_unpacklo_epi32(r2, r3);
+    let t3 = _mm_unpackhi_epi32(r2, r3);
+    let c0 = _mm_unpacklo_epi64(t0, t2);
+    let c1 = _mm_unpackhi_epi64(t0, t2);
+    let c2 = _mm_unpacklo_epi64(t1, t3);
+    let c3 = _mm_unpackhi_epi64(t1, t3);
+    ([r0, r1, r2, r3], [c0, c1, c2, c3])
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn finalize_inside_4x4(
+    nzc: &[i8; 24],
+    mv_v_eq: [__m128i; 3],
+    mv_h_eq: [__m128i; 3],
+    ref_diff_mask: u8,
+    bs: &mut [u32; 8],
+) -> u32 {
+    let rows = ld16(&nzc_word_bytes(nzc));
+    let cols = transpose_nzc_4x4_sse2(rows);
+    let nh = nzc_term(_mm_srli_si128::<4>(rows), rows);
+    let nv = nzc_term(_mm_srli_si128::<4>(cols), cols);
+    let rv2 = (if (ref_diff_mask & 1) != 0 { 0x0000_0101u32 } else { 0 })
+        | (if (ref_diff_mask & 2) != 0 { 0x0101_0000u32 } else { 0 });
+    let rh2 = (if (ref_diff_mask & 4) != 0 { 0x0000_0101u32 } else { 0 })
+        | (if (ref_diff_mask & 8) != 0 { 0x0101_0000u32 } else { 0 });
+    let zero = _mm_setzero_si128();
+    let dv = _mm_or_si128(
+        pack_eq4_to_diff01(mv_v_eq[0], mv_v_eq[1], mv_v_eq[2], zero),
+        _mm_cvtsi64_si128((rv2 as i64) << 32),
+    );
+    let dh = _mm_or_si128(
+        pack_eq4_to_diff01(mv_h_eq[0], mv_h_eq[1], mv_h_eq[2], zero),
+        _mm_cvtsi64_si128((rh2 as i64) << 32),
+    );
+    let bv = _mm_max_epu8(nv, dv);
+    let bh = _mm_max_epu8(nh, dh);
+    let vlo = _mm_cvtsi128_si64(bv) as u64;
+    let v1 = vlo as u32;
+    let v2 = (vlo >> 32) as u32;
+    let v3 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(bv)) as u32;
+    let hlo = _mm_cvtsi128_si64(bh) as u64;
+    let h1 = hlo as u32;
+    let h2 = (hlo >> 32) as u32;
+    let h3 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(bh)) as u32;
+    bs[1] = v1;
+    bs[2] = v2;
+    bs[3] = v3;
+    bs[5] = h1;
+    bs[6] = h2;
+    bs[7] = h3;
+    v1 | v2 | v3 | h1 | h2 | h3
+}
+
+#[target_feature(enable = "sse2")]
+#[cold]
+#[inline(never)]
+fn bs_inside_b_4x4_crossed(
+    nzc: &[i8; 24],
+    mv0: &[[i16; 2]; 16],
+    mv1: &[[i16; 2]; 16],
+    modes_q: [u8; 4],
+    modes_e: [u8; 4],
+    bs: &mut [u32; 8],
+) -> u32 {
+    let (r0, c0) = ld_mv_rows_and_cols(mv0);
+    let (r1, c1) = ld_mv_rows_and_cols(mv1);
+    let [s0, s1, s2, s3] = modes_q;
+    let [m10, m32, m20, m31] = modes_e;
+    finalize_inside_4x4(
+        nzc,
+        [
+            mv_eq4_b_crossed(s0, s2, c0[1], c0[0], c1[1], c1[0]),
+            mv_eq4_b_crossed(m10, m32, c0[2], c0[1], c1[2], c1[1]),
+            mv_eq4_b_crossed(s1, s3, c0[3], c0[2], c1[3], c1[2]),
+        ],
+        [
+            mv_eq4_b_crossed(s0, s1, r0[1], r0[0], r1[1], r1[0]),
+            mv_eq4_b_crossed(m20, m31, r0[2], r0[1], r1[2], r1[1]),
+            mv_eq4_b_crossed(s2, s3, r0[3], r0[2], r1[3], r1[2]),
+        ],
+        0,
+        bs,
+    )
+}
+
+simd_entry! {
+    #[target_feature(enable = "sse2")]
+    fn bs_inside_p_4x4_sse2(
+        nzc: &[i8; 24],
+        mv: &[[i16; 2]; 16],
+        ref_diff_mask: u8,
+        bs: &mut [u32; 8],
+        _token: Sse2Token,
+    ) -> u32 {
+        let ([r0, r1, r2, r3], [c0, c1, c2, c3]) = ld_mv_rows_and_cols(mv);
+        finalize_inside_4x4(
+            nzc,
+            [mv_eq4(c1, c0), mv_eq4(c2, c1), mv_eq4(c3, c2)],
+            [mv_eq4(r1, r0), mv_eq4(r2, r1), mv_eq4(r3, r2)],
+            ref_diff_mask,
+            bs,
+        )
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn bs_inside_b_4x4_sse2(
+        nzc: &[i8; 24],
+        mv0: &[[i16; 2]; 16],
+        mv1: &[[i16; 2]; 16],
+        modes_q: [u8; 4],
+        modes_e: [u8; 4],
+        bs: &mut [u32; 8],
+        _token: Sse2Token,
+    ) -> u32 {
+        let any_m = modes_q[0]
+            | modes_q[1]
+            | modes_q[2]
+            | modes_q[3]
+            | modes_e[0]
+            | modes_e[1]
+            | modes_e[2]
+            | modes_e[3];
+        if (any_m & 2) != 0 {
+            return bs_inside_b_4x4_crossed(nzc, mv0, mv1, modes_q, modes_e, bs);
+        }
+        let (r0, c0) = ld_mv_rows_and_cols(mv0);
+        let (r1, c1) = ld_mv_rows_and_cols(mv1);
+        let [m10, m32, m20, m31] = modes_e;
+        let ref_diff = ((m10 == 0) as u8)
+            | (((m32 == 0) as u8) << 1)
+            | (((m20 == 0) as u8) << 2)
+            | (((m31 == 0) as u8) << 3);
+        finalize_inside_4x4(
+            nzc,
+            [
+                mv_eq4_b(c0[1], c0[0], c1[1], c1[0]),
+                mv_eq4_b(c0[2], c0[1], c1[2], c1[1]),
+                mv_eq4_b(c0[3], c0[2], c1[3], c1[2]),
+            ],
+            [
+                mv_eq4_b(r0[1], r0[0], r1[1], r1[0]),
+                mv_eq4_b(r0[2], r0[1], r1[2], r1[1]),
+                mv_eq4_b(r0[3], r0[2], r1[3], r1[2]),
+            ],
+            ref_diff,
+            bs,
+        )
+    }
+}
+
+#[inline(always)]
+pub(crate) fn bs_inside_p_4x4(
+    nzc: &[i8; 24],
+    mv: &[[i16; 2]; 16],
+    ref_diff_mask: u8,
+    bs: &mut [u32; 8],
+) -> u32 {
+    bs_inside_p_4x4_sse2(nzc, mv, ref_diff_mask, bs, sse2_token())
+}
+
+#[inline(always)]
+pub(crate) fn bs_inside_b_4x4(
+    nzc: &[i8; 24],
+    mv0: &[[i16; 2]; 16],
+    mv1: &[[i16; 2]; 16],
+    modes_q: [u8; 4],
+    modes_e: [u8; 4],
+    bs: &mut [u32; 8],
+) -> u32 {
+    bs_inside_b_4x4_sse2(nzc, mv0, mv1, modes_q, modes_e, bs, sse2_token())
+}
+
+#[target_feature(enable = "sse2")]
+#[cold]
+#[inline(never)]
+fn bs_mv4_diff_b_crossed(
+    m_lo: u8,
+    m_hi: u8,
+    a0: [[i16; 2]; 4],
+    b0: [[i16; 2]; 4],
+    a1: [[i16; 2]; 4],
+    b1: [[i16; 2]; 4],
+) -> u32 {
+    pack_eq1_to_diff01_u32(mv_eq4_b_crossed(
+        m_lo,
+        m_hi,
+        ld_mv4_pair(&a0),
+        ld_mv4_pair(&b0),
+        ld_mv4_pair(&a1),
+        ld_mv4_pair(&b1),
+    ))
+}
+
+simd_entry! {
+    #[target_feature(enable = "sse2")]
+    fn bs_mv4_diff_p_sse2(a: [[i16; 2]; 4], b: [[i16; 2]; 4], _token: Sse2Token) -> u32 {
+        pack_eq1_to_diff01_u32(mv_eq4(ld_mv4_pair(&a), ld_mv4_pair(&b)))
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn bs_mv4_diff_b_sse2(
+        m_lo: u8,
+        m_hi: u8,
+        a0: [[i16; 2]; 4],
+        b0: [[i16; 2]; 4],
+        a1: [[i16; 2]; 4],
+        b1: [[i16; 2]; 4],
+        _token: Sse2Token,
+    ) -> u32 {
+        if ((m_lo | m_hi) & 2) != 0 {
+            return bs_mv4_diff_b_crossed(m_lo, m_hi, a0, b0, a1, b1);
+        }
+        let eq = mv_eq4_b(
+            ld_mv4_pair(&a0),
+            ld_mv4_pair(&b0),
+            ld_mv4_pair(&a1),
+            ld_mv4_pair(&b1),
+        );
+        let mut diff = pack_eq1_to_diff01_u32(eq);
+        if m_lo == 0 {
+            diff |= 0x0000_0101;
+        }
+        if m_hi == 0 {
+            diff |= 0x0101_0000;
+        }
+        diff
+    }
+}
+
+#[inline(always)]
+pub(crate) fn bs_mv4_diff_p(a: [[i16; 2]; 4], b: [[i16; 2]; 4]) -> u32 {
+    bs_mv4_diff_p_sse2(a, b, sse2_token())
+}
+
+#[inline(always)]
+pub(crate) fn bs_mv4_diff_b(
+    m_lo: u8,
+    m_hi: u8,
+    a0: [[i16; 2]; 4],
+    b0: [[i16; 2]; 4],
+    a1: [[i16; 2]; 4],
+    b1: [[i16; 2]; 4],
+) -> u32 {
+    bs_mv4_diff_b_sse2(m_lo, m_hi, a0, b0, a1, b1, sse2_token())
+}
+
+simd_entry! {
+    #[target_feature(enable = "sse2")]
+    fn bs_inside_nzc_4x4_sse2(
+        nzc: &[i8; 24],
+        bs_v0: u32,
+        bs_h0: u32,
+        bs: &mut [u32; 8],
+        _token: Sse2Token,
+    ) -> u32 {
+        let rows = ld16(&nzc_word_bytes(nzc));
+        let is_zero = _mm_cmpeq_epi8(rows, _mm_setzero_si128());
+        if _mm_movemask_epi8(is_zero) == 0xFFFF {
+            if (bs_v0 | bs_h0) != 0 {
+                *bs = [bs_v0, 0, 0, 0, bs_h0, 0, 0, 0];
+            }
+            return 0;
+        }
+        let cols = transpose_nzc_4x4_sse2(rows);
+        let nh = _mm_andnot_si128(
+            _mm_and_si128(is_zero, _mm_srli_si128::<4>(is_zero)),
+            _mm_set1_epi8(2),
+        );
+        let nv = nzc_term(_mm_srli_si128::<4>(cols), cols);
+        let vlo = _mm_cvtsi128_si64(nv) as u64;
+        let hlo = _mm_cvtsi128_si64(nh) as u64;
+        let h1 = hlo as u32;
+        let h3 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(nh)) as u32;
+        *bs = [
+            bs_v0,
+            vlo as u32,
+            (vlo >> 32) as u32,
+            _mm_cvtsi128_si32(_mm_srli_si128::<8>(nv)) as u32,
+            bs_h0,
+            h1,
+            (hlo >> 32) as u32,
+            h3,
+        ];
+        h1 | h3
+    }
+}
+
+#[inline(always)]
+pub(crate) fn bs_inside_nzc_4x4(
+    nzc: &[i8; 24],
+    bs_v0: u32,
+    bs_h0: u32,
+    bs: &mut [u32; 8],
+) -> u32 {
+    bs_inside_nzc_4x4_sse2(nzc, bs_v0, bs_h0, bs, sse2_token())
 }
 
 // ============================================================================

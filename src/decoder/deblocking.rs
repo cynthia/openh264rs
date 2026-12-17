@@ -104,6 +104,7 @@ pub type PDeblockingFilterMbFunc = fn(
 
 use crate::decoder::decoder_context::{SliceCtx, active_fmo};
 use crate::safe::plane::PlaneCursorMut;
+use crate::simd::kernels;
 
 // Boundary Strength Evaluation Macros & Helper Primitives
 
@@ -564,13 +565,7 @@ fn bs_marginal_p_inner<const EDGE: usize>(
 
     let (ref_neigh, ref_curr) = slice_pair_lt(pDec.pRefPicture[LIST_0].as_slice(), iNeighMb, iMbXy);
     if uniform_both {
-        let diff = if ref_curr[0] != ref_neigh[0] {
-            true
-        } else {
-            let (mn, mc) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
-            mv_diff_ge4(mc[0], mn[0])
-        };
-        return if diff { nz_w + 0x0101_0101 } else { nz_w << 1 };
+        return bs_marginal_p_uniform_cold(pDec, iNeighMb, iMbXy, ref_curr[0] != ref_neigh[0], nz_w);
     }
 
     let [nz0, nz1, nz2, nz3] = nz_w.to_ne_bytes();
@@ -584,23 +579,17 @@ fn bs_marginal_p_inner<const EDGE: usize>(
 
     let (mv_neigh, mv_curr) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
     let ((c0, c1, c2, c3), (n0, n1, n2, n3)) = marginal_mv_idx::<EDGE>(is_8x8_curr, is_8x8_neigh);
-    let (b0, b1) = if same0 {
-        (
-            if nz0 != 0 { 2 } else { mv_diff_ge4(mv_curr[c0 & 15], mv_neigh[n0 & 15]) as u8 },
-            if nz1 != 0 { 2 } else { mv_diff_ge4(mv_curr[c1 & 15], mv_neigh[n1 & 15]) as u8 },
-        )
-    } else {
-        (nz0 + 1, nz1 + 1)
-    };
-    let (b2, b3) = if same1 {
-        (
-            if nz2 != 0 { 2 } else { mv_diff_ge4(mv_curr[c2 & 15], mv_neigh[n2 & 15]) as u8 },
-            if nz3 != 0 { 2 } else { mv_diff_ge4(mv_curr[c3 & 15], mv_neigh[n3 & 15]) as u8 },
-        )
-    } else {
-        (nz2 + 1, nz3 + 1)
-    };
-    pack_bs4(b0, b1, b2, b3)
+    let mut diff = kernels::deblock::bs_mv4_diff_p(
+        [mv_curr[c0 & 15], mv_curr[c1 & 15], mv_curr[c2 & 15], mv_curr[c3 & 15]],
+        [mv_neigh[n0 & 15], mv_neigh[n1 & 15], mv_neigh[n2 & 15], mv_neigh[n3 & 15]],
+    );
+    if !same0 {
+        diff |= 0x0000_0101;
+    }
+    if !same1 {
+        diff |= 0x0101_0000;
+    }
+    (nz_w << 1) | (diff & !nz_w)
 }
 
 #[inline]
@@ -683,39 +672,15 @@ fn bs_marginal_b_inner<const EDGE: usize>(
     let (mv0_n, mv0_c) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
     let (mv1_n, mv1_c) = slice_pair_lt(pDec.pMv[LIST_1].as_slice(), iNeighMb, iMbXy);
     let ((c0, c1, c2, c3), (n0, n1, n2, n3)) = marginal_mv_idx::<EDGE>(is_8x8_curr, is_8x8_neigh);
-    let (b0, b1) = if m0 != 0 {
-        (
-            if nz0 != 0 {
-                2
-            } else {
-                b_mv_bs_mode(m0, mv0_c[c0 & 15], mv0_n[n0 & 15], mv1_c[c0 & 15], mv1_n[n0 & 15])
-            },
-            if nz1 != 0 {
-                2
-            } else {
-                b_mv_bs_mode(m0, mv0_c[c1 & 15], mv0_n[n1 & 15], mv1_c[c1 & 15], mv1_n[n1 & 15])
-            },
-        )
-    } else {
-        (nz0 + 1, nz1 + 1)
-    };
-    let (b2, b3) = if m1 != 0 {
-        (
-            if nz2 != 0 {
-                2
-            } else {
-                b_mv_bs_mode(m1, mv0_c[c2 & 15], mv0_n[n2 & 15], mv1_c[c2 & 15], mv1_n[n2 & 15])
-            },
-            if nz3 != 0 {
-                2
-            } else {
-                b_mv_bs_mode(m1, mv0_c[c3 & 15], mv0_n[n3 & 15], mv1_c[c3 & 15], mv1_n[n3 & 15])
-            },
-        )
-    } else {
-        (nz2 + 1, nz3 + 1)
-    };
-    pack_bs4(b0, b1, b2, b3)
+    let diff = kernels::deblock::bs_mv4_diff_b(
+        m0,
+        m1,
+        [mv0_c[c0 & 15], mv0_c[c1 & 15], mv0_c[c2 & 15], mv0_c[c3 & 15]],
+        [mv0_n[n0 & 15], mv0_n[n1 & 15], mv0_n[n2 & 15], mv0_n[n3 & 15]],
+        [mv1_c[c0 & 15], mv1_c[c1 & 15], mv1_c[c2 & 15], mv1_c[c3 & 15]],
+        [mv1_n[n0 & 15], mv1_n[n1 & 15], mv1_n[n2 & 15], mv1_n[n3 & 15]],
+    );
+    (nz_w << 1) | (diff & !nz_w)
 }
 
 /// Uniform P-slice marginal boundary strength when at least one side has non-zero luma CBP
@@ -744,8 +709,13 @@ const BS_FLAG_16X8: u8 = 1 << 2;
 const BS_FLAG_8X16: u8 = 1 << 3;
 const BS_FLAG_LUMA_ZERO: u8 = 1 << 4;
 
-#[inline(always)]
-fn bs_inside_16x16_4x4_full_u32(n: &[i8; 24], bs_v0: u32, bs_h0: u32, bs: &mut [u32; 8]) -> u32 {
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), allow(dead_code))]
+pub(crate) fn bs_inside_nzc_4x4_scalar(
+    n: &[i8; 24],
+    bs_v0: u32,
+    bs_h0: u32,
+    bs: &mut [u32; 8],
+) -> u32 {
     let r0 = u32::from_ne_bytes([n[0] as u8, n[1] as u8, n[2] as u8, n[3] as u8]);
     let r1 = u32::from_ne_bytes([n[4] as u8, n[5] as u8, n[6] as u8, n[7] as u8]);
     let r2 = u32::from_ne_bytes([n[8] as u8, n[9] as u8, n[10] as u8, n[11] as u8]);
@@ -822,17 +792,14 @@ fn bs_inside_half_split_u32(
     or
 }
 
-#[inline(always)]
-fn resolve_ref4(
+#[cold]
+#[inline(never)]
+fn resolve_ref4_unrecorded(
     pFilter: &SDeblockingFilter,
     pDec: &SPicture,
     list: usize,
     mb_xy: usize,
-    use_recorded: bool,
 ) -> [Option<PicId>; 4] {
-    if use_recorded {
-        return pDec.pRefPicture[list].as_slice()[mb_xy];
-    }
     let idx = &pDec.pRefIndex[list].as_slice()[mb_xy];
     let list_ids = &pFilter.ref_ids[list];
     let mut out = [None; 4];
@@ -843,6 +810,21 @@ fn resolve_ref4(
         }
     }
     out
+}
+
+#[inline(always)]
+fn resolve_ref4(
+    pFilter: &SDeblockingFilter,
+    pDec: &SPicture,
+    list: usize,
+    mb_xy: usize,
+    use_recorded: bool,
+) -> [Option<PicId>; 4] {
+    if use_recorded {
+        pDec.pRefPicture[list].as_slice()[mb_xy]
+    } else {
+        resolve_ref4_unrecorded(pFilter, pDec, list, mb_xy)
+    }
 }
 
 #[inline(never)]
@@ -888,62 +870,12 @@ fn bs_inside_normal_p_u32(
         bs[6] = h2;
         v2 | h2
     } else {
-        let e_same = |a: usize, b: usize| -> u8 {
-            if ((n[a] | n[b]) as u8) != 0 {
-                2
-            } else {
-                mv_diff_ge4(mv[a], mv[b]) as u8
-            }
-        };
-        let r01 = r[1] == r[0];
-        let r23 = r[3] == r[2];
-        let r02 = r[2] == r[0];
-        let r13 = r[3] == r[1];
-        let v1 = pack_bs4(e_same(1, 0), e_same(5, 4), e_same(9, 8), e_same(13, 12));
-        let v2 = pack_bs4(
-            e_diff((n[2] | n[1]) as u8, r01, 2, 1),
-            e_diff((n[6] | n[5]) as u8, r01, 6, 5),
-            e_diff((n[10] | n[9]) as u8, r23, 10, 9),
-            e_diff((n[14] | n[13]) as u8, r23, 14, 13),
-        );
-        let v3 = pack_bs4(e_same(3, 2), e_same(7, 6), e_same(11, 10), e_same(15, 14));
-        let h1 = pack_bs4(e_same(4, 0), e_same(5, 1), e_same(6, 2), e_same(7, 3));
-        let h2 = pack_bs4(
-            e_diff((n[8] | n[4]) as u8, r02, 8, 4),
-            e_diff((n[9] | n[5]) as u8, r02, 9, 5),
-            e_diff((n[10] | n[6]) as u8, r13, 10, 6),
-            e_diff((n[11] | n[7]) as u8, r13, 11, 7),
-        );
-        let h3 = pack_bs4(e_same(12, 8), e_same(13, 9), e_same(14, 10), e_same(15, 11));
-        bs[1] = v1;
-        bs[2] = v2;
-        bs[3] = v3;
-        bs[5] = h1;
-        bs[6] = h2;
-        bs[7] = h3;
-        v1 | v2 | v3 | h1 | h2 | h3
+        let ref_diff = ((r[1] != r[0]) as u8)
+            | (((r[3] != r[2]) as u8) << 1)
+            | (((r[2] != r[0]) as u8) << 2)
+            | (((r[3] != r[1]) as u8) << 3);
+        kernels::deblock::bs_inside_p_4x4(n, mv, ref_diff, bs)
     }
-}
-
-#[inline(never)]
-fn bs_b_edge4(
-    n: &[i8; 24],
-    mv0: &[[i16; MV_A]; 16],
-    mv1: &[[i16; MV_A]; 16],
-    m_lo: u8,
-    m_hi: u8,
-    pairs: [(u8, u8); 4],
-) -> u32 {
-    let mut out = 0u32;
-    let modes = [m_lo, m_lo, m_hi, m_hi];
-    for i in 0..4usize {
-        let a = (pairs[i].0 & 15) as usize;
-        let b = (pairs[i].1 & 15) as usize;
-        let nz = (n[a] | n[b]) as u8;
-        let v = bs_b_lane(nz, modes[i], mv0, mv0, mv1, mv1, a, b);
-        out |= (v as u32) << (i * 8);
-    }
-    out
 }
 
 #[inline(never)]
@@ -988,24 +920,154 @@ fn bs_inside_normal_b_u32(
         v2 | h2
     } else {
         let ms = |q: usize| if r0[q] == r1[q] { 3u8 } else { 1u8 };
-        let (s0, s1, s2, s3) = (ms(0), ms(1), ms(2), ms(3));
-        let v1 = bs_b_edge4(n, mv0, mv1, s0, s2, [(1, 0), (5, 4), (9, 8), (13, 12)]);
-        let v2 = bs_b_edge4(n, mv0, mv1, m10, m32, [(2, 1), (6, 5), (10, 9), (14, 13)]);
-        let v3 = bs_b_edge4(n, mv0, mv1, s1, s3, [(3, 2), (7, 6), (11, 10), (15, 14)]);
-        let h1 = bs_b_edge4(n, mv0, mv1, s0, s1, [(4, 0), (5, 1), (6, 2), (7, 3)]);
-        let h2 = bs_b_edge4(n, mv0, mv1, m20, m31, [(8, 4), (9, 5), (10, 6), (11, 7)]);
-        let h3 = bs_b_edge4(n, mv0, mv1, s2, s3, [(12, 8), (13, 9), (14, 10), (15, 11)]);
-        bs[1] = v1;
-        bs[2] = v2;
-        bs[3] = v3;
-        bs[5] = h1;
-        bs[6] = h2;
-        bs[7] = h3;
-        v1 | v2 | v3 | h1 | h2 | h3
+        kernels::deblock::bs_inside_b_4x4(
+            n,
+            mv0,
+            mv1,
+            [ms(0), ms(1), ms(2), ms(3)],
+            [m10, m32, m20, m31],
+            bs,
+        )
     }
 }
 
 
+
+
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), allow(dead_code))]
+pub(crate) fn bs_inside_p_4x4_scalar(
+    n: &[i8; 24],
+    mv: &[[i16; MV_A]; 16],
+    ref_diff_mask: u8,
+    bs: &mut [u32; 8],
+) -> u32 {
+    let e_diff = |nz: u8, same_ref: bool, a: usize, b: usize| -> u8 {
+        if nz != 0 {
+            2
+        } else if !same_ref {
+            1
+        } else {
+            mv_diff_ge4(mv[a], mv[b]) as u8
+        }
+    };
+    let e_same = |a: usize, b: usize| -> u8 {
+        if ((n[a] | n[b]) as u8) != 0 { 2 } else { mv_diff_ge4(mv[a], mv[b]) as u8 }
+    };
+    let r01 = (ref_diff_mask & 1) == 0;
+    let r23 = (ref_diff_mask & 2) == 0;
+    let r02 = (ref_diff_mask & 4) == 0;
+    let r13 = (ref_diff_mask & 8) == 0;
+    let v1 = pack_bs4(e_same(1, 0), e_same(5, 4), e_same(9, 8), e_same(13, 12));
+    let v2 = pack_bs4(
+        e_diff((n[2] | n[1]) as u8, r01, 2, 1),
+        e_diff((n[6] | n[5]) as u8, r01, 6, 5),
+        e_diff((n[10] | n[9]) as u8, r23, 10, 9),
+        e_diff((n[14] | n[13]) as u8, r23, 14, 13),
+    );
+    let v3 = pack_bs4(e_same(3, 2), e_same(7, 6), e_same(11, 10), e_same(15, 14));
+    let h1 = pack_bs4(e_same(4, 0), e_same(5, 1), e_same(6, 2), e_same(7, 3));
+    let h2 = pack_bs4(
+        e_diff((n[8] | n[4]) as u8, r02, 8, 4),
+        e_diff((n[9] | n[5]) as u8, r02, 9, 5),
+        e_diff((n[10] | n[6]) as u8, r13, 10, 6),
+        e_diff((n[11] | n[7]) as u8, r13, 11, 7),
+    );
+    let h3 = pack_bs4(e_same(12, 8), e_same(13, 9), e_same(14, 10), e_same(15, 11));
+    bs[1] = v1;
+    bs[2] = v2;
+    bs[3] = v3;
+    bs[5] = h1;
+    bs[6] = h2;
+    bs[7] = h3;
+    v1 | v2 | v3 | h1 | h2 | h3
+}
+
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), allow(dead_code))]
+pub(crate) fn bs_inside_b_4x4_scalar(
+    n: &[i8; 24],
+    mv0: &[[i16; MV_A]; 16],
+    mv1: &[[i16; MV_A]; 16],
+    modes_q: [u8; 4],
+    modes_e: [u8; 4],
+    bs: &mut [u32; 8],
+) -> u32 {
+    let [s0, s1, s2, s3] = modes_q;
+    let [m10, m32, m20, m31] = modes_e;
+    let edge = |m_lo: u8, m_hi: u8, pairs: [(usize, usize); 4]| -> u32 {
+        let modes = [m_lo, m_lo, m_hi, m_hi];
+        let mut out = 0u32;
+        for i in 0..4 {
+            let (a, b) = pairs[i];
+            let v = bs_b_lane((n[a] | n[b]) as u8, modes[i], mv0, mv0, mv1, mv1, a, b);
+            out |= (v as u32) << (i * 8);
+        }
+        out
+    };
+    let v1 = edge(s0, s2, [(1, 0), (5, 4), (9, 8), (13, 12)]);
+    let v2 = edge(m10, m32, [(2, 1), (6, 5), (10, 9), (14, 13)]);
+    let v3 = edge(s1, s3, [(3, 2), (7, 6), (11, 10), (15, 14)]);
+    let h1 = edge(s0, s1, [(4, 0), (5, 1), (6, 2), (7, 3)]);
+    let h2 = edge(m20, m31, [(8, 4), (9, 5), (10, 6), (11, 7)]);
+    let h3 = edge(s2, s3, [(12, 8), (13, 9), (14, 10), (15, 11)]);
+    bs[1] = v1;
+    bs[2] = v2;
+    bs[3] = v3;
+    bs[5] = h1;
+    bs[6] = h2;
+    bs[7] = h3;
+    v1 | v2 | v3 | h1 | h2 | h3
+}
+
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), allow(dead_code))]
+pub(crate) fn bs_mv4_diff_p_scalar(a: [[i16; MV_A]; 4], b: [[i16; MV_A]; 4]) -> u32 {
+    pack_bs4(
+        mv_diff_ge4(a[0], b[0]) as u8,
+        mv_diff_ge4(a[1], b[1]) as u8,
+        mv_diff_ge4(a[2], b[2]) as u8,
+        mv_diff_ge4(a[3], b[3]) as u8,
+    )
+}
+
+#[cfg_attr(all(target_arch = "x86_64", not(feature = "scalar")), allow(dead_code))]
+pub(crate) fn bs_mv4_diff_b_scalar(
+    m_lo: u8,
+    m_hi: u8,
+    a0: [[i16; MV_A]; 4],
+    b0: [[i16; MV_A]; 4],
+    a1: [[i16; MV_A]; 4],
+    b1: [[i16; MV_A]; 4],
+) -> u32 {
+    let lane = |m: u8, i: usize| -> u8 {
+        if m == 0 { 1 } else { b_mv_bs_mode(m, a0[i], b0[i], a1[i], b1[i]) }
+    };
+    pack_bs4(lane(m_lo, 0), lane(m_lo, 1), lane(m_hi, 2), lane(m_hi, 3))
+}
+
+#[cold]
+#[inline(never)]
+fn bs_marginal_p_uniform_cold(
+    pDec: &SPicture,
+    iNeighMb: usize,
+    iMbXy: usize,
+    ref_diff: bool,
+    nz_w: u32,
+) -> u32 {
+    let diff = ref_diff || {
+        let (mn, mc) = slice_pair_lt(pDec.pMv[LIST_0].as_slice(), iNeighMb, iMbXy);
+        mv_diff_ge4(mc[0], mn[0])
+    };
+    if diff { nz_w + 0x0101_0101 } else { nz_w << 1 }
+}
+
+#[inline(always)]
+fn bs_inside_16x16_4x4_full_u32(
+    n: &[i8; 24],
+    bs_v0: u32,
+    bs_h0: u32,
+    bs: &mut [u32; 8],
+) -> u32 {
+    kernels::deblock::bs_inside_nzc_4x4(n, bs_v0, bs_h0, bs)
+}
 
 // Macroblock Availability
 
@@ -2797,4 +2859,127 @@ mod tests {
         assert_eq!(slot, ref_slot);
         assert_eq!(or, ref_or);
     }
+
+    #[test]
+    fn test_simd_bs_helpers_match_scalar() {
+        fn next_u64(seed: &mut u64) -> u64 {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *seed
+        }
+        fn rand_mv(seed: &mut u64, extreme_bias: bool) -> [i16; 2] {
+            const EXTREMES: [i16; 12] = [
+                i16::MIN,
+                i16::MIN + 3,
+                i16::MIN + 4,
+                -4,
+                -3,
+                -1,
+                0,
+                1,
+                3,
+                4,
+                i16::MAX - 3,
+                i16::MAX,
+            ];
+            let r = next_u64(seed);
+            if extreme_bias || (r & 3) == 0 {
+                [
+                    EXTREMES[(r >> 8) as usize % EXTREMES.len()],
+                    EXTREMES[(r >> 16) as usize % EXTREMES.len()],
+                ]
+            } else {
+                [((r >> 8) as i8 >> 4) as i16, ((r >> 16) as i8 >> 4) as i16]
+            }
+        }
+        let mut seed = 0x51a7_9e37_79b9_7f4au64;
+
+        // 1. bs_mv4_diff_p and bs_mv4_diff_b (all 16 (m_lo, m_hi) pairs including crossed/all-eq).
+        for iter in 0..300usize {
+            let bias = iter < 64;
+            let a0 = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            let b0 = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            let a1 = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            let b1 = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            assert_eq!(kernels::deblock::bs_mv4_diff_p(a0, b0), bs_mv4_diff_p_scalar(a0, b0));
+            for m_lo in 0..=3u8 {
+                for m_hi in 0..=3u8 {
+                    assert_eq!(
+                        kernels::deblock::bs_mv4_diff_b(m_lo, m_hi, a0, b0, a1, b1),
+                        bs_mv4_diff_b_scalar(m_lo, m_hi, a0, b0, a1, b1),
+                        "iter={iter} m=({m_lo},{m_hi})"
+                    );
+                }
+            }
+        }
+
+        // 2. bs_inside_p_4x4 and bs_inside_b_4x4 (sentinels preserved, signed/extreme nzc & MVs).
+        for iter in 0..160usize {
+            let bias = iter < 32;
+            let mut nzc = [0i8; 24];
+            for k in 0..16 {
+                let r = next_u64(&mut seed);
+                nzc[k] = if (r & 3) == 0 { (r >> 8) as i8 } else { 0 };
+            }
+            let mv0: [[i16; 2]; 16] = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            let mv1: [[i16; 2]; 16] = std::array::from_fn(|_| rand_mv(&mut seed, bias));
+            for mask in 0..16u8 {
+                let mut bs_s = [0xdead_beef; 8];
+                let mut bs_v = [0xdead_beef; 8];
+                let os = bs_inside_p_4x4_scalar(&nzc, &mv0, mask, &mut bs_s);
+                let ov = kernels::deblock::bs_inside_p_4x4(&nzc, &mv0, mask, &mut bs_v);
+                assert_eq!((ov, bs_v), (os, bs_s), "p iter={iter} mask={mask}");
+            }
+            let modes_q = if iter < 80 {
+                [1u8; 4]
+            } else {
+                std::array::from_fn(|_| if (next_u64(&mut seed) & 1) == 0 { 1 } else { 3 })
+            };
+            let modes_e = if iter < 80 {
+                let m = (iter & 15) as u8;
+                [m & 1, (m >> 1) & 1, (m >> 2) & 1, (m >> 3) & 1]
+            } else {
+                std::array::from_fn(|_| (next_u64(&mut seed) & 3) as u8)
+            };
+            let mut bs_s = [0xcafe_babe; 8];
+            let mut bs_v = [0xcafe_babe; 8];
+            let os = bs_inside_b_4x4_scalar(&nzc, &mv0, &mv1, modes_q, modes_e, &mut bs_s);
+            let ov = kernels::deblock::bs_inside_b_4x4(
+                &nzc, &mv0, &mv1, modes_q, modes_e, &mut bs_v,
+            );
+            assert_eq!((ov, bs_v), (os, bs_s), "b iter={iter} q={modes_q:?} e={modes_e:?}");
+        }
+
+        // 3. bs_inside_nzc_4x4 (all-zero sentinel preservation, single-bit, and random 0/1).
+        for &(v0, h0) in &[(0u32, 0u32), (0x0102_0001, 0), (0, 0x0404_0404)] {
+            let mut bs_s = [0x7777_7777; 8];
+            let mut bs_v = [0x7777_7777; 8];
+            let os = bs_inside_nzc_4x4_scalar(&[0; 24], v0, h0, &mut bs_s);
+            let ov = kernels::deblock::bs_inside_nzc_4x4(&[0; 24], v0, h0, &mut bs_v);
+            assert_eq!((ov, bs_v), (os, bs_s));
+        }
+        for bit in 0..16usize {
+            let mut nzc = [0i8; 24];
+            nzc[bit] = 1;
+            let mut bs_s = [0; 8];
+            let mut bs_v = [0; 8];
+            assert_eq!(
+                (kernels::deblock::bs_inside_nzc_4x4(&nzc, 3, 5, &mut bs_v), bs_v),
+                (bs_inside_nzc_4x4_scalar(&nzc, 3, 5, &mut bs_s), bs_s),
+            );
+        }
+        for _ in 0..256 {
+            let mut nzc = [0i8; 24];
+            let r = next_u64(&mut seed);
+            for k in 0..16 {
+                nzc[k] = ((r >> k) & 1) as i8;
+            }
+            let mut bs_s = [0; 8];
+            let mut bs_v = [0; 8];
+            assert_eq!(
+                (kernels::deblock::bs_inside_nzc_4x4(&nzc, 0x11, 0x22, &mut bs_v), bs_v),
+                (bs_inside_nzc_4x4_scalar(&nzc, 0x11, 0x22, &mut bs_s), bs_s),
+            );
+        }
+    }
+
 }
